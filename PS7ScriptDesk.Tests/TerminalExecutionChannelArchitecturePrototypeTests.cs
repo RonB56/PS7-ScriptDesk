@@ -64,19 +64,6 @@ public sealed class TerminalExecutionChannelArchitecturePrototypeTests
     }
 
     [Fact]
-    public void CurrentProductionPath_StillCallsTerminalInputForEditorRun()
-    {
-        var root = FindRepositoryRoot();
-        var source = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.PowerShell", "Services", "LiveConsoleService.cs"));
-
-        Assert.Contains("await WriteTerminalInputAsync(", source, StringComparison.Ordinal);
-        Assert.Contains("scriptCommand", source, StringComparison.Ordinal);
-        Assert.Contains("TerminalInputOrigin.InternalDispatch", source, StringComparison.Ordinal);
-        Assert.Contains("BuildScriptDispatchCommand", source, StringComparison.Ordinal);
-        Assert.Contains("##PSSTUDIO_EXEC_START_", source, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public async Task StructuredControlChannel_SendsLifecycleEventsWithoutTerminalInput()
     {
         await using var host = await SameSessionStructuredHost.CreateAsync();

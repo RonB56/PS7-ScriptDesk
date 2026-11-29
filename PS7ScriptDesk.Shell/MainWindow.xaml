@@ -481,10 +481,6 @@
                 <MenuItem Header="Remove All Breakpoints" Command="{x:Static local:MainWindow.RemoveAllBreakpointsCommand}" help:ContextHelp.Key="Command.RemoveAllBreakpoints" />
                 <MenuItem Header="Remove All Breakpoints in Current File" Command="{x:Static local:MainWindow.RemoveCurrentFileBreakpointsCommand}" help:ContextHelp.Key="Command.RemoveCurrentFileBreakpoints" />
                 <Separator />
-                <MenuItem Header="Open Console Prototype"
-                          Click="OpenConsolePrototype_Click"
-                          help:ContextHelp.Key="Debug.Area" />
-                <Separator />
                 <MenuItem x:Name="StartDebugMenuItem" Header="Start _Debug"  Command="{x:Static local:MainWindow.StartDebugCommand}" InputGestureText="F5" help:ContextHelp.Key="Command.StartDebug" />
                 <MenuItem x:Name="StepIntoMenuItem"   Header="Step _Into"    Command="{x:Static local:MainWindow.StepIntoCommand}" InputGestureText="F11" help:ContextHelp.Key="Command.StepInto" />
                 <MenuItem x:Name="StepOverMenuItem"   Header="Step _Over"    Command="{x:Static local:MainWindow.StepOverCommand}" InputGestureText="F10" help:ContextHelp.Key="Command.StepOver" />

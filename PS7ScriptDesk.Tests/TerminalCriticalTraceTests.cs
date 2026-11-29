@@ -118,47 +118,6 @@ public sealed class TerminalCriticalTraceTests : IDisposable
     }
 
     [Fact]
-    public void LoggingFailure_DoesNotEscapeToTerminalReaderSubscriberDispatch()
-    {
-        TerminalCriticalTrace.ConfigureForTests(
-            _tracePath,
-            createDirectory: _ => { },
-            appendAllText: (_, _, _) => throw new IOException("injected trace sink failure"),
-            fileExists: _ => false,
-            fileLength: _ => 0);
-        using var service = new LiveConsoleService();
-        var laterSubscriberCalled = false;
-        service.RawOutputReceived += ThrowingRawOutputSubscriber;
-        service.RawOutputReceived += (_, _) => laterSubscriberCalled = true;
-
-        var exception = Record.Exception(() => Publish(service, "PS C:\\> "));
-
-        Assert.Null(exception);
-        Assert.True(laterSubscriberCalled);
-        Assert.True(TerminalCriticalTrace.FlushForTests());
-        Assert.True(TerminalCriticalTrace.Health.WriteFailures > 0);
-    }
-
-    [Fact]
-    public void RawOutputSubscriberFailure_CapturesSubscriberIdentityAndPreDispatcherStage()
-    {
-        using var service = new LiveConsoleService();
-        service.RawOutputReceived += ThrowingRawOutputSubscriber;
-
-        Publish(service, "PS C:\\> ");
-
-        Assert.True(TerminalCriticalTrace.FlushForTests());
-        var trace = File.ReadAllText(_tracePath);
-        Assert.Contains("stage=LiveConsole.RawOutputReceivedSubscriber.Exception", trace, StringComparison.Ordinal);
-        Assert.Contains("metadata.subscriberDeclaringType=PS7ScriptDesk.Tests.TerminalCriticalTraceTests", trace, StringComparison.Ordinal);
-        Assert.Contains("metadata.subscriberMethod=ThrowingRawOutputSubscriber", trace, StringComparison.Ordinal);
-        Assert.Contains("metadata.terminalSessionGeneration=", trace, StringComparison.Ordinal);
-        Assert.Contains("metadata.outputCharacterLength=", trace, StringComparison.Ordinal);
-        Assert.Contains("metadata.uiDispatcherTransition=before-dispatcher-marshal", trace, StringComparison.Ordinal);
-        Assert.Contains("subscriber thread-affinity failure", trace, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void StartupIdentity_CapturesBinaryIdentityFields()
     {
         TerminalCriticalTrace.LogStartupIdentity(
@@ -332,27 +291,6 @@ public sealed class TerminalCriticalTraceTests : IDisposable
         {
             return new InvalidOperationException("outer diagnostic exception", ex);
         }
-    }
-
-    private static void ThrowingRawOutputSubscriber(int generation, string text)
-    {
-        throw new InvalidOperationException("subscriber thread-affinity failure");
-    }
-
-    private static void Publish(LiveConsoleService service, string text)
-    {
-        var method = typeof(LiveConsoleService).GetMethod(
-            "PublishTerminalChunk",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        Assert.NotNull(method);
-        method.Invoke(
-            service,
-            new object[]
-            {
-                text,
-                ExecutionOutputStreamKind.StandardOutput,
-                new Action<ExecutionOutputRecord>(_ => { })
-            });
     }
 
     private static string ReadRepositoryFile(params string[] segments)

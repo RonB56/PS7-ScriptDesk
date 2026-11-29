@@ -464,21 +464,6 @@ public sealed class TerminalResizePolicyTests
     }
 
     [Fact]
-    public void LiveConsoleService_ResizeInstrumentationRecordsPseudoConsoleAndOutputWindow()
-    {
-        var source = ReadRepositoryFile(
-            "PS7ScriptDesk.PowerShell",
-            "Services",
-            "LiveConsoleService.cs");
-
-        Assert.Contains("ResizePseudoConsole.Begin", source, StringComparison.Ordinal);
-        Assert.Contains("ResizePseudoConsole.End", source, StringComparison.Ordinal);
-        Assert.Contains("ConPTY.OutputDuringResize", source, StringComparison.Ordinal);
-        Assert.Contains("ResizeObservation.FromRequest", source, StringComparison.Ordinal);
-        Assert.Contains("ResizeOutputObservationWindow", source, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void BrowserResizePath_DoesNotClearResetOrInjectSyntheticInput()
     {
         var source = ReadRepositoryFile(
@@ -546,20 +531,6 @@ public sealed class TerminalResizePolicyTests
         Assert.True(stateStart >= 0);
         Assert.True(stateEnd > stateStart);
         Assert.DoesNotContain("decodedOutput", source[stateStart..stateEnd], StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ConptyResizeDiagnostics_CapturePreviousAndRequestedDimensions()
-    {
-        var source = ReadRepositoryFile(
-            "PS7ScriptDesk.PowerShell",
-            "Services",
-            "LiveConsoleService.cs");
-
-        Assert.Contains("var previousColumns = _terminalColumns", source, StringComparison.Ordinal);
-        Assert.Contains("var previousRows = _terminalRows", source, StringComparison.Ordinal);
-        Assert.Contains("[\"previousColumns\"] = resizeRequest.PreviousColumns", source, StringComparison.Ordinal);
-        Assert.Contains("[\"previousRows\"] = resizeRequest.PreviousRows", source, StringComparison.Ordinal);
     }
 
     private static string ReadRepositoryFile(params string[] parts)

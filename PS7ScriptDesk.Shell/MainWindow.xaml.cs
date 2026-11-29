@@ -6441,18 +6441,6 @@ namespace PS7ScriptDesk.Shell
             ConsoleBottomPaneTab.Focus();
         }
 
-        private void OpenConsolePrototype_Click(object sender, RoutedEventArgs e)
-        {
-            AppLogger.Info("ConsolePrototype", "Opening isolated console prototype window from the main shell.");
-            var prototypeWindow = new ConsolePrototypeWindow
-            {
-                Owner = this
-            };
-
-            prototypeWindow.Show();
-            prototypeWindow.Activate();
-        }
-
         private void SetTerminalActive(bool isActive, string source)
         {
             if (_terminalIsActive == isActive)

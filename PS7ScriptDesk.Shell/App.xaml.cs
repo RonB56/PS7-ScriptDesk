@@ -25,12 +25,6 @@ namespace PS7ScriptDesk.Shell
     {
         private static readonly UnhandledExceptionStormGate ExceptionStormGate = new();
 
-        private static readonly string[] ConsolePrototypeSwitches =
-        {
-            "--console-prototype",
-            "/console-prototype"
-        };
-
         protected override void OnStartup(StartupEventArgs e)
         {
             using var performanceScope = PerformanceTrace.Begin("Startup", "App.OnStartup");
@@ -106,7 +100,6 @@ namespace PS7ScriptDesk.Shell
 
             AppLogger.Info("App", "Cleaning stale execution snapshots from previous sessions.");
             DeveloperDiagnostics.LogInfo("Execution", "Cleaning stale execution snapshots from previous sessions.");
-            LiveConsoleService.CleanupStaleExecutionSnapshots();
             RetiredExecutionSnapshotCleanup.CleanupStaleExecutionSnapshots();
 
             base.OnStartup(e);
@@ -127,18 +120,6 @@ namespace PS7ScriptDesk.Shell
                     ["settingsPath"] = applicationSettingsService.SettingsFilePath,
                     ["uiScalePercentage"] = uiScaleService.CurrentPercentage
                 });
-
-            if (ShouldLaunchConsolePrototype(startupArgs))
-            {
-                var prototypeWindow = new ConsolePrototypeWindow();
-                MainWindow = prototypeWindow;
-                AppLogger.Info("App", "Console prototype window created from command-line switch.");
-                DeveloperDiagnostics.LogInfo("Startup", "Console prototype window created from command-line switch.");
-                prototypeWindow.Show();
-                AppLogger.Info("App", "Console prototype window shown.");
-                DeveloperDiagnostics.LogMethodExit("Startup", "Console prototype window shown; OnStartup completed.");
-                return;
-            }
 
             DeveloperDiagnostics.LogInfo(
                 "Startup",
@@ -307,28 +288,6 @@ namespace PS7ScriptDesk.Shell
             {
                 return $"Unknown ({ex.GetType().Name}: {ex.Message})";
             }
-        }
-
-        private static bool ShouldLaunchConsolePrototype(string[] args)
-        {
-            if (args is null || args.Length == 0)
-            {
-                return false;
-            }
-
-            foreach (var arg in args)
-            {
-                foreach (var candidate in ConsolePrototypeSwitches)
-                {
-                    if (string.Equals(arg, candidate, StringComparison.OrdinalIgnoreCase))
-                    {
-                        AppLogger.Info("App", $"Console prototype launch switch detected: {arg}");
-                        return true;
-                    }
-                }
-            }
-
-            return false;
         }
 
         private void App_DispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)

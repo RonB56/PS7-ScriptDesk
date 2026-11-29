@@ -13,7 +13,6 @@ public sealed class StartupLifecycleTraceTests
         var bootstrapper = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.Shell", "Composition", "AppBootstrapper.cs"));
         var mainWindow = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.Shell", "MainWindow.xaml.cs"));
         var viewModel = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.UI", "ViewModels", "MainWindowViewModel.cs"));
-        var terminal = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.PowerShell", "Services", "LiveConsoleService.cs"));
         var terminalControl = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.Shell", "Controls", "TerminalControl.xaml.cs"));
         var xaml = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.Shell", "MainWindow.xaml"));
 
@@ -25,8 +24,6 @@ public sealed class StartupLifecycleTraceTests
         Assert.Contains("StartupLifecycleTrace.Write(\"MainWindow.DeferredStartup\", \"SCHEDULED\"", mainWindow, StringComparison.Ordinal);
         Assert.Contains("StartupLifecycleTrace.Write(\"MainWindowViewModel.InitializeAsync\", \"ENTER\"", viewModel, StringComparison.Ordinal);
         Assert.Contains("StartupLifecycleTrace.Write(\"MainWindowViewModel.RefreshGitRepositoryAsync\", \"StateReturned\"", viewModel, StringComparison.Ordinal);
-        Assert.Contains("StartupLifecycleTrace.Write(\"LiveConsoleService.StartSessionAsync\", \"ENTER\"", terminal, StringComparison.Ordinal);
-        Assert.Contains("StartupLifecycleTrace.Write(\"LiveConsoleService.ConPTYProcess\", \"STARTED\"", terminal, StringComparison.Ordinal);
         Assert.Contains("StartupLifecycleTrace.Write(\"TerminalControl.WebView2\", \"CORE_READY\"", terminalControl, StringComparison.Ordinal);
         Assert.Contains("StartupLifecycleTrace.Write(\"TerminalControl.Xterm\", \"READY\"", terminalControl, StringComparison.Ordinal);
         Assert.Contains("StartupLifecycleTrace.Write(\"AppBootstrapper.CreateMainWindow\", \"ENTER\"", bootstrapper, StringComparison.Ordinal);

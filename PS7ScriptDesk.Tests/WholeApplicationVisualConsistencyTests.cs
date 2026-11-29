@@ -139,9 +139,6 @@ public sealed class WholeApplicationVisualConsistencyTests
             Assert.DoesNotContain("Background=\"White\"", xaml, StringComparison.Ordinal);
         }
 
-        var consolePrototypeXaml = ReadRepositoryFile("PS7ScriptDesk.Shell", "ConsolePrototypeWindow.xaml");
-        Assert.DoesNotContain("Theme.App.Background", consolePrototypeXaml, StringComparison.Ordinal);
-
         foreach (var themeFile in new[] { "DarkTheme.xaml", "LightTheme.xaml", "IseBlueTheme.xaml" })
         {
             var themeXaml = ReadRepositoryFile("PS7ScriptDesk.Shell", "Themes", themeFile);

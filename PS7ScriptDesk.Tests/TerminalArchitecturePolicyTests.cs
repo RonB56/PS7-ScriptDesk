@@ -170,18 +170,18 @@ public sealed class TerminalArchitecturePolicyTests
     [Fact]
     public void TerminalHotPaths_DoNotContainSynchronousTranscriptAppendCode()
     {
-        var liveConsoleSource = ReadRepositoryFile(
+        var authoritativeSessionSource = ReadRepositoryFile(
             "PS7ScriptDesk.PowerShell",
             "Services",
-            "LiveConsoleService.cs");
+            "PsesOwnedInteractiveSessionService.cs");
         var terminalControlSource = ReadRepositoryFile(
             "PS7ScriptDesk.Shell",
             "Controls",
             "TerminalControl.xaml.cs");
 
-        Assert.DoesNotContain("File.AppendAllText", liveConsoleSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("File.AppendAllText", authoritativeSessionSource, StringComparison.Ordinal);
         Assert.DoesNotContain("File.AppendAllText", terminalControlSource, StringComparison.Ordinal);
-        Assert.DoesNotContain("TerminalCaptureState", liveConsoleSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("TerminalCaptureState", authoritativeSessionSource, StringComparison.Ordinal);
     }
 
     [Fact]

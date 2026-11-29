@@ -137,3 +137,54 @@ The final response should briefly identify:
 - Remaining risks and any specific owner GUI UAT needed.
 
 Do not paste full source files or declare completion when material acceptance remains unverified. Report partial completion candidly.
+
+## 10. Permanent modular feature development and anti-bloat governance
+
+These requirements apply to all future substantial feature work, not only the current Commands, Snippets, Function Builder, or ISESteroids roadmap. They supplement the product, architecture, bounded verification, and approval rules above.
+
+### Central orchestration boundaries
+
+- Do not place substantive new feature implementation in `MainWindow.xaml.cs`, `MainWindowViewModel.cs`, `App.xaml.cs`, or another already oversized central orchestration class.
+- `MainWindow.xaml` must not accumulate complete feature-specific UI implementations that belong in dedicated controls.
+- Central-file edits are limited to approved feature hosting/composition, menu and command registration, binding integration, thin event delegation, and necessary lifecycle wiring. The implementation specification must identify every permitted central-file change before coding.
+- Feature logic, feature-specific persistence, command generation, snippet parsing, placeholder management, metadata processing, and validation belong in cohesive feature components outside main-window classes.
+
+### Independent feature ownership
+
+Each substantial feature must own cohesive presentation components, feature state, application logic, validation, resource lifecycle, persistence where applicable, cancellation/asynchronous operations, and focused behavioral tests. Use feature-specific directories within appropriate existing projects. Potential organization includes `Shell/Features/CommandsAddOn`, `Shell/Features/Snippets`, and `Shell/Features/FunctionBuilder`; place application and PowerShell components in existing projects according to actual responsibility and dependency direction. These names are proposals, not authorization to add unnecessary layers or assemblies.
+
+### No cosmetic decomposition
+
+Do not hide MainWindow responsibilities in partial-class files, move oversized methods without improving responsibility ownership, create gratuitous interfaces or wrappers, duplicate existing infrastructure, introduce new frameworks or dependency-injection systems without authorization, create circular dependencies, add assemblies merely to claim modularity, or reintroduce retired legacy infrastructure. Modularity must improve actual cohesion, ownership, discoverability, or testability.
+
+### Complexity guidelines
+
+Apply these review guidelines to all newly implemented features:
+
+| Metric | Preferred | Mandatory review threshold |
+|---|---:|---:|
+| Physical source file length | Under 500 | Over 1,000 |
+| Aggregate class length | Under 300 | Over 750 |
+| Method length | Under 50 | Over 100 |
+| Cyclomatic complexity | 10 or less | Over 20 |
+| Method parameter count | 5 or fewer | Over 8 |
+
+These are engineering review guidelines, not arbitrary hard caps. Every new threshold exceedance requires technical justification and independent review. An existing oversized class is not authorized to grow merely because it already exceeds a threshold.
+
+### Required before-and-after feature metrics
+
+For every substantial feature assignment, report central-file physical and nonblank line changes; central-class method and field changes; new feature file and class sizes; new method complexity; aggregate partial-class metrics; changed production dependencies; new or changed project references; new threshold exceedances; state ownership and lifecycle boundaries; and the reason for every central-file addition. Use the authoritative `DevelopmentTools\Invoke-ScriptDeskMetrics.ps1` runner. Features naturally add source; the objective is controlled, justified growth, not artificial reduction of total repository size.
+
+### Mandatory architectural review gate
+
+Before implementing a substantial feature:
+
+1. Codex performs bounded, read-only source and dependency investigation.
+2. Codex supplies existing contracts, integration points, and relevant evidence.
+3. ChatGPT determines the implementation design and approved boundaries.
+4. Codex implements only the authorized design and completes focused verification and complexity comparison.
+5. ChatGPT independently reviews the implementation and architectural compliance.
+6. The owner performs risk-based UAT and approves acceptance.
+7. The owner establishes the GitHub Desktop baseline.
+
+If the proposed implementation cannot satisfy these modularity requirements, stop for an architectural decision. Do not silently expand the allowed central-file scope.

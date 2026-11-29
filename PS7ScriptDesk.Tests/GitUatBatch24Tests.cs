@@ -26,20 +26,6 @@ public sealed class GitUatBatch24Tests
     }
 
     [Fact]
-    public void TerminalStartupStagesCoverConptyProcessAndReaderOwnership()
-    {
-        var terminal = TestRepositoryPaths.ReadFile("PS7ScriptDesk.PowerShell", "Services", "LiveConsoleService.cs");
-
-        Assert.Contains("startup-entered", terminal, StringComparison.Ordinal);
-        Assert.Contains("conpty-create-started", terminal, StringComparison.Ordinal);
-        Assert.Contains("conpty-create-completed", terminal, StringComparison.Ordinal);
-        Assert.Contains("process-launch-started", terminal, StringComparison.Ordinal);
-        Assert.Contains("process-launch-completed", terminal, StringComparison.Ordinal);
-        Assert.Contains("reader-started", terminal, StringComparison.Ordinal);
-        Assert.Contains("_stdoutReaderTask = Task.Run", terminal, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void StartupRemainsIndependentFromGitWorkspaceRefresh()
     {
         var viewModel = TestRepositoryPaths.ReadFile("PS7ScriptDesk.UI", "ViewModels", "MainWindowViewModel.cs");

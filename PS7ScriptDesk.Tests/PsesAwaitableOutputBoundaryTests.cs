@@ -53,11 +53,8 @@ public sealed class PsesAwaitableOutputBoundaryTests
     {
         var contract = ReadSource("PS7ScriptDesk.Application", "Interfaces", "IAwaitableTerminalOutputSource.cs");
         var pses = ReadSource("PS7ScriptDesk.PowerShell", "Services", "PsesOwnedInteractiveSessionService.cs");
-        var legacy = ReadSource("PS7ScriptDesk.PowerShell", "Services", "LiveConsoleService.cs");
-
         Assert.Contains("event Func<int, ExecutionOutputStreamKind, string, ValueTask>? VisibleOutputPublishingAsync", contract, StringComparison.Ordinal);
         Assert.Contains("IAwaitableTerminalOutputSource", pses, StringComparison.Ordinal);
-        Assert.DoesNotContain("IAwaitableTerminalOutputSource", legacy, StringComparison.Ordinal);
     }
 
     private static string ReadSource(params string[] pathParts)
