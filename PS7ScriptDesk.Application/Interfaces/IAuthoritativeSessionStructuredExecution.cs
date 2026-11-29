@@ -16,6 +16,19 @@ public interface IAuthoritativeSessionStructuredExecution
 
     string? CurrentWorkingDirectory { get; }
 
+    /// <summary>
+    /// Attempts a request-correlated native interrupt against the currently dispatched
+    /// structured operation. The implementation validates all captured session and
+    /// process identities at native input admission.
+    /// </summary>
+    Task<bool> InterruptStructuredExecutionAsync(
+        Guid requestId,
+        Guid runtimeSessionId,
+        long? runtimeGeneration,
+        int terminalGeneration,
+        int processId,
+        Action? brokerCancellation = null);
+
     Task<AuthoritativeStructuredExecutionResult> ExecuteStructuredScriptAsync(
         Guid requestId,
         int sessionGeneration,

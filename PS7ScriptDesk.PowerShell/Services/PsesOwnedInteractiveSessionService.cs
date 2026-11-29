@@ -64,6 +64,10 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     private InputOutputProbe? _pendingInputOutputProbe;
     private StructuredEchoFilter? _activeStructuredEchoFilter;
     private Guid? _activeStructuredRequestId;
+    private Guid? _structuredInterruptReservationRequestId;
+    private TaskCompletionSource? _structuredInterruptReservationSettled;
+    private bool _activeStructuredRequestDispatched;
+    private bool _activeStructuredRequestCompletionObserved;
     private Guid _runtimeSessionIdentity;
     private long? _runtimeGeneration;
     private DebuggerOwnershipSnapshot _debuggerOwnership = new(
@@ -1590,6 +1594,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         lock (_syncRoot)
         {
             _activeStructuredRequestId = requestId;
+            _activeStructuredRequestDispatched = false;
+            _activeStructuredRequestCompletionObserved = false;
             _commandInProgress = true;
         }
 
@@ -1607,9 +1613,23 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         try
         {
             var bridgeGeneration = _runtimeGeneration ?? sessionGeneration;
+            lock (_syncRoot)
+            {
+                if (_activeStructuredRequestId == requestId)
+                    _activeStructuredRequestDispatched = true;
+            }
             var result = await client.ExecuteAsync(requestId, bridgeGeneration, script, scriptScope: false, cancellationToken)
                 .ConfigureAwait(false);
             policyDiagnosticResult = result;
+            DeveloperDiagnostics.LogInfo("PSESBridge", "PSES cancellation acknowledgement was evaluated at authoritative execution completion.",
+                new Dictionary<string, object?>
+                {
+                    ["requestId"] = requestId,
+                    ["sessionGeneration"] = sessionGeneration,
+                    ["processId"] = ProcessId,
+                    ["cancellationAcknowledged"] = result.CancellationAcknowledged,
+                    ["contentOmitted"] = true
+                });
             NotifyVerifiedBridgeCompletionReadiness(requestId, sessionGeneration, result.Status);
             return result.Status switch
             {
@@ -1641,11 +1661,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                         ["policyExceptionClassification"] = PsesExecutionPolicyDiagnostics.ClassifyError(policyDiagnosticResult?.Error),
                         ["policyComparisonAvailable"] = false
                     });
-            lock (_syncRoot)
-            {
-                if (_activeStructuredRequestId == requestId) _activeStructuredRequestId = null;
-                if (IsInputWritable && !_sessionFaulted) _commandInProgress = false;
-            }
+            await SettleStructuredRequestOwnershipAsync(requestId).ConfigureAwait(false);
             _structuredExecutionGate.Release();
         }
     }
@@ -1682,6 +1698,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             lock (_syncRoot)
             {
                 _activeStructuredRequestId = requestId;
+                _activeStructuredRequestDispatched = false;
+                _activeStructuredRequestCompletionObserved = false;
                 _commandInProgress = true;
             }
 
@@ -1732,6 +1750,11 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
 
             var bridgeGeneration = _runtimeGeneration ?? sessionGeneration;
             bridgeInvocationStarted = true;
+            lock (_syncRoot)
+            {
+                if (_activeStructuredRequestId == requestId)
+                    _activeStructuredRequestDispatched = true;
+            }
             DeveloperDiagnostics.LogUserAction("PSESBridge", "RunFileBridgeSubmissionStarted", "Run File submission started through the authenticated PSES bridge.", new Dictionary<string, object?>
             {
                 ["requestId"] = requestId,
@@ -1742,6 +1765,15 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             var result = await client.ExecuteFileAsync(requestId, bridgeGeneration, snapshotPath, cancellationToken)
                 .ConfigureAwait(false);
             policyDiagnosticResult = result;
+            DeveloperDiagnostics.LogInfo("PSESBridge", "PSES Run File cancellation acknowledgement was evaluated at authoritative execution completion.",
+                new Dictionary<string, object?>
+                {
+                    ["requestId"] = requestId,
+                    ["sessionGeneration"] = sessionGeneration,
+                    ["processId"] = ProcessId,
+                    ["cancellationAcknowledged"] = result.CancellationAcknowledged,
+                    ["contentOmitted"] = true
+                });
             bridgeCompletionObserved = true;
             DeveloperDiagnostics.LogUserAction("PSESBridge", "RunFileBridgeCompletionConfirmed", "PSES bridge returned a confirmed Run File completion.", new Dictionary<string, object?>
             {
@@ -1825,11 +1857,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                         ["executionPath"] = DeveloperDiagnostics.SanitizePath(snapshotPath)
                     });
             }
-            lock (_syncRoot)
-            {
-                if (_activeStructuredRequestId == requestId) _activeStructuredRequestId = null;
-                if (IsInputWritable && !_sessionFaulted) _commandInProgress = false;
-            }
+            await SettleStructuredRequestOwnershipAsync(requestId).ConfigureAwait(false);
             _structuredExecutionGate.Release();
         }
     }
@@ -1839,6 +1867,11 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         int sessionGeneration,
         BridgeExecutionStatus status)
     {
+        lock (_syncRoot)
+        {
+            if (_activeStructuredRequestId == requestId)
+                _activeStructuredRequestCompletionObserved = true;
+        }
         if (status is not (BridgeExecutionStatus.Completed or BridgeExecutionStatus.Cancelled or BridgeExecutionStatus.Failed))
         {
             return;
@@ -1894,6 +1927,138 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 ["contentOmitted"] = true
             });
     }
+
+    public async Task<bool> InterruptStructuredExecutionAsync(
+        Guid requestId,
+        Guid runtimeSessionId,
+        long? runtimeGeneration,
+        int terminalGeneration,
+        int processId,
+        Action? brokerCancellation = null)
+    {
+        ConPtyProcess? expectedConPty;
+        TaskCompletionSource reservationSettled;
+        lock (_syncRoot)
+        {
+            expectedConPty = _conPty;
+            if (requestId == Guid.Empty || expectedConPty is null ||
+                _activeStructuredRequestId != requestId || !_commandInProgress ||
+                !_activeStructuredRequestDispatched || _activeStructuredRequestCompletionObserved ||
+                HasActiveDebuggerOwnershipLocked() ||
+                _structuredInterruptReservationRequestId.HasValue ||
+                _runtimeSessionIdentity != runtimeSessionId || _runtimeGeneration != runtimeGeneration ||
+                _generation != terminalGeneration || expectedConPty.ProcessId != processId ||
+                expectedConPty.HasExited || _shutdownRequested || _sessionFaulted)
+            {
+                return false;
+            }
+
+            _structuredInterruptReservationRequestId = requestId;
+            reservationSettled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _structuredInterruptReservationSettled = reservationSettled;
+        }
+
+        try
+        {
+            PsesEditorExecutionBridgeClient? bridgeClient;
+            lock (_syncRoot) bridgeClient = _editorBridgeClient;
+            try { brokerCancellation?.Invoke(); }
+            catch (Exception cancellationException)
+            {
+                DeveloperDiagnostics.LogException("PSESBridge", cancellationException,
+                    "Request-correlated broker cancellation callback failed before native ETX dispatch.",
+                    new Dictionary<string, object?> { ["requestId"] = requestId, ["contentOmitted"] = true });
+            }
+            if (bridgeClient is not null)
+            {
+                var cancellationDispatched = await bridgeClient.FlushActiveCancellationDispatchAsync().ConfigureAwait(false);
+                DeveloperDiagnostics.LogInfo("PSESBridge", "Request-correlated broker cancellation dispatch completed before native ETX.",
+                    new Dictionary<string, object?>
+                    {
+                        ["requestId"] = requestId,
+                        ["runtimeSessionId"] = runtimeSessionId,
+                        ["runtimeGeneration"] = runtimeGeneration,
+                        ["terminalGeneration"] = terminalGeneration,
+                        ["processId"] = processId,
+                        ["brokerCancellationFlushed"] = cancellationDispatched,
+                        ["contentOmitted"] = true
+                    });
+            }
+
+            await WriteInputCoreAsync("\u0003", CancellationToken.None, expectedConPty,
+                terminalGeneration, requestId, runtimeSessionId, runtimeGeneration).ConfigureAwait(false);
+            DeveloperDiagnostics.LogInfo("PSESBridge", "Request-correlated structured ETX was flushed to the captured ConPTY process.", new Dictionary<string, object?>
+            {
+                ["requestId"] = requestId,
+                ["runtimeSessionId"] = runtimeSessionId,
+                ["runtimeGeneration"] = runtimeGeneration,
+                ["terminalGeneration"] = terminalGeneration,
+                ["processId"] = processId,
+                ["nativeSignalFlushed"] = true,
+                ["contentOmitted"] = true
+            });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            DeveloperDiagnostics.LogException("PSESBridge", ex, "Request-correlated structured native interrupt transport failed.", new Dictionary<string, object?>
+            {
+                ["requestId"] = requestId,
+                ["runtimeSessionId"] = runtimeSessionId,
+                ["runtimeGeneration"] = runtimeGeneration,
+                ["terminalGeneration"] = terminalGeneration,
+                ["processId"] = processId,
+                ["nativeSignalFlushed"] = false,
+                ["contentOmitted"] = true
+            });
+            return false;
+        }
+        finally
+        {
+            lock (_syncRoot)
+            {
+                if (_structuredInterruptReservationRequestId == requestId)
+                {
+                    _structuredInterruptReservationRequestId = null;
+                    _structuredInterruptReservationSettled = null;
+                }
+            }
+            reservationSettled.TrySetResult();
+        }
+    }
+
+    private async Task SettleStructuredRequestOwnershipAsync(Guid requestId)
+    {
+        while (true)
+        {
+            Task? interruptSettlement = null;
+            lock (_syncRoot)
+            {
+                if (_activeStructuredRequestId != requestId)
+                    return;
+
+                if (_structuredInterruptReservationRequestId == requestId)
+                    interruptSettlement = _structuredInterruptReservationSettled?.Task;
+                else
+                {
+                    _activeStructuredRequestId = null;
+                    _activeStructuredRequestDispatched = false;
+                    _activeStructuredRequestCompletionObserved = false;
+                    if (IsInputWritable && !_sessionFaulted) _commandInProgress = false;
+                    return;
+                }
+            }
+
+            if (interruptSettlement is null)
+                return;
+            await interruptSettlement.ConfigureAwait(false);
+        }
+    }
+
+    private bool HasActiveDebuggerOwnershipLocked() =>
+        _debuggerOwnership.IsValid &&
+        _debuggerOwnership.TerminalGeneration == _generation &&
+        _debuggerOwnership.State is not (DebuggerLifecycleObservation.None or DebuggerLifecycleObservation.Terminated);
 
     public async Task<bool> StopConsoleAsync(Action<ExecutionOutputRecord>? onOutput = null)
     {
@@ -2974,23 +3139,70 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         public bool InterruptRequested { get; set; }
     }
 
-    private async Task WriteInputCoreAsync(string data, CancellationToken cancellationToken, ConPtyProcess? expectedConPty = null, int? expectedGeneration = null)
+    private async Task WriteInputCoreAsync(string data, CancellationToken cancellationToken, ConPtyProcess? expectedConPty = null, int? expectedGeneration = null,
+        Guid? expectedStructuredRequestId = null, Guid? expectedRuntimeSessionId = null, long? expectedRuntimeGeneration = null,
+        Action? onInterruptWriteAccepted = null)
     {
         // Capture the transport boundary for an actual ETX write. This is diagnostic
         // only; neither admission nor the ConPTY write waits on the trace channel.
-        var traceInterrupt = DeveloperDiagnostics.IsEnabled && data.Length == 1 && data[0] == '\u0003';
+        var isInterruptSignal = data.Length == 1 && data[0] == '\u0003';
+        var traceInterrupt = DeveloperDiagnostics.IsEnabled && isInterruptSignal;
         var interruptAdmittedAt = traceInterrupt ? Stopwatch.GetTimestamp() : 0;
         var interruptAdmittedUtc = traceInterrupt ? DateTimeOffset.UtcNow : default;
         var interruptTransportId = traceInterrupt ? Guid.NewGuid() : Guid.Empty;
         var interruptOperationId = traceInterrupt ? DeveloperDiagnostics.CurrentOperationId : null;
         ConPtyProcess conPty;
         int generation;
+        Guid runtimeSessionIdentity;
+        long? runtimeGeneration;
+        Guid? correlatedInterruptRequestId = null;
+        TaskCompletionSource? correlatedInterruptSettled = null;
+        var duplicateStructuredInterrupt = false;
         lock (_syncRoot)
         {
             conPty = expectedConPty ?? _conPty ?? throw new InvalidOperationException("PSES host is not running.");
             generation = expectedGeneration ?? _generation;
             if (!ReferenceEquals(_conPty, conPty) || generation != _generation || _shutdownRequested || _sessionFaulted || conPty.HasExited)
                 throw new InvalidOperationException("The authoritative PSES session changed before the input write was admitted.");
+            runtimeSessionIdentity = _runtimeSessionIdentity;
+            runtimeGeneration = _runtimeGeneration;
+            if (expectedStructuredRequestId is { } expectedRequestId &&
+                (_activeStructuredRequestId != expectedRequestId ||
+                 _structuredInterruptReservationRequestId != expectedRequestId ||
+                 !_activeStructuredRequestDispatched || _activeStructuredRequestCompletionObserved ||
+                 _runtimeSessionIdentity != expectedRuntimeSessionId || _runtimeGeneration != expectedRuntimeGeneration ||
+                 _generation != expectedGeneration ||
+                 HasActiveDebuggerOwnershipLocked()))
+                throw new InvalidOperationException("The request-correlated structured interrupt no longer owns this ConPTY input write.");
+            if (isInterruptSignal && _activeStructuredRequestId is { } activeRequestId &&
+                expectedStructuredRequestId is null &&
+                _activeStructuredRequestDispatched && !_activeStructuredRequestCompletionObserved &&
+                !HasActiveDebuggerOwnershipLocked())
+            {
+                if (_structuredInterruptReservationRequestId == activeRequestId)
+                {
+                    duplicateStructuredInterrupt = true;
+                }
+                else if (!_structuredInterruptReservationRequestId.HasValue)
+                {
+                    correlatedInterruptRequestId = activeRequestId;
+                    correlatedInterruptSettled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _structuredInterruptReservationRequestId = activeRequestId;
+                    _structuredInterruptReservationSettled = correlatedInterruptSettled;
+                }
+            }
+        }
+        if (duplicateStructuredInterrupt)
+        {
+            DeveloperDiagnostics.LogInfo("PSESBridge", "Duplicate native Ctrl+C was coalesced with the request's reserved structured interrupt.", new Dictionary<string, object?>
+            {
+                ["requestId"] = _activeStructuredRequestId,
+                ["terminalGeneration"] = generation,
+                ["processId"] = conPty.ProcessId,
+                ["nativeSignalWritten"] = false,
+                ["contentOmitted"] = true
+            });
+            return;
         }
         var bytes = Encoding.UTF8.GetBytes(data);
         await _terminalInputGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -3002,6 +3214,27 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             {
                 if (!ReferenceEquals(_conPty, conPty) || generation != _generation || _shutdownRequested || _sessionFaulted || conPty.HasExited)
                     throw new InvalidOperationException("The authoritative PSES session changed while the input write was waiting for admission.");
+                if (correlatedInterruptRequestId is { } requestId &&
+                    (_activeStructuredRequestId != requestId || !_activeStructuredRequestDispatched ||
+                     _activeStructuredRequestCompletionObserved || _runtimeSessionIdentity != runtimeSessionIdentity ||
+                     _runtimeGeneration != runtimeGeneration || HasActiveDebuggerOwnershipLocked()))
+                    throw new InvalidOperationException("The structured request changed while native Ctrl+C was waiting for input admission.");
+                if (expectedStructuredRequestId is { } expectedRequestId &&
+                    (_activeStructuredRequestId != expectedRequestId ||
+                     _structuredInterruptReservationRequestId != expectedRequestId ||
+                     !_activeStructuredRequestDispatched || _activeStructuredRequestCompletionObserved ||
+                     _runtimeSessionIdentity != expectedRuntimeSessionId || _runtimeGeneration != expectedRuntimeGeneration ||
+                     _generation != generation || conPty.ProcessId != expectedConPty!.ProcessId ||
+                     HasActiveDebuggerOwnershipLocked()))
+                    throw new InvalidOperationException("The structured request changed while its native interrupt was waiting for input admission.");
+                if (isInterruptSignal && correlatedInterruptRequestId is null &&
+                    expectedStructuredRequestId is null &&
+                    _activeStructuredRequestId is { } activeRequestId &&
+                    _structuredInterruptReservationRequestId == activeRequestId)
+                {
+                    // The toolbar operation already owns the request-correlated ETX.
+                    return;
+                }
                 if (DeveloperDiagnostics.IsEnabled && (data.Contains('\r') || data.Contains('\n')))
                 {
                     inputProbe = new InputOutputProbe(DeveloperDiagnostics.CurrentOperationId, generation, conPty.ProcessId, Stopwatch.GetTimestamp());
@@ -3022,6 +3255,16 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 });
             var interruptWriteStartedAt = traceInterrupt ? Stopwatch.GetTimestamp() : 0;
             await conPty.Input.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (isInterruptSignal && expectedStructuredRequestId.HasValue)
+            {
+                try { onInterruptWriteAccepted?.Invoke(); }
+                catch (Exception cancellationException)
+                {
+                    DeveloperDiagnostics.LogException("PSESBridge", cancellationException,
+                        "Request-correlated broker cancellation callback failed after native ETX write acceptance.",
+                        new Dictionary<string, object?> { ["requestId"] = expectedStructuredRequestId, ["nativeSignalWriteAccepted"] = true, ["contentOmitted"] = true });
+                }
+            }
             await conPty.Input.FlushAsync(cancellationToken).ConfigureAwait(false);
             if (traceInterrupt)
             {
@@ -3077,6 +3320,18 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         finally
         {
             _terminalInputGate.Release();
+            if (correlatedInterruptRequestId is { } requestId && correlatedInterruptSettled is not null)
+            {
+                lock (_syncRoot)
+                {
+                    if (_structuredInterruptReservationRequestId == requestId)
+                    {
+                        _structuredInterruptReservationRequestId = null;
+                        _structuredInterruptReservationSettled = null;
+                    }
+                }
+                correlatedInterruptSettled.TrySetResult();
+            }
         }
     }
 

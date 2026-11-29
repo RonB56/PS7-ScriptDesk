@@ -19,6 +19,7 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
     private readonly string _bridgeGeneration;
     private readonly int _processId;
     private ActiveRequestIdentity? _activeRequest;
+    private Task<bool>? _activeCancellationDispatchTask;
     private int _disposed;
     private int _faulted;
 
@@ -100,6 +101,7 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
                 ThrowIfDisposed();
                 if (_activeRequest is not null)
                     throw new InvalidOperationException("A PSES bridge request identity is already active.");
+                _activeCancellationDispatchTask = null;
                 Volatile.Write(ref _activeRequest, publishedRequest);
             }
             var request = new BridgeMessage
@@ -113,7 +115,7 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
             using var cancelRegistration = cancellationToken.Register(static state =>
             {
                 var tuple = ((PsesEditorExecutionBridgeClient Client, ActiveRequestIdentity Identity))state!;
-                _ = tuple.Client.SendCancelBestEffortAsync(tuple.Identity, false);
+                _ = tuple.Client.StartCancellationDispatch(tuple.Identity);
             }, (this, publishedRequest));
 
             var cancellationAcknowledged = false;
@@ -154,7 +156,11 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
             lock (_activeRequestSync)
             {
                 completedIdentity = ReferenceEquals(_activeRequest, activeRequest) ? _activeRequest : null;
-                if (completedIdentity is not null) Volatile.Write(ref _activeRequest, null);
+                if (completedIdentity is not null)
+                {
+                    Volatile.Write(ref _activeRequest, null);
+                    _activeCancellationDispatchTask = null;
+                }
             }
             completedIdentity?.Settled.TrySetResult(true);
             _requestGate.Release();
@@ -172,20 +178,30 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
             throw new InvalidDataException("The PSES bridge response belonged to a stale or incompatible session.");
     }
 
-    private async Task SendCancelBestEffortAsync(ActiveRequestIdentity identity, bool duringDispose)
+    private Task<bool> StartCancellationDispatch(ActiveRequestIdentity identity)
+    {
+        lock (_activeRequestSync)
+        {
+            if (!ReferenceEquals(_activeRequest, identity)) return Task.FromResult(false);
+            return _activeCancellationDispatchTask ??= SendCancelBestEffortAsync(identity, duringDispose: false);
+        }
+    }
+
+    private async Task<bool> SendCancelBestEffortAsync(ActiveRequestIdentity identity, bool duringDispose)
     {
         try
         {
-            if (!duringDispose && !ReferenceEquals(Volatile.Read(ref _activeRequest), identity)) return;
-            if (Volatile.Read(ref _faulted) != 0) return;
+            if (!duringDispose && !ReferenceEquals(Volatile.Read(ref _activeRequest), identity)) return false;
+            if (Volatile.Read(ref _faulted) != 0) return false;
             await WriteMessageAsync(new BridgeMessage
             {
                 Operation = "cancel", RequestId = identity.RequestId, ProcessId = _processId, Generation = _bridgeGeneration,
                 HostInstanceId = _hostInstanceId, RunspaceInstanceId = _runspaceInstanceId,
                 SessionGeneration = identity.SessionGeneration, ProtocolVersion = 1
             }, _lifetime.Token).ConfigureAwait(false);
+            return true;
         }
-        catch (Exception) { }
+        catch (Exception) { return false; }
     }
 
     public async Task<bool> RequestActiveCancellationAsync()
@@ -193,10 +209,18 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
         var identity = Volatile.Read(ref _activeRequest);
         if (identity is not null && ReferenceEquals(identity, Volatile.Read(ref _activeRequest)))
         {
-            await SendCancelBestEffortAsync(identity, false).ConfigureAwait(false);
+            await StartCancellationDispatch(identity).ConfigureAwait(false);
             return true;
         }
         return false;
+    }
+
+    public Task<bool> FlushActiveCancellationDispatchAsync()
+    {
+        var identity = Volatile.Read(ref _activeRequest);
+        if (identity is not null && ReferenceEquals(identity, Volatile.Read(ref _activeRequest)))
+            return StartCancellationDispatch(identity);
+        return Task.FromResult(false);
     }
 
     private async Task WriteMessageAsync(BridgeMessage message, CancellationToken cancellationToken)

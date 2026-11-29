@@ -52,10 +52,12 @@ namespace PS7ScriptDesk.UI.ViewModels
         private readonly TerminalRecoveryCircuitBreaker _terminalRecoveryCircuitBreaker = new();
         private CancellationTokenSource? _runtimeLaunchVerificationCancellationTokenSource;
         private int _runtimeLaunchVerificationGeneration;
+        private long _terminalInputOperationSequence;
         private bool _runtimeLaunchVerificationWarningShown;
         private bool _runtimeReplacementPromptShown;
         private CancellationTokenSource? _structuredExecutionCancellation;
         private Guid? _activeStructuredExecutionRequestId;
+        private Guid? _structuredInterruptRequestId;
         private Guid? _activeCoordinatorExecutionRequestId;
         private Guid? _activeInternalTerminalCommandRequestId;
         private int _activeInternalTerminalCommandGeneration;
@@ -273,9 +275,21 @@ namespace PS7ScriptDesk.UI.ViewModels
             _restApiPublishWizardService = restApiPublishWizardService;
             _editorExecutionAdapter = editorExecutionAdapter;
             _executionCoordinator = executionCoordinator;
-            _interactiveTerminalCoordinator = interactiveTerminalCoordinator ?? new InteractiveTerminalCoordinator();
+            var terminalStateSynchronization = new InteractiveTerminalStateSynchronization();
+            _interactiveTerminalCoordinator = interactiveTerminalCoordinator ?? new InteractiveTerminalCoordinator(terminalStateSynchronization);
             _interactiveTerminalCoordinator.StateChanged += OnInteractiveTerminalStateChanged;
-            _terminalOutputMultiplexer = terminalOutputMultiplexer ?? new TerminalOutputMultiplexer();
+            var createdTerminalOutputMultiplexer = terminalOutputMultiplexer is null;
+            _terminalOutputMultiplexer = terminalOutputMultiplexer ?? new TerminalOutputMultiplexer(terminalStateSynchronization);
+            if (_interactiveTerminalCoordinator is InteractiveTerminalCoordinator concreteCoordinator)
+                InteractiveTerminalStateSynchronization.Bind(concreteCoordinator, _terminalOutputMultiplexer, terminalStateSynchronization);
+            if (createdTerminalOutputMultiplexer)
+            {
+                var terminalSnapshot = _interactiveTerminalCoordinator.Snapshot;
+                _terminalOutputMultiplexer.TryReplaceInteractiveGeneration(
+                    terminalSnapshot.Generation,
+                    terminalSnapshot.State,
+                    "Initialized from the interactive coordinator snapshot.");
+            }
             if (_executionCoordinator is not null)
             {
                 _executionCoordinator.EventPublished += OnCoordinatorExecutionEvent;
@@ -1182,6 +1196,24 @@ namespace PS7ScriptDesk.UI.ViewModels
                     OnPropertyChanged();
                 }
             }
+        }
+
+        private bool IsInputOwnershipRuntimeCurrent(PowerShellRuntimeSessionSnapshot? captured)
+        {
+            if (IsExecutionRunning || IsStopInProgress || IsDebugSessionActive || _liveConsoleService.IsCommandInProgress)
+                return false;
+            if (_runtimeSessionCoordinator is null)
+                return captured is null;
+            if (captured is null)
+                return false;
+            var current = _runtimeSessionCoordinator.Snapshot;
+            return current.SessionId == captured.SessionId &&
+                   current.Generation == captured.Generation &&
+                   current.State == captured.State &&
+                   current.LifecyclePhase == captured.LifecyclePhase &&
+                   current.InputWritable &&
+                   current.LifecyclePhase == PowerShellRuntimeLifecyclePhase.Stable &&
+                   current.State == PowerShellRuntimeSessionState.Ready;
         }
 
         /// <summary>
@@ -2192,23 +2224,35 @@ namespace PS7ScriptDesk.UI.ViewModels
 
             try
             {
+                var inputOperationOrder = Interlocked.Increment(ref _terminalInputOperationSequence);
+                var capturedSnapshotsValid = _interactiveTerminalCoordinator.TryCaptureInputOwnershipSnapshots(
+                    _terminalOutputMultiplexer,
+                    out var interactiveBeforeInput,
+                    out var multiplexerBeforeInput);
                 var inputClass = TerminalInputClassifier.Classify(data);
-                var interactiveStateBeforeInput = _interactiveTerminalCoordinator.State;
-                var requestedInputState = string.Equals(inputClass, "CtrlC", StringComparison.Ordinal)
-                    ? InteractiveTerminalState.InteractiveCommandRunning
-                    : TerminalInputClassifier.EstablishesUserEditOwnership(inputClass)
-                        ? (data.Contains('\r') || data.Contains('\n') ? InteractiveTerminalState.InteractiveCommandRunning : InteractiveTerminalState.InteractiveInputEditing)
-                        : interactiveStateBeforeInput;
+                var interactiveStateBeforeInput = interactiveBeforeInput.State;
+                TerminalInputOwnershipPolicy.TryGetOwnershipState(inputClass, data, interactiveStateBeforeInput, out var requestedInputState);
                 var runtimeBeforeInput = _runtimeSessionCoordinator?.Snapshot;
+                var runtimeOwnerActive = TerminalInputOwnershipPolicy.HasActiveExecutionOwner(
+                    IsExecutionRunning,
+                    IsStopInProgress,
+                    IsDebugSessionActive,
+                    _liveConsoleService.IsCommandInProgress,
+                    runtimeBeforeInput);
                 DeveloperDiagnostics.LogInfo("Terminal", "Console input ownership decision started.", new Dictionary<string, object?>
                 {
                     ["inputClass"] = inputClass,
                     ["inputLength"] = data.Length,
                     ["previousInteractiveState"] = interactiveStateBeforeInput.ToString(),
                     ["requestedInteractiveState"] = requestedInputState.ToString(),
-                    ["sessionGeneration"] = runtimeBeforeInput?.Generation,
+                    ["runtimeGeneration"] = runtimeBeforeInput?.Generation,
+                    ["terminalGeneration"] = interactiveBeforeInput.Generation,
+                    ["interactionRevision"] = interactiveBeforeInput.Revision,
+                    ["multiplexerRevision"] = multiplexerBeforeInput.Revision,
+                    ["inputOperationOrder"] = inputOperationOrder,
                     ["runtimeState"] = runtimeBeforeInput?.State.ToString(),
                     ["runtimeInputWritable"] = runtimeBeforeInput?.InputWritable,
+                    ["runtimeOwnerActive"] = runtimeOwnerActive,
                     ["executionRunning"] = IsExecutionRunning,
                     ["cancellationRequested"] = _structuredExecutionCancellation?.IsCancellationRequested,
                     ["contentOmitted"] = true
@@ -2216,7 +2260,9 @@ namespace PS7ScriptDesk.UI.ViewModels
                 AppLogger.Debug("Console", $"ViewModel forwarding raw terminal input to LiveConsoleService. Length={data.Length}.");
                 if (_runtimeSessionCoordinator is not null)
                 {
-                    var session = _runtimeSessionCoordinator.Snapshot;
+                    var session = runtimeBeforeInput;
+                    if (session is null)
+                        throw new InvalidOperationException("The runtime session snapshot was unavailable at input admission.");
                     await _runtimeSessionCoordinator.WriteRawInputAsync(
                         session.SessionId,
                         session.Generation,
@@ -2228,21 +2274,17 @@ namespace PS7ScriptDesk.UI.ViewModels
                 }
                 // Update interactive ownership only after the active transport
                 // admits the bytes. Rejected input must not strand Run disabled.
-                if (string.Equals(inputClass, "CtrlC", StringComparison.Ordinal))
-                {
-                    _interactiveTerminalCoordinator.SetState(InteractiveTerminalState.InteractiveCommandRunning,
-                        "Ctrl+C was forwarded; waiting for the backend prompt.");
-                    _terminalOutputMultiplexer.SetInteractiveState(InteractiveTerminalState.InteractiveCommandRunning,
-                        "Ctrl+C was forwarded; waiting for the backend prompt.");
-                }
-                else if (TerminalInputClassifier.EstablishesUserEditOwnership(inputClass))
-                {
-                    var inputState = data.Contains('\r') || data.Contains('\n')
-                        ? InteractiveTerminalState.InteractiveCommandRunning
-                        : InteractiveTerminalState.InteractiveInputEditing;
-                    _interactiveTerminalCoordinator.SetState(inputState, "User input was admitted by the interactive terminal.");
-                    _terminalOutputMultiplexer.SetInteractiveState(inputState, "User input was admitted by the interactive terminal.");
-                }
+                if (capturedSnapshotsValid)
+                    TerminalInputOwnershipPolicy.TryPublishAcceptedInput(
+                        _interactiveTerminalCoordinator,
+                        _terminalOutputMultiplexer,
+                        interactiveBeforeInput,
+                        multiplexerBeforeInput,
+                        inputOperationOrder,
+                        inputClass,
+                        data,
+                        runtimeOwnerActive,
+                        () => IsInputOwnershipRuntimeCurrent(runtimeBeforeInput));
                 Interlocked.Exchange(ref _terminalInputRejectionEpisode, 0);
                 DeveloperDiagnostics.LogInfo("Terminal", "Console input write accepted.", new Dictionary<string, object?>
                 {
@@ -5135,6 +5177,11 @@ namespace PS7ScriptDesk.UI.ViewModels
                         _structuredExecutionCancellation?.Dispose();
                         _structuredExecutionCancellation = null;
                     }
+                    if (_structuredInterruptRequestId == request.RequestId)
+                    {
+                        _structuredInterruptRequestId = null;
+                        IsStopInProgress = false;
+                    }
                     _activeCoordinatorExecutionRequestId = null;
                     if (!structuredRequestCompleted)
                     {
@@ -5504,7 +5551,6 @@ namespace PS7ScriptDesk.UI.ViewModels
                     ["contentOmitted"] = true
                 });
             }
-            ClearDeferredStructuredPromptObservation("StopOrInterruptRequested");
             var resetWaitingForRuntimeLease = Volatile.Read(ref _resetConsoleInProgress) != 0;
             if (IsStopInProgress && !resetWaitingForRuntimeLease)
             {
@@ -5513,20 +5559,93 @@ namespace PS7ScriptDesk.UI.ViewModels
 
             if (_activeStructuredExecutionRequestId.HasValue && _structuredExecutionCancellation is not null)
             {
-                StatusText = "Cancelling structured editor execution...";
-                AppLogger.Info("Console", $"Structured editor execution cancellation requested. RequestId={_activeStructuredExecutionRequestId.Value:N}.");
+                var requestId = _activeStructuredExecutionRequestId.Value;
+                var runtime = _runtimeSessionCoordinator?.Snapshot;
+                var terminalGeneration = _liveConsoleService.CurrentSessionGeneration;
+                var processId = _liveConsoleService.ProcessId;
+                var interruptService = _liveConsoleService as IAuthoritativeSessionStructuredExecution;
+                var cancellation = _structuredExecutionCancellation;
+                void CancelCapturedRequest()
+                {
+                    try
+                    {
+                        if (!cancellation.IsCancellationRequested)
+                            cancellation.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // The matching request may have settled while ETX was being admitted.
+                    }
+                }
+                _structuredInterruptRequestId = requestId;
+                IsStopInProgress = true;
+                StatusText = "Interrupting structured editor execution...";
+                AppLogger.Info("Console", $"Structured editor execution interruption requested. RequestId={requestId:N}.");
                 DeveloperDiagnostics.LogUserAction(
                     "Terminal",
                     "StructuredEditorInterrupt",
-                    "Interrupt routed to structured editor broker cancellation.",
+                    "Interrupt reserved for request-correlated native transport before broker cancellation.",
                     new Dictionary<string, object?>
                     {
-                        ["requestId"] = _activeStructuredExecutionRequestId.Value,
-                        ["interactiveInterruptAttempted"] = false
+                        ["requestId"] = requestId,
+                        ["interactiveInterruptAttempted"] = true,
+                        ["runtimeSessionId"] = runtime?.SessionId,
+                        ["runtimeGeneration"] = runtime?.Generation,
+                        ["terminalGeneration"] = terminalGeneration,
+                        ["processId"] = processId,
+                        ["contentOmitted"] = true
                     });
-                _structuredExecutionCancellation.Cancel();
+                var nativeSignalFlushed = false;
+                try
+                {
+                    if (interruptService is not null && processId is { } expectedProcessId)
+                    {
+                        nativeSignalFlushed = await interruptService.InterruptStructuredExecutionAsync(
+                            requestId,
+                            runtime?.SessionId ?? Guid.Empty,
+                            runtime?.Generation,
+                            terminalGeneration,
+                            expectedProcessId,
+                            CancelCapturedRequest).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DeveloperDiagnostics.LogException("PSESBridge", ex, "Structured native interrupt admission failed; request-specific broker cancellation will still be requested.", new Dictionary<string, object?>
+                    {
+                        ["requestId"] = requestId,
+                        ["terminalGeneration"] = terminalGeneration,
+                        ["processId"] = processId,
+                        ["contentOmitted"] = true
+                    });
+                }
+
+                // A rejected or failed native write still retains the cooperative
+                // request-specific cancellation path. Successful ETX writes invoke
+                // this callback at the transport boundary before yielding to the UI.
+                if (!nativeSignalFlushed)
+                    CancelCapturedRequest();
+                await PostToUiAsync(() =>
+                {
+                    if (_activeStructuredExecutionRequestId == requestId && _structuredInterruptRequestId == requestId)
+                    {
+                        StatusText = nativeSignalFlushed
+                            ? "Interrupt sent; waiting for structured execution to settle..."
+                            : "Cancellation requested; waiting for structured execution to settle...";
+                    }
+                }).ConfigureAwait(false);
+                DeveloperDiagnostics.LogInfo("PSESBridge", "Structured interruption attempt finished; authoritative request settlement remains pending.", new Dictionary<string, object?>
+                {
+                    ["requestId"] = requestId,
+                    ["nativeSignalFlushed"] = nativeSignalFlushed,
+                    ["brokerCancellationRequested"] = cancellation.IsCancellationRequested,
+                    ["settlementClaimed"] = false,
+                    ["contentOmitted"] = true
+                });
                 return;
             }
+
+            ClearDeferredStructuredPromptObservation("StopOrInterruptRequested");
 
             if (resetWaitingForRuntimeLease)
             {

@@ -43,6 +43,11 @@ namespace PS7ScriptDesk.Shell.Controls
         private const int Bug006VtCaptureMaxWriteBytes = 8 * 1024;
         private const int Bug006VtCaptureMaxTotalBytes = 64 * 1024;
         private static readonly string? Bug006VtCaptureDirectory = Environment.GetEnvironmentVariable(Bug006VtCaptureDirectoryEnvironmentVariable);
+        private long _interactionRoutingVersion;
+        private readonly object _interactionContextSync = new();
+        private string _interactionDebuggerState = "Inactive";
+        private bool _interactionNativeInputOwned;
+        private string _interactionContextToken = string.Empty;
         private static readonly object Bug006VtCaptureSync = new();
         private static readonly bool Bug006VtCaptureEnabled =
             ResizeForensicsTrace.Enabled &&
@@ -1120,6 +1125,12 @@ namespace PS7ScriptDesk.Shell.Controls
                 });
 
                 term.onData(function (data) { post({ type: 'input', data: data }); });
+                window.ps7InteractionContext = { version: 0, debuggerState: 'Inactive', nativeInputOwned: false, token: '' };
+                window.ps7SetInteractionContext = function(version, debuggerState, nativeInputOwned, token) {
+                  if (!Number.isSafeInteger(version) || version <= window.ps7InteractionContext.version) return false;
+                  window.ps7InteractionContext = { version: version, debuggerState: debuggerState, nativeInputOwned: nativeInputOwned === true, token: token };
+                  return true;
+                };
                 var lastRequestedCols = 0;
                 var lastRequestedRows = 0;
                 var pendingResizeCommit = null;
@@ -1143,6 +1154,26 @@ namespace PS7ScriptDesk.Shell.Controls
                 // Ctrl+Shift+F6 is the documented accessibility override to leave xterm.
                 term.attachCustomKeyEventHandler(function(e) {
                   if (e.type !== 'keydown') return true;
+
+                  const route = window.ps7InteractionContext;
+                  const modifiersExact = !e.altKey && !e.metaKey;
+                  const activeDebugger = route.debuggerState !== 'Inactive';
+                  const pausedDebugger = route.debuggerState === 'Paused';
+                  if (modifiersExact && activeDebugger && !route.nativeInputOwned) {
+                    let command = null;
+                    if (!e.ctrlKey && !e.shiftKey && e.key === 'F5') command = 'debug_continue';
+                    else if (!e.ctrlKey && !e.shiftKey && e.key === 'F10') command = 'debug_step_over';
+                    else if (!e.ctrlKey && !e.shiftKey && e.key === 'F11') command = 'debug_step_into';
+                    else if (!e.ctrlKey && e.shiftKey && e.key === 'F11') command = 'debug_step_out';
+                    else if (e.ctrlKey && !e.shiftKey && e.key === 'F5') command = 'reserved_run_file';
+                    else if (!e.ctrlKey && e.shiftKey && e.key === 'F5') command = 'debug_stop';
+                    else if (!e.ctrlKey && !e.shiftKey && e.key === 'F8') command = 'reserved_run_selection';
+                    else if (pausedDebugger && !route.nativeInputOwned && !e.ctrlKey && !e.shiftKey && /^F(?:[1-9]|1[0-2])$/.test(e.key)) command = 'reserved_debugger_function_key';
+                    if (command !== null) {
+                      post({ type: 'app_shortcut', command: command + ':' + route.version, contextToken: route.token });
+                      return false;
+                    }
+                  }
 
                   if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key === 'F6') {
                     post({ type: 'app_shortcut', command: 'leave_terminal' });
@@ -1790,6 +1821,37 @@ namespace PS7ScriptDesk.Shell.Controls
         /// <summary>Fires when xterm.js captures a keyboard gesture that belongs to the host app, such as Ctrl+F or Ctrl+H.</summary>
         public event Action<string>? AppShortcutRequested;
 
+        public long InteractionRoutingVersion => Volatile.Read(ref _interactionRoutingVersion);
+
+        public void UpdateInteractionRoutingContext(string debuggerState, bool nativeInputOwned, string contextToken)
+        {
+            long version;
+            lock (_interactionContextSync)
+            {
+                _interactionDebuggerState = debuggerState;
+                _interactionNativeInputOwned = nativeInputOwned;
+                _interactionContextToken = contextToken;
+                version = Interlocked.Increment(ref _interactionRoutingVersion);
+            }
+            _ = Dispatcher.BeginInvoke(new Action(async () =>
+            {
+                if (!TryGetCoreWebView2("InteractionRoutingContext", out var coreWebView2))
+                    return;
+                try
+                {
+                    var stateJson = JsonSerializer.Serialize(debuggerState);
+                    var nativeInputOwnedJson = JsonSerializer.Serialize(nativeInputOwned);
+                    var tokenJson = JsonSerializer.Serialize(contextToken);
+                    await coreWebView2.ExecuteScriptAsync($"window.ps7SetInteractionContext && window.ps7SetInteractionContext({version}, {stateJson}, {nativeInputOwnedJson}, {tokenJson});").ConfigureAwait(true);
+                }
+                catch (Exception ex)
+                {
+                    DeveloperDiagnostics.LogException("Terminal", ex, "Failed to update the versioned terminal keyboard-routing context.",
+                        new Dictionary<string, object?> { ["contextVersion"] = version, ["debuggerState"] = debuggerState });
+                }
+            }));
+        }
+
         /// <summary>Current WebView2/xterm renderer identity for diagnostics and UAT correlation.</summary>
         public int RendererGeneration => Volatile.Read(ref _rendererInstanceGeneration);
 
@@ -2135,6 +2197,21 @@ namespace PS7ScriptDesk.Shell.Controls
                 try
                 {
                     var title = currentCoreWebView2.DocumentTitle;
+                    string interactionState;
+                    bool nativeInputOwned;
+                    string interactionToken;
+                    long contextVersion;
+                    lock (_interactionContextSync)
+                    {
+                        interactionState = _interactionDebuggerState;
+                        nativeInputOwned = _interactionNativeInputOwned;
+                        interactionToken = _interactionContextToken;
+                        contextVersion = _interactionRoutingVersion;
+                    }
+                    var stateJson = JsonSerializer.Serialize(interactionState);
+                    var nativeInputOwnedJson = JsonSerializer.Serialize(nativeInputOwned);
+                    var tokenJson = JsonSerializer.Serialize(interactionToken);
+                    _ = currentCoreWebView2.ExecuteScriptAsync($"window.ps7SetInteractionContext && window.ps7SetInteractionContext({contextVersion}, {stateJson}, {nativeInputOwnedJson}, {tokenJson});");
                     System.Diagnostics.Debug.WriteLine(
                         $"[TerminalControl] NavigationCompleted — success | title={title}");
                 }

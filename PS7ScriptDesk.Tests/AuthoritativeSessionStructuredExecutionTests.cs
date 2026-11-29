@@ -81,6 +81,7 @@ public sealed class AuthoritativeSessionStructuredExecutionTests
         public int? ProcessId => 45620;
         public int SessionGeneration => 7;
         public string? CurrentWorkingDirectory => Environment.CurrentDirectory;
+        public Task<bool> InterruptStructuredExecutionAsync(Guid requestId, Guid runtimeSessionId, long? runtimeGeneration, int terminalGeneration, int processId, Action? brokerCancellation = null) => Task.FromResult(false);
         public int InvocationCount { get; private set; }
         public int? LastProcessId { get; private set; }
         public int LastGeneration { get; private set; }

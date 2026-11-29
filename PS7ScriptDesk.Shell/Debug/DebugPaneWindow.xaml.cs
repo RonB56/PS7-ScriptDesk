@@ -19,6 +19,8 @@ namespace PS7ScriptDesk.Shell.Debug
 
         public event EventHandler? RemoveSelectedBreakpointRequested;
 
+        public event Action<KeyEventArgs>? ApplicationFunctionKeyRequested;
+
         public int SelectedTabIndex => DebugTabControl.SelectedIndex;
 
         public object? SelectedBreakpointItem => DebugBreakpointsGrid.SelectedItem;
@@ -35,13 +37,20 @@ namespace PS7ScriptDesk.Shell.Debug
 
         private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
         {
-            if (e.Key != Key.F1)
+            var key = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (key == Key.F1 && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                e.Handled = true;
+                ContextHelp.OpenForFocusedElement(this);
+                return;
+            }
+
+            if (key is < Key.F1 or > Key.F12)
             {
                 return;
             }
 
-            e.Handled = true;
-            ContextHelp.OpenForFocusedElement(this);
+            ApplicationFunctionKeyRequested?.Invoke(e);
         }
 
         public void SetSelectedTabIndex(int selectedIndex)

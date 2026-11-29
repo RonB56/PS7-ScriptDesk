@@ -5,7 +5,8 @@ namespace PS7ScriptDesk.Application.Services;
 
 public sealed class TerminalOutputMultiplexer
 {
-    private readonly object _syncRoot = new();
+    private InteractiveTerminalStateSynchronization _synchronization;
+    private object _syncRoot => _synchronization.SyncRoot;
     private InteractiveTerminalSnapshot _interactiveSnapshot = new(
         0,
         InteractiveTerminalState.Unavailable,
@@ -13,6 +14,31 @@ public sealed class TerminalOutputMultiplexer
         DateTimeOffset.UtcNow);
     private Guid? _activeEditorRequestId;
     private Guid? _activeInternalCommandRequestId;
+
+    public TerminalOutputMultiplexer(InteractiveTerminalStateSynchronization? synchronization = null)
+    {
+        _synchronization = synchronization ?? new InteractiveTerminalStateSynchronization();
+    }
+
+    internal void BindSynchronization(InteractiveTerminalStateSynchronization synchronization)
+    {
+        _synchronization = synchronization ?? throw new ArgumentNullException(nameof(synchronization));
+    }
+
+    internal InteractiveTerminalStateSynchronization Synchronization => _synchronization;
+    internal InteractiveTerminalSnapshot InteractiveSnapshotUnsafe => _interactiveSnapshot;
+    internal bool HasExecutionOwnerUnsafe => _activeEditorRequestId.HasValue || _activeInternalCommandRequestId.HasValue;
+
+    internal void SetInputOwnershipUnsafe(InteractiveTerminalState state, string? reason)
+    {
+        _interactiveSnapshot = _interactiveSnapshot with
+        {
+            State = state,
+            Reason = reason,
+            Timestamp = DateTimeOffset.UtcNow,
+            Revision = _interactiveSnapshot.Revision + 1
+        };
+    }
 
     public InteractiveTerminalSnapshot InteractiveSnapshot
     {
@@ -44,7 +70,8 @@ public sealed class TerminalOutputMultiplexer
             {
                 State = state,
                 Reason = reason,
-                Timestamp = DateTimeOffset.UtcNow
+                Timestamp = DateTimeOffset.UtcNow,
+                Revision = _interactiveSnapshot.Revision + 1
             };
         }
     }
@@ -74,7 +101,8 @@ public sealed class TerminalOutputMultiplexer
                 generation,
                 state,
                 reason,
-                DateTimeOffset.UtcNow);
+                DateTimeOffset.UtcNow,
+                _interactiveSnapshot.Revision + 1);
             if (generationChanged)
             {
                 _activeInternalCommandRequestId = null;
@@ -104,6 +132,7 @@ public sealed class TerminalOutputMultiplexer
             }
 
             _activeEditorRequestId = requestId;
+            _interactiveSnapshot = _interactiveSnapshot with { Revision = _interactiveSnapshot.Revision + 1 };
             rejectionReason = string.Empty;
             return true;
         }
@@ -116,6 +145,7 @@ public sealed class TerminalOutputMultiplexer
             if (_activeEditorRequestId == requestId)
             {
                 _activeEditorRequestId = null;
+                _interactiveSnapshot = _interactiveSnapshot with { Revision = _interactiveSnapshot.Revision + 1 };
             }
         }
     }
@@ -149,7 +179,8 @@ public sealed class TerminalOutputMultiplexer
             {
                 State = InteractiveTerminalState.InteractiveCommandRunning,
                 Reason = "An internal terminal command owns interactive admission.",
-                Timestamp = DateTimeOffset.UtcNow
+                Timestamp = DateTimeOffset.UtcNow,
+                Revision = _interactiveSnapshot.Revision + 1
             };
             rejectionReason = string.Empty;
             return true;
@@ -170,7 +201,8 @@ public sealed class TerminalOutputMultiplexer
             {
                 State = nextState,
                 Reason = reason,
-                Timestamp = DateTimeOffset.UtcNow
+                Timestamp = DateTimeOffset.UtcNow,
+                Revision = _interactiveSnapshot.Revision + 1
             };
             return true;
         }

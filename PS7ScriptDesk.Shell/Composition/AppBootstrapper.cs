@@ -129,6 +129,7 @@ namespace PS7ScriptDesk.Shell.Composition
                     ["developerDiagnosticsEnabled"] = applicationSettings.IsDeveloperDiagnosticsEnabled
                 });
 
+            var terminalStateSynchronization = new InteractiveTerminalStateSynchronization();
             var viewModel = new MainWindowViewModel(
                 workspaceService,
                 runtimeService,
@@ -145,8 +146,8 @@ namespace PS7ScriptDesk.Shell.Composition
                 documentRecoveryService,
                 editorExecutionAdapter,
                 effectiveExecutionFeatureGate,
-                new InteractiveTerminalCoordinator(),
-                new TerminalOutputMultiplexer(),
+                new InteractiveTerminalCoordinator(terminalStateSynchronization),
+                new TerminalOutputMultiplexer(terminalStateSynchronization),
                 gitService,
                 userPromptService,
                 gitWorkspaceCoordinator,

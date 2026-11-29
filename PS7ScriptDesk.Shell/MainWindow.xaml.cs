@@ -50,6 +50,7 @@ using PS7ScriptDesk.Shell.Controls;
 using PS7ScriptDesk.Shell.Debug;
 using PS7ScriptDesk.Shell.Editor;
 using PS7ScriptDesk.Shell.Help;
+using PS7ScriptDesk.Shell.Interaction;
 using PS7ScriptDesk.Shell.Layout;
 using PS7ScriptDesk.Shell.Native;
 using PS7ScriptDesk.Shell.Presentation;
@@ -584,6 +585,8 @@ namespace PS7ScriptDesk.Shell
                     }
                 });
             InitializeComponent();
+            if (_runtimeSessionCoordinator is not null)
+                _runtimeSessionCoordinator.StateChanged += RuntimeSessionCoordinator_StateChanged;
             _storeUpdatePresenter = new StoreUpdatePresenter(this, StoreUpdateBannerHost, status =>
             {
                 if (ViewModel is not null)
@@ -2209,6 +2212,99 @@ namespace PS7ScriptDesk.Shell
             var isShift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
             var isAlt = (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt;
 
+            var resolvedKey = DebuggerCommandRouting.ResolveKey(e.Key, e.SystemKey);
+            if (resolvedKey is >= Key.F1 and <= Key.F12)
+            {
+                var debugState = _debugSession?.CurrentState switch
+                {
+                    DebugSessionState.Paused => InteractionDebuggerState.Paused,
+                    DebugSessionState.Starting => InteractionDebuggerState.Starting,
+                    DebugSessionState.Stopped => InteractionDebuggerState.Stopping,
+                    DebugSessionState.Running => _debugExecutionControlGate.IsBusy
+                        ? InteractionDebuggerState.ControlPending
+                        : InteractionDebuggerState.Running,
+                    null => InteractionDebuggerState.Inactive,
+                    _ => InteractionDebuggerState.Running
+                };
+                var terminalState = ViewModel.InteractiveTerminalCoordinatorState;
+                var terminalFocused = TerminalConsole.IsKeyboardFocusWithin;
+                var decision = InteractionCommandRouter.Route(
+                    e.Key,
+                    e.SystemKey,
+                    Keyboard.Modifiers,
+                    new InteractionRouteContext(
+                        TerminalFocused: terminalFocused,
+                        EditorFocused: FindActiveEditor()?.IsKeyboardFocusWithin == true,
+                        ModalHandling: false,
+                        NativeInputOwned: terminalFocused && terminalState == InteractiveTerminalState.InteractiveInputEditing,
+                        TerminalInputUnfinished: terminalState == InteractiveTerminalState.InteractiveInputEditing,
+                        ExecutionBusy: ViewModel.IsExecutionRunning || ViewModel.IsDebugSessionActive || !ViewModel.IsRunAvailable,
+                        DebuggerState: debugState));
+
+                if (decision.Outcome == InteractionRouteOutcome.Consume)
+                {
+                    e.Handled = true;
+                    return;
+                }
+
+                if (decision.Outcome == InteractionRouteOutcome.Execute)
+                {
+                    e.Handled = true;
+                    switch (decision.Command)
+                    {
+                        case InteractionCommand.Help:
+                        {
+                            var activeEditor = FindActiveEditor();
+                            if (activeEditor is not null && activeEditor.IsKeyboardFocusWithin)
+                            {
+                                var quickInfoShown = await ShowEditorQuickInfoAtCaretAsync(activeEditor, updateStatusOnly: false).ConfigureAwait(true);
+                                if (!quickInfoShown) ContextHelp.OpenTopic(this, "Editor.Area");
+                            }
+                            else ContextHelp.OpenForFocusedElement(this);
+                            return;
+                        }
+                        case InteractionCommand.FindNext:
+                            _editorFindReplaceController.RepeatFind(false);
+                            return;
+                        case InteractionCommand.FindPrevious:
+                            _editorFindReplaceController.RepeatFind(true);
+                            return;
+                        case InteractionCommand.StartDebug:
+                            TryExecuteDebuggerShortcut(StartDebugCommand, "StartDebug", e);
+                            return;
+                        case InteractionCommand.RunFile:
+                            await RunScriptNormallyAsync("RunFileKeyboardShortcut").ConfigureAwait(true);
+                            return;
+                        case InteractionCommand.StopDebug:
+                            TryExecuteDebuggerShortcut(StopDebugCommand, "StopDebug", e);
+                            return;
+                        case InteractionCommand.RunSelection:
+                            if (FindActiveEditor() is TextEditor runEditor && runEditor.IsKeyboardFocusWithin)
+                                await RunSelectionFromEditorAsync(runEditor, "RunSelectionF8").ConfigureAwait(true);
+                            return;
+                        case InteractionCommand.ToggleBreakpoint:
+                            if (FindActiveEditor() is TextEditor breakpointEditor && breakpointEditor.IsKeyboardFocusWithin)
+                                await ToggleBreakpointForEditorAsync(breakpointEditor).ConfigureAwait(true);
+                            return;
+                        case InteractionCommand.Continue:
+                            TryExecuteDebuggerShortcut(ContinueDebugCommand, "Continue", e);
+                            return;
+                        case InteractionCommand.StepOver:
+                            TryExecuteDebuggerShortcut(StepOverCommand, "StepOver", e);
+                            return;
+                        case InteractionCommand.StepInto:
+                            TryExecuteDebuggerShortcut(StepIntoCommand, "StepInto", e);
+                            return;
+                        case InteractionCommand.StepOut:
+                            TryExecuteDebuggerShortcut(StepOutCommand, "StepOut", e);
+                            return;
+                        case InteractionCommand.LeaveTerminal:
+                            FocusEditorOrConsoleTabAfterTerminalShortcut();
+                            return;
+                    }
+                }
+            }
+
             // xterm owns terminal-focused key combinations so PSReadLine and console
             // applications receive their normal Ctrl/F-key input. The terminal's one
             // documented app override (Ctrl+Shift+F6) is raised by xterm itself.
@@ -2254,27 +2350,6 @@ namespace PS7ScriptDesk.Shell
             {
                 e.Handled = true;
                 OpenFindReplaceWindow(showReplace: true);
-                return;
-            }
-
-            if (!isCtrl && !isShift && e.Key == Key.F1)
-            {
-                e.Handled = true;
-
-                var activeEditor = FindActiveEditor();
-                if (activeEditor is not null && activeEditor.IsKeyboardFocusWithin)
-                {
-                    var quickInfoShown = await ShowEditorQuickInfoAtCaretAsync(activeEditor, updateStatusOnly: false).ConfigureAwait(true);
-                    if (!quickInfoShown)
-                    {
-                        ContextHelp.OpenTopic(this, "Editor.Area");
-                    }
-                }
-                else
-                {
-                    ContextHelp.OpenForFocusedElement(this);
-                }
-
                 return;
             }
 
@@ -2344,65 +2419,6 @@ namespace PS7ScriptDesk.Shell
                 return;
             }
 
-            if (!isCtrl && !isShift && e.Key == Key.F5)
-            {
-                if (_debugSession?.CurrentState == DebugSessionState.Paused)
-                {
-                    TryExecuteDebuggerShortcut(ContinueDebugCommand, "Continue", e);
-                    return;
-                }
-
-                TryExecuteDebuggerShortcut(StartDebugCommand, "StartDebug", e);
-                return;
-            }
-
-            if (isCtrl && !isShift && e.Key == Key.F5)
-            {
-                e.Handled = true;
-                await RunScriptNormallyAsync("RunFileKeyboardShortcut").ConfigureAwait(true);
-                return;
-            }
-
-            if (!isCtrl && !isShift && e.Key == Key.F8)
-            {
-                if (FindActiveEditor() is TextEditor editorTextEditor &&
-                    editorTextEditor.IsKeyboardFocusWithin &&
-                    editorTextEditor.SelectionLength > 0 &&
-                    !string.IsNullOrWhiteSpace(editorTextEditor.SelectedText))
-                {
-                    e.Handled = true;
-                    await RunSelectionFromEditorAsync(editorTextEditor, "RunSelectionF8").ConfigureAwait(true);
-                    return;
-                }
-            }
-
-            if (!isCtrl && isShift && e.Key == Key.F5)
-            {
-                TryExecuteDebuggerShortcut(StopDebugCommand, "StopDebug", e);
-                return;
-            }
-
-            if (!isCtrl && !isShift &&
-                DebuggerCommandRouting.IsGesture(e.Key, e.SystemKey, Keyboard.Modifiers, Key.F10))
-            {
-                TryExecuteDebuggerShortcut(StepOverCommand, "StepOver", e);
-                return;
-            }
-
-            if (!isCtrl && !isShift &&
-                DebuggerCommandRouting.IsGesture(e.Key, e.SystemKey, Keyboard.Modifiers, Key.F11))
-            {
-                TryExecuteDebuggerShortcut(StepIntoCommand, "StepInto", e);
-                return;
-            }
-
-            if (isShift && !isCtrl &&
-                DebuggerCommandRouting.IsGesture(e.Key, e.SystemKey, Keyboard.Modifiers, Key.F11, ModifierKeys.Shift))
-            {
-                TryExecuteDebuggerShortcut(StepOutCommand, "StepOut", e);
-                return;
-            }
-
             // Ctrl+G — Go to Line (2A)
             if (isCtrl && !isShift && e.Key == Key.G)
             {
@@ -2435,13 +2451,6 @@ namespace PS7ScriptDesk.Shell
                 return;
             }
 
-            // F3 / Shift+F3 — Find Next / Find Prev (global shortcut)
-            if (!isCtrl && e.Key == Key.F3)
-            {
-                e.Handled = true;
-                _editorFindReplaceController.RepeatFind(isShift);
-                return;
-            }
         }
 
         private async System.Threading.Tasks.Task OpenFolderFromShortcutAsync()
@@ -3603,14 +3612,14 @@ namespace PS7ScriptDesk.Shell
                 return;
             }
 
-            if (e.Key == Key.F9)
+            if (modifiers == ModifierKeys.None && key == Key.F9)
             {
                 e.Handled = true;
                 await ToggleBreakpointForEditorAsync(editorTextEditor);
                 return;
             }
 
-            if (e.Key == Key.F8)
+            if (modifiers == ModifierKeys.None && key == Key.F8)
             {
                 e.Handled = true;
                 await RunSelectionFromEditorAsync(editorTextEditor, "RunSelectionF8");
@@ -6398,8 +6407,19 @@ namespace PS7ScriptDesk.Shell
 
         private void HandleTerminalAppShortcutRequested(string command)
         {
+            var parts = command.Split(':', 2, StringSplitOptions.TrimEntries);
+            var shortcut = parts[0];
+            var routingVersion = 0L;
+            var hasRoutingVersion = parts.Length == 2 && long.TryParse(parts[1], out routingVersion);
             Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (hasRoutingVersion && routingVersion != TerminalConsole.InteractionRoutingVersion)
+                {
+                    DeveloperDiagnostics.LogDecision("Terminal", "TerminalAppShortcut", "Rejected a terminal shortcut from a stale interaction context.", "StaleContext",
+                        new Dictionary<string, object?> { ["capturedVersion"] = routingVersion, ["currentVersion"] = TerminalConsole.InteractionRoutingVersion });
+                    return;
+                }
+
                 AppLogger.Debug("Terminal", $"Terminal requested app shortcut. Command={command}.");
                 DeveloperDiagnostics.LogUserAction(
                     "Terminal",
@@ -6411,19 +6431,74 @@ namespace PS7ScriptDesk.Shell
                         ["focusedElement"] = DescribeFocusedElement()
                     });
 
-                if (string.Equals(command, "find", StringComparison.OrdinalIgnoreCase))
+                if (shortcut.StartsWith("debug_", StringComparison.OrdinalIgnoreCase))
+                {
+                    ExecuteTerminalDebuggerShortcut(shortcut);
+                }
+                else if (shortcut.StartsWith("reserved_", StringComparison.OrdinalIgnoreCase))
+                {
+                    DeveloperDiagnostics.LogDecision("Debugger", "TerminalFunctionKey", "A reserved debugger-context gesture was consumed while its command was unavailable.", "ConsumedUnavailable",
+                        new Dictionary<string, object?> { ["command"] = shortcut, ["debuggerState"] = _debugSession?.CurrentState.ToString() });
+                }
+                else if (string.Equals(shortcut, "find", StringComparison.OrdinalIgnoreCase))
                 {
                     OpenFindReplaceWindow(showReplace: false);
                 }
-                else if (string.Equals(command, "replace", StringComparison.OrdinalIgnoreCase))
+                else if (string.Equals(shortcut, "replace", StringComparison.OrdinalIgnoreCase))
                 {
                     OpenFindReplaceWindow(showReplace: true);
                 }
-                else if (string.Equals(command, "leave_terminal", StringComparison.OrdinalIgnoreCase))
+                else if (string.Equals(shortcut, "leave_terminal", StringComparison.OrdinalIgnoreCase))
                 {
                     FocusEditorOrConsoleTabAfterTerminalShortcut();
                 }
             }));
+        }
+
+        private void RuntimeSessionCoordinator_StateChanged(PowerShellRuntimeSessionSnapshot snapshot)
+        {
+            UpdateTerminalInteractionRoutingContext(snapshot);
+        }
+
+        private void UpdateTerminalInteractionRoutingContext(PowerShellRuntimeSessionSnapshot? runtimeSnapshot = null)
+        {
+            var debugSession = _debugSession;
+            var debuggerState = debugSession is null
+                ? "Inactive"
+                : debugSession.CurrentState == DebugSessionState.Stopped
+                    ? "Stopping"
+                    : debugSession.CurrentState.ToString();
+            runtimeSnapshot ??= _runtimeSessionCoordinator?.Snapshot;
+            var nativeInputOwned = ViewModel?.IsConsoleInputActive == true;
+            var contextToken = $"{debugSession?.SessionId:N}:{debugSession?.PauseGeneration}:{runtimeSnapshot?.SessionId:N}:{runtimeSnapshot?.Generation}:{TerminalConsole.ActiveSessionGeneration}:{debuggerState}:{nativeInputOwned}";
+            TerminalConsole.UpdateInteractionRoutingContext(debuggerState, nativeInputOwned, contextToken);
+        }
+
+        private void ExecuteTerminalDebuggerShortcut(string command)
+        {
+            var (routedCommand, name) = command switch
+            {
+                "debug_continue" => (ContinueDebugCommand, "Continue"),
+                "debug_step_over" => (StepOverCommand, "StepOver"),
+                "debug_step_into" => (StepIntoCommand, "StepInto"),
+                "debug_step_out" => (StepOutCommand, "StepOut"),
+                "debug_stop" => (StopDebugCommand, "StopDebug"),
+                _ => (null, command)
+            };
+            if (routedCommand is null)
+            {
+                DeveloperDiagnostics.LogDecision("Debugger", "TerminalFunctionKey", "A debugger function gesture was reserved but has no command in the current policy.", "ConsumedUnavailable",
+                    new Dictionary<string, object?> { ["command"] = command, ["debuggerState"] = _debugSession?.CurrentState.ToString() });
+                return;
+            }
+
+            if (!routedCommand.CanExecute(null, this))
+            {
+                DeveloperDiagnostics.LogDecision("Debugger", "TerminalFunctionKey", $"Terminal {name} gesture was consumed because command admission rejected it.", "RejectedByCommandAdmission",
+                    new Dictionary<string, object?> { ["command"] = name, ["debuggerState"] = _debugSession?.CurrentState.ToString() });
+                return;
+            }
+            routedCommand.Execute(null, this);
         }
 
         private void FocusEditorOrConsoleTabAfterTerminalShortcut()
@@ -8302,7 +8377,7 @@ namespace PS7ScriptDesk.Shell
             KeyEventArgs keyEvent)
         {
             var canExecute = command.CanExecute(null, this);
-            var handled = canExecute;
+            keyEvent.Handled = true;
 
             DeveloperDiagnostics.LogUserAction(
                 "Debugger",
@@ -8317,10 +8392,10 @@ namespace PS7ScriptDesk.Shell
                     ["focusedElement"] = DescribeFocusedElement(),
                     ["debuggerState"] = _debugSession?.CurrentState.ToString(),
                     ["canExecute"] = canExecute,
-                    ["handled"] = handled
+                    ["handled"] = true
                 });
 
-            if (!handled &&
+            if (!canExecute &&
                 _debugExecutionControlGate.IsBusy &&
                 commandName is "Continue" or "StepOver" or "StepInto" or "StepOut")
             {
@@ -8332,13 +8407,8 @@ namespace PS7ScriptDesk.Shell
                     sessionState: _debugSession?.CurrentState.ToString() ?? "(null)");
             }
 
-            if (!handled)
-            {
-                return false;
-            }
-
-            keyEvent.Handled = true;
-            command.Execute(null, this);
+            if (canExecute)
+                command.Execute(null, this);
             return true;
         }
 
@@ -8373,6 +8443,16 @@ namespace PS7ScriptDesk.Shell
             {
                 TraceDebugShell("StartDebug_Click", "Aborted because ViewModel is null.");
                 DeveloperDiagnostics.LogDecision("Debugger", "StartDebug_Click", "Start Debug aborted because ViewModel was null.", "Rejected");
+                return;
+            }
+
+            if (!ViewModel.RunCommand.CanExecute(null))
+            {
+                DeveloperDiagnostics.LogDecision(
+                    "Debugger",
+                    "StartDebug_Click",
+                    "Start Debug was rejected by shared execution admission.",
+                    "RejectedByExecutionAdmission");
                 return;
             }
 
@@ -9018,6 +9098,11 @@ namespace PS7ScriptDesk.Shell
                 return false;
             }
 
+            if (!ViewModel.RunCommand.CanExecute(null))
+            {
+                return false;
+            }
+
             _documentSessionsByTab.TryGetValue(ViewModel.SelectedTab, out var documentSession);
             return HasDebuggableContent(ViewModel.SelectedTab, documentSession);
         }
@@ -9218,6 +9303,8 @@ namespace PS7ScriptDesk.Shell
             {
                 ViewModel.IsDebugSessionActive = hasSession;
             }
+
+            UpdateTerminalInteractionRoutingContext();
 
             TraceDebugShell("RefreshDebugCommandAvailability", $"pausedArgument={paused}; actualPaused={isPaused}; sessionState={sessionState?.ToString() ?? "(null)"}; hasSession={hasSession}; canStart={canStart}; {DescribeDebugUiState()}");
             if (DeveloperDiagnostics.IsEnabled && DeveloperDiagnostics.IsVerboseUiEnabled())
@@ -10061,6 +10148,8 @@ namespace PS7ScriptDesk.Shell
                     ViewModel.ExeExportProgressChanged -= ViewModel_ExeExportProgressChanged;
                     ViewModel.Dispose();
                 }
+                if (_runtimeSessionCoordinator is not null)
+                    _runtimeSessionCoordinator.StateChanged -= RuntimeSessionCoordinator_StateChanged;
                 foreach (var session in _documentSessionsByTab.Values)
                 {
                     session.EditorMutationCommitted -= EditorDocumentSession_EditorMutationCommitted;
@@ -10320,6 +10409,12 @@ namespace PS7ScriptDesk.Shell
 
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName == nameof(MainWindowViewModel.IsConsoleInputActive))
+            {
+                UpdateTerminalInteractionRoutingContext();
+                return;
+            }
+
             if (e.PropertyName == nameof(MainWindowViewModel.IsExplorerVisible))
             {
                 DeveloperDiagnostics.LogStateTransition("UI", "ExplorerVisibilityChanged", string.Empty, ViewModel?.IsExplorerVisible.ToString() ?? string.Empty, "Explorer visibility changed.");
@@ -14268,6 +14363,7 @@ namespace PS7ScriptDesk.Shell
             debugPaneWindow.SelectedTabIndexChanged += DebugPaneWindow_SelectedTabIndexChanged;
             debugPaneWindow.CallStackFrameSelectionChanged += DebugPaneWindow_CallStackFrameSelectionChanged;
             debugPaneWindow.RemoveSelectedBreakpointRequested += DebugPaneWindow_RemoveSelectedBreakpointRequested;
+            debugPaneWindow.ApplicationFunctionKeyRequested += DebugPaneWindow_ApplicationFunctionKeyRequested;
             debugPaneWindow.Closed += DebugPaneWindow_Closed;
             debugPaneWindow.LocationChanged += DebugPaneWindow_LocationChanged;
             debugPaneWindow.SizeChanged += DebugPaneWindow_SizeChanged;
@@ -14357,6 +14453,76 @@ namespace PS7ScriptDesk.Shell
             }
         }
 
+        private async void DebugPaneWindow_ApplicationFunctionKeyRequested(KeyEventArgs e)
+        {
+            if (ViewModel is null)
+                return;
+
+            var debugState = _debugSession?.CurrentState switch
+            {
+                DebugSessionState.Paused => InteractionDebuggerState.Paused,
+                DebugSessionState.Starting => InteractionDebuggerState.Starting,
+                DebugSessionState.Stopped => InteractionDebuggerState.Stopping,
+                DebugSessionState.Running => _debugExecutionControlGate.IsBusy
+                    ? InteractionDebuggerState.ControlPending
+                    : InteractionDebuggerState.Running,
+                null => InteractionDebuggerState.Inactive,
+                _ => InteractionDebuggerState.Running
+            };
+            var decision = InteractionCommandRouter.Route(
+                e.Key,
+                e.SystemKey,
+                Keyboard.Modifiers,
+                new InteractionRouteContext(
+                    TerminalFocused: false,
+                    EditorFocused: false,
+                    ModalHandling: false,
+                    NativeInputOwned: false,
+                    TerminalInputUnfinished: ViewModel.InteractiveTerminalCoordinatorState == InteractiveTerminalState.InteractiveInputEditing,
+                    ExecutionBusy: ViewModel.IsExecutionRunning || ViewModel.IsDebugSessionActive || !ViewModel.IsRunAvailable,
+                    DebuggerState: debugState));
+
+            if (decision.Outcome == InteractionRouteOutcome.Consume)
+            {
+                e.Handled = true;
+                return;
+            }
+            if (decision.Outcome != InteractionRouteOutcome.Execute)
+                return;
+
+            e.Handled = true;
+            switch (decision.Command)
+            {
+                case InteractionCommand.FindNext:
+                    _editorFindReplaceController.RepeatFind(false);
+                    break;
+                case InteractionCommand.FindPrevious:
+                    _editorFindReplaceController.RepeatFind(true);
+                    break;
+                case InteractionCommand.StartDebug:
+                    TryExecuteDebuggerShortcut(StartDebugCommand, "StartDebug", e);
+                    break;
+                case InteractionCommand.RunFile:
+                    await RunScriptNormallyAsync("RunFileFloatingDebuggerShortcut").ConfigureAwait(true);
+                    break;
+                case InteractionCommand.StopDebug:
+                    TryExecuteDebuggerShortcut(StopDebugCommand, "StopDebug", e);
+                    break;
+                case InteractionCommand.Continue:
+                    TryExecuteDebuggerShortcut(ContinueDebugCommand, "Continue", e);
+                    break;
+                case InteractionCommand.StepOver:
+                    TryExecuteDebuggerShortcut(StepOverCommand, "StepOver", e);
+                    break;
+                case InteractionCommand.StepInto:
+                    TryExecuteDebuggerShortcut(StepIntoCommand, "StepInto", e);
+                    break;
+                case InteractionCommand.StepOut:
+                    TryExecuteDebuggerShortcut(StepOutCommand, "StepOut", e);
+                    break;
+            }
+        }
+
         private void DebugPaneWindow_Closed(object? sender, EventArgs e)
         {
             if (sender is not DebugPaneWindow debugPaneWindow)
@@ -14383,6 +14549,7 @@ namespace PS7ScriptDesk.Shell
             debugPaneWindow.SelectedTabIndexChanged -= DebugPaneWindow_SelectedTabIndexChanged;
             debugPaneWindow.CallStackFrameSelectionChanged -= DebugPaneWindow_CallStackFrameSelectionChanged;
             debugPaneWindow.RemoveSelectedBreakpointRequested -= DebugPaneWindow_RemoveSelectedBreakpointRequested;
+            debugPaneWindow.ApplicationFunctionKeyRequested -= DebugPaneWindow_ApplicationFunctionKeyRequested;
             debugPaneWindow.Closed -= DebugPaneWindow_Closed;
             debugPaneWindow.LocationChanged -= DebugPaneWindow_LocationChanged;
             debugPaneWindow.SizeChanged -= DebugPaneWindow_SizeChanged;

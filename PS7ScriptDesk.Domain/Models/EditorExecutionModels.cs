@@ -148,7 +148,8 @@ public sealed record InteractiveTerminalSnapshot(
     int Generation,
     InteractiveTerminalState State,
     string? Reason,
-    DateTimeOffset Timestamp);
+    DateTimeOffset Timestamp,
+    long Revision = 0);
 
 public sealed record EditorExecutionArtifact(
     Guid OwnerRequestId,
