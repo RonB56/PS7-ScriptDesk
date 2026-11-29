@@ -30,7 +30,7 @@ public sealed class AuthoritativeSessionStructuredExecutionTests
     }
 
     [Fact]
-    public async Task AdapterPassesOnlyExplicitlyCleanSavedScriptPath()
+    public async Task AdapterPreservesSavedScriptPathForCleanAndDirtyDocuments()
     {
         var session = new FakeAuthoritativeSession();
         var adapter = new AuthoritativeSessionStructuredExecutionAdapter(session, new EditorExecutionFeatureGate(true));
@@ -38,11 +38,15 @@ public sealed class AuthoritativeSessionStructuredExecutionTests
         var cleanRequest = new EditorExecutionRequest(Guid.NewGuid(), session.SessionGeneration,
             EditorExecutionMode.ScriptCall, "SavedScript.ps1", "Write-Output 'saved'", path, IsSavedClean: true);
         var dirtyRequest = cleanRequest with { RequestId = Guid.NewGuid(), IsSavedClean = false };
+        var untitledRequest = cleanRequest with { RequestId = Guid.NewGuid(), SavedScriptPath = null, IsSavedClean = false };
 
         await adapter.ExecuteAsync(cleanRequest);
         Assert.Equal(path, session.LastSavedScriptPath);
 
         await adapter.ExecuteAsync(dirtyRequest);
+        Assert.Equal(path, session.LastSavedScriptPath);
+
+        await adapter.ExecuteAsync(untitledRequest);
         Assert.Null(session.LastSavedScriptPath);
     }
 

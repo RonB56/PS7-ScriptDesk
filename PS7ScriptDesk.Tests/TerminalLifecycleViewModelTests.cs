@@ -20,7 +20,7 @@ public sealed class TerminalLifecycleViewModelTests
         Assert.True(viewModel.IsRunAvailable);
 
         execution.SetActive(new ActiveEditorExecutionSnapshot(
-            Guid.NewGuid(), 1, EditorExecutionCoordinator.LegacyBackendId,
+            Guid.NewGuid(), 1, EditorExecutionCoordinator.StructuredBackendId,
             new ExecutionBackendCapabilities(true, true, true, false, true, false, true, true, true, true),
             DateTimeOffset.UtcNow));
         console.RaiseCommandCompleted();
@@ -81,14 +81,15 @@ public sealed class TerminalLifecycleViewModelTests
         await using var runtimeCoordinator = new PowerShellRuntimeSessionCoordinator(console);
         var initial = await runtimeCoordinator.AcquireAsync(runtime, _ => { });
         var backend = new BlockingExecutionBackend();
+        using var releaseBackend = new BackendReleaseScope(backend);
         var executionCoordinator = new EditorExecutionCoordinator(
             [backend],
-            new EditorExecutionFeatureGate(false),
-            shadowMode: false,
-            ExecutionBackendAvailability.Unavailable,
+            new EditorExecutionFeatureGate(true),
+            ExecutionBackendAvailability.Available,
             new PowerShellExecutionRequestClassifier());
         var viewModel = await CreateViewModelAsync(console, runtime, executionCoordinator: executionCoordinator, runtimeSessionCoordinator: runtimeCoordinator);
         console.RaiseSessionStarted(console.CurrentSessionGeneration);
+        console.RaisePromptReady(console.CurrentSessionGeneration, "C:\\");
         var dispatch = typeof(MainWindowViewModel).GetMethod("ExecuteEditorThroughCoordinatorAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         Assert.NotNull(dispatch);
 
@@ -122,12 +123,14 @@ public sealed class TerminalLifecycleViewModelTests
         await using var runtimeCoordinator = new PowerShellRuntimeSessionCoordinator(console);
         await runtimeCoordinator.AcquireAsync(runtime, _ => { });
         var backend = new BlockingExecutionBackend();
+        using var releaseBackend = new BackendReleaseScope(backend);
         var executionCoordinator = new EditorExecutionCoordinator(
-            [backend], new EditorExecutionFeatureGate(false), shadowMode: false,
-            ExecutionBackendAvailability.Unavailable, new PowerShellExecutionRequestClassifier());
+            [backend], new EditorExecutionFeatureGate(true),
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var terminal = new InteractiveTerminalCoordinator();
         var viewModel = await CreateViewModelAsync(console, runtime, terminal, executionCoordinator, runtimeCoordinator);
         console.RaiseSessionStarted(console.CurrentSessionGeneration);
+        console.RaisePromptReady(console.CurrentSessionGeneration, "C:\\");
         var dispatch = typeof(MainWindowViewModel).GetMethod("ExecuteEditorThroughCoordinatorAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var executeTask = (Task)dispatch.Invoke(viewModel,
@@ -168,12 +171,14 @@ public sealed class TerminalLifecycleViewModelTests
         await using var runtimeCoordinator = new PowerShellRuntimeSessionCoordinator(console);
         await runtimeCoordinator.AcquireAsync(runtime, _ => { });
         var backend = new BlockingExecutionBackend();
+        using var releaseBackend = new BackendReleaseScope(backend);
         var executionCoordinator = new EditorExecutionCoordinator(
-            [backend], new EditorExecutionFeatureGate(false), shadowMode: false,
-            ExecutionBackendAvailability.Unavailable, new PowerShellExecutionRequestClassifier());
+            [backend], new EditorExecutionFeatureGate(true),
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var terminal = new InteractiveTerminalCoordinator();
         var viewModel = await CreateViewModelAsync(console, runtime, terminal, executionCoordinator, runtimeCoordinator);
         console.RaiseSessionStarted(console.CurrentSessionGeneration);
+        console.RaisePromptReady(console.CurrentSessionGeneration, "C:\\");
         var dispatch = typeof(MainWindowViewModel).GetMethod("ExecuteEditorThroughCoordinatorAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var executeTask = (Task)dispatch.Invoke(viewModel,
@@ -206,12 +211,14 @@ public sealed class TerminalLifecycleViewModelTests
         await using var runtimeCoordinator = new PowerShellRuntimeSessionCoordinator(console);
         await runtimeCoordinator.AcquireAsync(runtime, _ => { });
         var backend = new BlockingExecutionBackend();
+        using var releaseBackend = new BackendReleaseScope(backend);
         var executionCoordinator = new EditorExecutionCoordinator(
-            [backend], new EditorExecutionFeatureGate(false), shadowMode: false,
-            ExecutionBackendAvailability.Unavailable, new PowerShellExecutionRequestClassifier());
+            [backend], new EditorExecutionFeatureGate(true),
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var terminal = new InteractiveTerminalCoordinator();
         var viewModel = await CreateViewModelAsync(console, runtime, terminal, executionCoordinator, runtimeCoordinator);
         console.RaiseSessionStarted(console.CurrentSessionGeneration);
+        console.RaisePromptReady(console.CurrentSessionGeneration, "C:\\");
         var dispatch = typeof(MainWindowViewModel).GetMethod("ExecuteEditorThroughCoordinatorAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var executeTask = (Task)dispatch.Invoke(viewModel,
@@ -245,11 +252,13 @@ public sealed class TerminalLifecycleViewModelTests
         await using var runtimeCoordinator = new PowerShellRuntimeSessionCoordinator(console);
         var current = await runtimeCoordinator.AcquireAsync(runtime, _ => { });
         var backend = new BlockingExecutionBackend { Failure = new InvalidOperationException("simulated backend fault") };
+        using var releaseBackend = new BackendReleaseScope(backend);
         var executionCoordinator = new EditorExecutionCoordinator(
-            [backend], new EditorExecutionFeatureGate(false), shadowMode: false,
-            ExecutionBackendAvailability.Unavailable, new PowerShellExecutionRequestClassifier());
+            [backend], new EditorExecutionFeatureGate(true),
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var viewModel = await CreateViewModelAsync(console, runtime, executionCoordinator: executionCoordinator, runtimeSessionCoordinator: runtimeCoordinator);
         console.RaiseSessionStarted(console.CurrentSessionGeneration);
+        console.RaisePromptReady(console.CurrentSessionGeneration, "C:\\");
         var dispatch = typeof(MainWindowViewModel).GetMethod("ExecuteEditorThroughCoordinatorAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         var executeTask = (Task)dispatch!.Invoke(viewModel, ["fault-test.ps1", "throw 'fault'", EditorExecutionMode.ScriptCall, false, null, null, null])!;
         await backend.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -271,9 +280,10 @@ public sealed class TerminalLifecycleViewModelTests
         var current = await runtimeCoordinator.AcquireAsync(runtime, _ => { });
         var backend = new BlockingExecutionBackend { ResultStatus = EditorExecutionStatus.Unknown };
         var executionCoordinator = new EditorExecutionCoordinator(
-            [backend], new EditorExecutionFeatureGate(false), shadowMode: false,
-            ExecutionBackendAvailability.Unavailable, new PowerShellExecutionRequestClassifier());
+            [backend], new EditorExecutionFeatureGate(true),
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var viewModel = await CreateViewModelAsync(console, runtime, executionCoordinator: executionCoordinator, runtimeSessionCoordinator: runtimeCoordinator);
+        console.RaisePromptReady(console.CurrentSessionGeneration, "C:\\");
         var dispatch = typeof(MainWindowViewModel).GetMethod("ExecuteEditorThroughCoordinatorAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         var executeTask = (Task)dispatch!.Invoke(viewModel, ["unknown-test.ps1", "Write-Output 'uncertain'", EditorExecutionMode.ScriptCall, false, null, null, null])!;
         await backend.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -433,7 +443,7 @@ public sealed class TerminalLifecycleViewModelTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task CorrelatedLegacyPrompt_ReconcilesAfterOuterRequestRelease(bool promptBeforeCompletion)
+    public async Task CorrelatedStructuredPrompt_ReconcilesAfterOuterRequestRelease(bool promptBeforeCompletion)
     {
         var console = new RecordingLiveConsoleService();
         var runtime = CreateRuntime();
@@ -445,7 +455,7 @@ public sealed class TerminalLifecycleViewModelTests
         var viewModel = await CreateViewModelAsync(console, runtime, terminal,
             runtimeSessionCoordinator: runtimeCoordinator);
         console.RaiseSessionStarted(console.CurrentSessionGeneration);
-        terminal.SetState(InteractiveTerminalState.InteractiveCommandRunning, "legacy editor request owns terminal");
+        terminal.SetState(InteractiveTerminalState.InteractiveCommandRunning, "editor request owns terminal");
 
         var requestId = Guid.NewGuid();
         var activeRequest = typeof(MainWindowViewModel).GetField("_activeCoordinatorExecutionRequestId",
@@ -473,21 +483,6 @@ public sealed class TerminalLifecycleViewModelTests
         Assert.Null(viewModel.RunSelectionDisabledReason);
         Assert.False(viewModel.StopCommand.CanExecute(null));
         viewModel.Dispose();
-    }
-
-    [Fact]
-    public async Task LegacyBackend_PassesOuterRequestIdToCorrelatedPsesProvider()
-    {
-        var console = new RecordingLiveConsoleService();
-        console.PrimeSession(1);
-        var backend = new LegacyLiveConsoleExecutionBackend(console);
-        var request = new EditorExecutionRequest(Guid.NewGuid(), 1, EditorExecutionMode.ScriptCall,
-            "Test.ps1", "Write-Output proof");
-
-        var result = await backend.ExecuteAsync(request, CancellationToken.None);
-
-        Assert.Equal(EditorExecutionStatus.Completed, result.Status);
-        Assert.Equal(request.RequestId, Assert.Single(console.CorrelatedScriptRequestIds));
     }
 
     [Fact]
@@ -990,7 +985,7 @@ public sealed class TerminalLifecycleViewModelTests
         };
         var execution = new RecordingEditorExecutionCoordinator();
         execution.SetActive(new ActiveEditorExecutionSnapshot(
-            Guid.NewGuid(), 1, EditorExecutionCoordinator.LegacyBackendId,
+            Guid.NewGuid(), 1, EditorExecutionCoordinator.StructuredBackendId,
             new ExecutionBackendCapabilities(true, true, true, false, true, false, true, true, true, true),
             DateTimeOffset.UtcNow));
         var viewModel = await CreateViewModelAsync(console, executionCoordinator: execution);
@@ -1606,7 +1601,6 @@ public sealed class TerminalLifecycleViewModelTests
 
     private sealed class RecordingEditorExecutionCoordinator : IEditorExecutionCoordinator
     {
-        public bool IsShadowMode => false;
         public ActiveEditorExecutionSnapshot? ActiveExecution { get; private set; }
         public event Action<EditorExecutionEvent>? EventPublished { add { } remove { } }
         public event Action? ActiveExecutionChanged;
@@ -1618,15 +1612,19 @@ public sealed class TerminalLifecycleViewModelTests
         }
 
         public ExecutionRoutingDecision Route(EditorExecutionRequest request) => throw new NotSupportedException();
-        public Task<ExecutionRoutingDecision> ObserveAsync(EditorExecutionRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<EditorExecutionResult> ExecuteAsync(EditorExecutionRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public void Dispose() { }
     }
 
+    private sealed class BackendReleaseScope(BlockingExecutionBackend backend) : IDisposable
+    {
+        public void Dispose() => backend.Complete();
+    }
+
     private sealed class BlockingExecutionBackend : IEditorExecutionBackend
     {
-        private static readonly ExecutionBackendCapabilities BackendCapabilities = new(true, true, true, false, true, false, true, true, true, true);
-        public string BackendId => EditorExecutionCoordinator.LegacyBackendId;
+        private static readonly ExecutionBackendCapabilities BackendCapabilities = new(true, true, true, true, true, false, true, true, true, true);
+        public string BackendId => EditorExecutionCoordinator.StructuredBackendId;
         public ExecutionBackendCapabilities Capabilities => BackendCapabilities;
         public ExecutionBackendAvailability Availability => ExecutionBackendAvailability.Available;
         public string? AvailabilityReason => null;
@@ -1654,7 +1652,7 @@ public sealed class TerminalLifecycleViewModelTests
     }
 }
 
-internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStructuredPromptReadinessSource, ICorrelatedLiveConsoleScriptExecution
+internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStructuredPromptReadinessSource
 {
     public int? ProcessId { get; private set; }
     public int CurrentSessionGeneration { get; private set; }
@@ -1669,7 +1667,6 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
     public List<string> RawInputs { get; } = new();
     public List<string> CommandTexts { get; } = new();
     public List<Guid> CommandRequestIds { get; } = new();
-    public List<Guid> CorrelatedScriptRequestIds { get; } = new();
     public Exception? RawInputException { get; set; }
     public Action? BeforeRawInputWrite { get; set; }
     public LiveConsoleInterruptResult InterruptResult { get; set; } = new(
@@ -1765,21 +1762,6 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
         Action<ExecutionOutputRecord> onOutput,
         bool executeInCurrentScope = false,
         CancellationToken cancellationToken = default) => throw new NotSupportedException();
-
-    public Task<LiveConsoleCommandResult> ExecuteScriptForRequestAsync(
-        Guid requestId,
-        string documentDisplayName,
-        string scriptContent,
-        Action<ExecutionOutputRecord> onOutput,
-        bool executeInCurrentScope,
-        CancellationToken cancellationToken)
-    {
-        CorrelatedScriptRequestIds.Add(requestId);
-        ScriptExecutionCompleted?.Invoke();
-        var now = DateTime.UtcNow;
-        return Task.FromResult(new LiveConsoleCommandResult(
-            documentDisplayName, false, CurrentWorkingDirectory, now, now));
-    }
 
     public Task<bool> StopConsoleAsync(Action<ExecutionOutputRecord>? onOutput = null)
     {

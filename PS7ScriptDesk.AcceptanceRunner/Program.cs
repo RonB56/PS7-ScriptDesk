@@ -39,7 +39,7 @@ internal static class Program
         else
             result.Notes.Add($"Runner route override: PS7SD_ACCEPTANCE_DIRECT_RUNSELECTION={result.DirectRunSelectionEnabled}.");
         if (string.Equals(Environment.GetEnvironmentVariable("PS7SD_ACCEPTANCE_FAST01"), "1", StringComparison.Ordinal))
-            result.Notes.Add("Fast01 route attribution: ordinary current-scope Run Selection uses the configured direct PSES candidate; classifier-known interactive selections retain native ConPTY fallback.");
+            result.Notes.Add("Fast01 route attribution: Run Selection uses the authoritative PSES scheduler for ordinary and interactive requests.");
         var timer = Stopwatch.StartNew();
         using var budget = new CancellationTokenSource(CoreBudget);
         string? pwshPath = ResolvePwshPath();
@@ -230,11 +230,9 @@ internal static class Program
         var gate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
         var backend = new AuthoritativeSessionStructuredExecutionBackend(
             new AuthoritativeSessionStructuredExecutionAdapter(service, gate));
-        var legacy = new LegacyLiveConsoleExecutionBackend(service);
-        var selectionGate = new ExperimentalRunSelectionBridgeFeatureGate(true);
         using var coordinator = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, backend }, gate, false,
-            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier(), selectionGate);
+            new IEditorExecutionBackend[] { backend }, gate,
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         EditorExecutionRequest Selection(string source) => new(Guid.NewGuid(), service.SessionGeneration,
             EditorExecutionMode.RunSelection, "A02-PROD-01 routing probe", source,
             ExecuteInCurrentScope: true, CapabilityRequirements: new ExecutionCapabilityRequirements(RequiresCurrentScope: true));
@@ -247,11 +245,10 @@ internal static class Program
         var file = coordinator.Route(new EditorExecutionRequest(Guid.NewGuid(), service.SessionGeneration,
             EditorExecutionMode.ScriptCall, "A02 Run File routing probe", "Write-Output 'file'",
             ExecuteInCurrentScope: false, CapabilityRequirements: new ExecutionCapabilityRequirements(RequiresScriptCallIsolation: true)));
-        using var rollback = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, backend }, gate, false,
-            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier(),
-            new ExperimentalRunSelectionBridgeFeatureGate(false));
-        var reverted = rollback.Route(Selection("Write-Output 'rollback'"));
+        using var disabled = new EditorExecutionCoordinator(
+            new IEditorExecutionBackend[] { backend }, new EditorExecutionFeatureGate(false),
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
+        var rejected = disabled.Route(Selection("Write-Output 'disabled'"));
         void Check(string id, string name, bool passed, string actual) => result.Tests.Add(new TestResult(
             id, name, "Source/contract", name, actual, passed ? "PASS" : "FAIL", passed ? null : actual));
         Check("R01-ROUTE", "All Run Selection syntax classes route to the PSES scheduler", ordinary.Accepted &&
@@ -264,15 +261,14 @@ internal static class Program
             interactive.SelectedBackend == EditorExecutionCoordinator.StructuredBackendId &&
             interactive.SelectionReason == "PsesSchedulerAdmission",
             $"backend={interactive.SelectedBackend}; classification={interactive.Classification}");
-        Check("R04", "Classifier opt-out cannot reactivate the legacy selection launcher", reverted.Accepted &&
-            reverted.SelectedBackend == EditorExecutionCoordinator.StructuredBackendId &&
-            reverted.SelectionReason == "PsesSchedulerAdmission",
-            $"backend={reverted.SelectedBackend}; reason={reverted.SelectionReason}");
+        Check("R04", "Disabled authoritative execution rejects Run Selection", !rejected.Accepted &&
+            rejected.SelectedBackend == EditorExecutionCoordinator.StructuredBackendId &&
+            rejected.SelectionReason == "BridgeUnavailable",
+            $"backend={rejected.SelectedBackend}; reason={rejected.SelectionReason}");
         Check("R06", "Run File routes through the PSES bridge backend", file.Accepted &&
             file.SelectedBackend == EditorExecutionCoordinator.StructuredBackendId && file.SelectionReason == "PsesSchedulerAdmission",
             $"backend={file.SelectedBackend}; mode=ScriptCall; reason={file.SelectionReason}");
-        if (selectionGate.IsEnabled)
-            await RunCoordinatorRunSelectionBoundaryAsync(result, service, output, budget);
+        await RunCoordinatorRunSelectionBoundaryAsync(result, service, output, budget);
         await RunBridgeReadHostAndOutputOwnershipAsync(result, service, output, budget, redactions);
         await RunBridgeNativeChildParityAsync(result, service, output, budget);
         await RunBridgeCompetingConsoleAdmissionAsync(result, service, output, budget);
@@ -292,11 +288,9 @@ internal static class Program
         var gate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
         var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, gate);
         var structured = new AuthoritativeSessionStructuredExecutionBackend(adapter);
-        var legacy = new LegacyLiveConsoleExecutionBackend(service);
         using var coordinator = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, structured }, gate, false,
-            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier(),
-            new ExperimentalRunSelectionBridgeFeatureGate(true));
+            new IEditorExecutionBackend[] { structured }, gate,
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var longScript = string.Join(";", Enumerable.Repeat("Get-Process | Measure-Object", 120));
         var request = new EditorExecutionRequest(Guid.NewGuid(), generation, EditorExecutionMode.RunSelection,
             "A02-ARCH-06B-R1 cancellation probe", longScript, ExecuteInCurrentScope: true,
@@ -345,11 +339,9 @@ internal static class Program
         var gate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
         var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, gate);
         var structured = new AuthoritativeSessionStructuredExecutionBackend(adapter);
-        var legacy = new LegacyLiveConsoleExecutionBackend(service);
         using var coordinator = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, structured }, gate, false,
-            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier(),
-            new ExperimentalRunSelectionBridgeFeatureGate(true));
+            new IEditorExecutionBackend[] { structured }, gate,
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var requestId = Guid.NewGuid();
         var raceScript = "Write-Output 'BRIDGE_BOUNDARY_START';" + string.Join(";", Enumerable.Repeat("Get-Process | Measure-Object", 120)) +
             "; Write-Output 'BRIDGE_BOUNDARY_FINAL'";
@@ -475,11 +467,9 @@ internal static class Program
             var featureGate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
             var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, featureGate);
             var structured = new AuthoritativeSessionStructuredExecutionBackend(adapter);
-            var legacy = new LegacyLiveConsoleExecutionBackend(service);
             using var coordinator = new EditorExecutionCoordinator(
-                new IEditorExecutionBackend[] { legacy, structured }, featureGate, false,
-                ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier(),
-                new ExperimentalRunSelectionBridgeFeatureGate(true));
+                new IEditorExecutionBackend[] { structured }, featureGate,
+                ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
             var request = new EditorExecutionRequest(Guid.NewGuid(), generation,
                 EditorExecutionMode.RunSelection, "A02-ARCH-06B-R1 console-busy probe",
                 "Write-Output ('A02_R1_'+'BRIDGE_AFTER_CONSOLE')", ExecuteInCurrentScope: true,
@@ -524,11 +514,9 @@ internal static class Program
         var featureGate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
         var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, featureGate);
         var structured = new AuthoritativeSessionStructuredExecutionBackend(adapter);
-        var legacy = new LegacyLiveConsoleExecutionBackend(service);
         using var coordinator = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, structured }, featureGate, false,
-            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier(),
-            new ExperimentalRunSelectionBridgeFeatureGate(true));
+            new IEditorExecutionBackend[] { structured }, featureGate,
+            ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         var boundary = output.Boundary;
         var workload = "Write-Output ('BRIDGE_SHUTDOWN_'+'STARTED');" +
             string.Join(";", Enumerable.Repeat("Get-Process | Measure-Object", 300));
@@ -856,9 +844,8 @@ internal static class Program
         var gate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
         var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, gate);
         var structured = new AuthoritativeSessionStructuredExecutionBackend(adapter);
-        var legacy = new LegacyLiveConsoleExecutionBackend(service);
         using var coordinator = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, structured }, gate, shadowMode: false,
+            new IEditorExecutionBackend[] { structured }, gate,
             ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
 
         async Task<AuthoritativeStructuredExecutionResult> ExecuteDirectSelectionAsync(string source,
@@ -895,10 +882,7 @@ internal static class Program
             return (await coordinator.ExecuteAsync(request, effectiveCancellation).WaitAsync(timeout ?? CaseTimeout, budget), route.SelectedBackend);
         }
 
-        // Phase-A architecture qualification: deliberately bypass the coordinator's
-        // known-interactive fallback once to establish whether PSES LSP evaluation
-        // can accept real ConPTY Read-Host input in the shared production session.
-        // This probe does not change application routing.
+        // Verify Read-Host input through the authoritative coordinator in the shared session.
         var inputProbeTimer = Stopwatch.StartNew();
         using (var inputProbeCancellation = CancellationTokenSource.CreateLinkedTokenSource(budget))
         {
@@ -1121,14 +1105,14 @@ internal static class Program
                 var boundary = rawOutput.Boundary;
                 await RunConsoleAndWaitAsync(service, rawOutput, verify, "FAST01_RELATIVE_OK", generation, budget);
                 var text = rawOutput.SnapshotAfter(boundary).Text;
-                Require(selected.Backend == EditorExecutionCoordinator.LegacyBackendId &&
+                Require(selected.Backend == EditorExecutionCoordinator.StructuredBackendId &&
                     selected.Result.Status == EditorExecutionStatus.Completed &&
                     text.Contains(Path.GetFullPath(cwd), StringComparison.OrdinalIgnoreCase) &&
                     text.Contains("FAST01_RELATIVE_OK", StringComparison.Ordinal) &&
                     pid == service.ProcessId && generation == service.SessionGeneration,
-                    $"Run Selection CWD fallback attribution or relative path failed. route={selected.Backend}; status={selected.Result.Status}; output={text}");
-                result.Tests.Add(Timed(Pass("C01", "Unknown selection CWD fallback attribution", "Production integration",
-                    $"The dynamic Set-Location selection remained on {selected.Backend}; relative file resolution and same-session CWD were preserved. Direct PSES CWD semantics are separately covered by ARCH03-A03."), timer));
+                    $"Run Selection CWD or relative path failed. route={selected.Backend}; status={selected.Result.Status}; output={text}");
+                result.Tests.Add(Timed(Pass("C01", "Run Selection CWD and relative path", "Production integration",
+                    $"The dynamic Set-Location selection remained on {selected.Backend}; relative file resolution and same-session CWD were preserved. "), timer));
             }
             catch (Exception ex) { result.Tests.Add(Timed(Fail("C01", "Run Selection working directory and relative path", ex), timer)); }
 
@@ -1151,7 +1135,7 @@ internal static class Program
                 Require(!second.Truncated && second.Text.Contains("FAST01_PROMPT_TWO", StringComparison.Ordinal), "Second Read-Host prompt not observed.");
                 await service.WriteRawInputAsync("SECOND_OK\r", budget).WaitAsync(InteractiveTimeout, budget);
                 var completed = await pending;
-                Require(completed.Result.Status == EditorExecutionStatus.Completed && route.SelectedBackend == EditorExecutionCoordinator.LegacyBackendId &&
+                Require(completed.Result.Status == EditorExecutionStatus.Completed && route.SelectedBackend == EditorExecutionCoordinator.StructuredBackendId &&
                     pid == service.ProcessId && generation == service.SessionGeneration,
                     $"Two-prompt selection failed or session changed. route={route.SelectedBackend}; status={completed.Result.Status}.");
                 var verifyBoundary = rawOutput.Boundary;
@@ -1160,7 +1144,7 @@ internal static class Program
                 var verified = rawOutput.SnapshotAfter(verifyBoundary).Text;
                 Require(verified.Contains("FAST01_PROMPT_VERIFY=FIRST_OK:SECOND_OK", StringComparison.Ordinal), "Prompt values did not persist to the next request.");
                 result.Tests.Add(Timed(Pass("C02", "Sequential Read-Host prompts and session continuity", "Production integration",
-                    $"Both inputs and later state verified; route={route.SelectedBackend} (native interactive fallback); PID/generation stable."), promptTimer));
+                    $"Both inputs and later state verified; route={route.SelectedBackend}; PID/generation stable."), promptTimer));
             }
             catch (Exception ex) { result.Tests.Add(Timed(Fail("C02", "Sequential Read-Host prompts and session continuity", ex), promptTimer)); }
 
@@ -1192,11 +1176,11 @@ internal static class Program
                 var crossSelection = await SelectAsync("FAST01-SmokeFunction");
                 var crossSelectionOutput = rawOutput.SnapshotAfter(crossSelectionBoundary).Text;
                 var crossSelectionPassed = crossSelection.Result.Status == EditorExecutionStatus.Completed &&
-                    crossSelection.Backend == EditorExecutionCoordinator.LegacyBackendId &&
+                    crossSelection.Backend == EditorExecutionCoordinator.StructuredBackendId &&
                     crossSelectionOutput.Contains("FAST01_FUNCTION_OK", StringComparison.Ordinal);
                 result.Tests.Add(Timed(crossSelectionPassed
-                    ? Pass("R03", "Unknown function-call fallback attribution", "Production integration", "The function defined by the prior direct selection remained callable in the same session; its bare custom command name is conservatively classified Unknown and stays on the legacy fallback.")
-                    : Fail("R03", "Unknown function-call fallback attribution", $"route={crossSelection.Backend}; status={crossSelection.Result.Status}; output={crossSelectionOutput}"), smokeTimer));
+                    ? Pass("R03", "Cross-selection function continuity", "Production integration", "The function defined by the prior selection remained callable through the authoritative backend in the same session.")
+                    : Fail("R03", "Cross-selection function continuity", $"route={crossSelection.Backend}; status={crossSelection.Result.Status}; output={crossSelectionOutput}"), smokeTimer));
 
                 var selected = variableSelection;
                 var verifyBoundary = rawOutput.Boundary;
@@ -1468,7 +1452,7 @@ internal static class Program
         await RunNativeSelectionParityAsync(result, service, rawOutput, budget);
 
         var runtimeOutput = rawOutput.SnapshotAfter(0).Text;
-        result.Notes.Add($"Run File direct bridge disabled; Run Selection route={(result.DirectRunSelectionEnabled ? "direct-lsp-run-selection for ordinary current-scope requests; known-interactive requests use native fallback" : "native-conpty-run-selection")}. Raw console capture {runtimeOutput.Length} characters.");
+        result.Notes.Add($"Run File direct service gate disabled; Run Selection service gate enabled={result.DirectRunSelectionEnabled}; coordinator route remains authoritative. Raw console capture {runtimeOutput.Length} characters.");
         var interactiveSafe = await RunInteractiveCasesAsync(result, service, rawOutput, budget, redactions);
         if (interactiveSafe)
             await RunNativeSelectionInteractiveParityAsync(result, service, rawOutput, visibleOutput, budget, redactions);
@@ -1788,14 +1772,11 @@ internal static class Program
         var featureGate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
         var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, featureGate);
         var structured = new AuthoritativeSessionStructuredExecutionBackend(adapter);
-        var legacy = new LegacyLiveConsoleExecutionBackend(service);
         using var coordinator = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, structured },
+            new IEditorExecutionBackend[] { structured },
             featureGate,
-            shadowMode: false,
             ExecutionBackendAvailability.Available,
-            new PowerShellExecutionRequestClassifier(),
-            new ExperimentalRunSelectionBridgeFeatureGate(result.DirectRunSelectionEnabled));
+            new PowerShellExecutionRequestClassifier());
 
         try
         {
@@ -1930,26 +1911,26 @@ internal static class Program
         }
         catch (Exception ex) { result.Tests.Add(Timed(Fail("B10", "Run File script scope isolation", ex), fileTimer)); }
 
-        var fallbackTimer = Stopwatch.StartNew();
+        var serviceSelectionTimer = Stopwatch.StartNew();
         try
         {
             var generation = service.SessionGeneration;
             var pid = service.ProcessId;
             var source = "$A02FallbackValue='FALLBACK_OK'; function Test-A02Fallback { 'FALLBACK_FUNCTION_OK' }";
-            var fallback = await service.ExecuteScriptForRequestAsync(Guid.NewGuid(), "A02 legacy selection fallback",
+            var serviceSelection = await service.ExecuteScriptAsync("A02 direct service selection",
                 source, _ => { }, true, budget).WaitAsync(CaseTimeout, budget);
             var verify = "Write-Output ('B14_VALUE=' + $A02FallbackValue); Test-A02Fallback";
             var boundary = rawOutput.Boundary;
             await RunConsoleAndWaitAsync(service, rawOutput, verify, "B14_VALUE=FALLBACK_OK", generation, budget);
             var text = rawOutput.SnapshotAfter(boundary).Text;
-            Require(fallback.Outcome == LiveConsoleCommandOutcome.Completed &&
+            Require(serviceSelection.Outcome == LiveConsoleCommandOutcome.Completed &&
                     text.Contains("FALLBACK_FUNCTION_OK", StringComparison.Ordinal) &&
                     pid == service.ProcessId && generation == service.SessionGeneration,
-                "Legacy selection fallback did not preserve ordinary state through native console input.");
-            result.Tests.Add(Timed(Pass("B14", "Legacy selection fallback scope parity", "Production-service integration",
-                "Legacy service dispatch used the same native selection route; native console observed variable/function state."), fallbackTimer));
+                "Direct service selection did not preserve ordinary state through native console input.");
+            result.Tests.Add(Timed(Pass("B14", "Direct service selection scope parity", "Production-service integration",
+                "The retained service execution contract preserved variable/function state in the native console."), serviceSelectionTimer));
         }
-        catch (Exception ex) { result.Tests.Add(Timed(Fail("B14", "Legacy selection fallback scope parity", ex), fallbackTimer)); }
+        catch (Exception ex) { result.Tests.Add(Timed(Fail("B14", "Direct service selection scope parity", ex), serviceSelectionTimer)); }
 
         var errorTimer = Stopwatch.StartNew();
         try
@@ -1980,9 +1961,8 @@ internal static class Program
         var featureGate = new EditorExecutionFeatureGate(structuredExecutionEnabled: true);
         var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, featureGate);
         var structured = new AuthoritativeSessionStructuredExecutionBackend(adapter);
-        var legacy = new LegacyLiveConsoleExecutionBackend(service);
         using var coordinator = new EditorExecutionCoordinator(
-            new IEditorExecutionBackend[] { legacy, structured }, featureGate, shadowMode: false,
+            new IEditorExecutionBackend[] { structured }, featureGate,
             ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
         async Task<EditorExecutionResult> SelectAsync(string source, CancellationToken token)
         {
@@ -1995,8 +1975,8 @@ internal static class Program
                     RequiresWorkingDirectoryContinuity: true),
                 SourceInfo: new EditorExecutionSourceInfo(Guid.NewGuid(), 1, 0, source.Length));
             var route = coordinator.Route(request);
-            Require(route.Accepted && route.SelectedBackend == EditorExecutionCoordinator.LegacyBackendId,
-                $"Interactive Run Selection did not route through the native interactive backend: {route.SelectedBackend}/{route.SelectionReason}.");
+            Require(route.Accepted && route.SelectedBackend == EditorExecutionCoordinator.StructuredBackendId,
+                $"Interactive Run Selection did not route through the authoritative backend: {route.SelectedBackend}/{route.SelectionReason}.");
             return await coordinator.ExecuteAsync(request, token).WaitAsync(CaseTimeout, budget);
         }
 

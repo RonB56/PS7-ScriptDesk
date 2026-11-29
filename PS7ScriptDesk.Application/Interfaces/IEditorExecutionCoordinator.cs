@@ -4,8 +4,6 @@ namespace PS7ScriptDesk.Application.Interfaces;
 
 public interface IEditorExecutionCoordinator : IDisposable
 {
-    bool IsShadowMode { get; }
-
     ActiveEditorExecutionSnapshot? ActiveExecution { get; }
 
     event Action<EditorExecutionEvent>? EventPublished;
@@ -13,8 +11,6 @@ public interface IEditorExecutionCoordinator : IDisposable
     event Action? ActiveExecutionChanged;
 
     ExecutionRoutingDecision Route(EditorExecutionRequest request);
-
-    Task<ExecutionRoutingDecision> ObserveAsync(EditorExecutionRequest request, CancellationToken cancellationToken = default);
 
     Task<EditorExecutionResult> ExecuteAsync(EditorExecutionRequest request, CancellationToken cancellationToken = default);
 }
@@ -24,7 +20,6 @@ public sealed record ExecutionRoutingDecision(
     string BackendId,
     ExecutionBackendCapabilities Capabilities,
     bool Accepted,
-    bool IsShadowMode,
     string? Reason,
     bool GateRequested = false,
     ExecutionBackendAvailability StructuredAvailability = ExecutionBackendAvailability.Unavailable,
@@ -32,7 +27,6 @@ public sealed record ExecutionRoutingDecision(
     ExecutionRequestClassification Classification = ExecutionRequestClassification.Unknown,
     ExecutionCapabilityRequirements? RequiredCapabilities = null,
     string? SelectionReason = null,
-    string? FallbackOrDowngradeReason = null,
     DateTimeOffset? Timestamp = null)
 {
     public string SelectedBackend => BackendId;

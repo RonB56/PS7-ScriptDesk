@@ -4946,7 +4946,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             StatusText = structured
                 ? $"Running {displayName} through the authoritative PSES session..."
                 : $"Running {displayName} through the active PowerShell session...";
-            AppLogger.Info("Console", $"Coordinator dispatching '{displayName}'. RequestId={request.RequestId:N}; Backend={decision.SelectedBackend}; Reason={decision.SelectionReason}; Downgrade={decision.FallbackOrDowngradeReason ?? "(none)"}.");
+            AppLogger.Info("Console", $"Coordinator dispatching '{displayName}'. RequestId={request.RequestId:N}; Backend={decision.SelectedBackend}; Reason={decision.SelectionReason}.");
             DeveloperDiagnostics.LogUserAction("Execution", "EditorExecutionRequestAdmitted", "Editor execution request was admitted and ownership is reserved.", new Dictionary<string, object?>
             {
                 ["requestId"] = request.RequestId,

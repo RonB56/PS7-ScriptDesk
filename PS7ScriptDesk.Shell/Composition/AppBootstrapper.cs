@@ -105,10 +105,8 @@ namespace PS7ScriptDesk.Shell.Composition
             var executionCoordinator = new EditorExecutionCoordinator(
                 executionBackends,
                 structuredExecutionFeatureGate,
-                shadowMode: false,
                 structuredAvailability,
-                new PowerShellExecutionRequestClassifier(),
-                experimentalRunSelectionBridgeFeatureGate);
+                new PowerShellExecutionRequestClassifier());
             DeveloperDiagnostics.LogInfo(
                 "Startup",
                     "Canonical execution coordinator composed with production dispatch enabled.",
@@ -119,7 +117,6 @@ namespace PS7ScriptDesk.Shell.Composition
                     ["structuredExecutionAvailable"] = editorExecutionAdapter is not null,
                     ["directRunSelectionDefault"] = experimentalRunSelectionBridgeFeatureGate.IsEnabled,
                     ["backendCount"] = executionBackends.Count,
-                    ["shadowMode"] = false
                 });
             DeveloperDiagnostics.ConfigureFromSettings(applicationSettings, "AppBootstrapper loaded settings");
             ExecutionCorrelationTelemetry.Shared.LogActivation();

@@ -11,7 +11,6 @@ namespace PS7ScriptDesk.Application.Services;
 /// </summary>
 public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
 {
-    public const string LegacyBackendId = "legacy-live-console";
     public const string StructuredBackendId = "authoritative-pses-session";
 
     private static readonly ExecutionBackendCapabilities EmptyCapabilities = new(
@@ -20,7 +19,6 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
     private readonly EditorExecutionFeatureGate _featureGate;
     private readonly ExecutionBackendAvailability _structuredAvailability;
     private readonly IEditorExecutionRequestClassifier _classifier;
-    private readonly ExperimentalRunSelectionBridgeFeatureGate _directSelectionGate;
     private readonly ConcurrentDictionary<Guid, byte> _activeRequests = new();
     private readonly ConcurrentDictionary<Guid, ExecutionRoutingDecision> _preparedDecisions = new();
     private ActiveEditorExecutionSnapshot? _activeExecution;
@@ -29,25 +27,19 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
     public EditorExecutionCoordinator(
         IEnumerable<IEditorExecutionBackend> backends,
         EditorExecutionFeatureGate featureGate,
-        bool shadowMode = true,
         ExecutionBackendAvailability structuredAvailability = ExecutionBackendAvailability.Available,
-        IEditorExecutionRequestClassifier? classifier = null,
-        ExperimentalRunSelectionBridgeFeatureGate? directSelectionGate = null)
+        IEditorExecutionRequestClassifier? classifier = null)
     {
         ArgumentNullException.ThrowIfNull(backends);
         _featureGate = featureGate ?? throw new ArgumentNullException(nameof(featureGate));
         _backends = backends.ToDictionary(backend => backend.BackendId, StringComparer.OrdinalIgnoreCase);
-        IsShadowMode = shadowMode;
         _structuredAvailability = structuredAvailability;
         _classifier = classifier ?? new UnknownExecutionRequestClassifier();
-        _directSelectionGate = directSelectionGate ?? ExperimentalRunSelectionBridgeFeatureGate.FromEnvironment();
         foreach (var backend in _backends.Values)
         {
             backend.EventPublished += OnBackendEventPublished;
         }
     }
-
-    public bool IsShadowMode { get; }
 
     public ActiveEditorExecutionSnapshot? ActiveExecution => Volatile.Read(ref _activeExecution);
 
@@ -66,15 +58,6 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
         return decision;
     }
 
-    public Task<ExecutionRoutingDecision> ObserveAsync(EditorExecutionRequest request, CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDisposed();
-        var decision = SelectBackend(request);
-        LogRoutingDecision(request, decision, "CanonicalRoutingObserved");
-        return Task.FromResult(decision);
-    }
-
     public async Task<EditorExecutionResult> ExecuteAsync(EditorExecutionRequest request, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
@@ -87,17 +70,6 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
         if (!decision.Accepted || !_backends.TryGetValue(decision.BackendId, out var backend))
         {
             return Rejected(request, decision.SelectionReason ?? decision.Reason ?? "No compatible execution backend is available.", decision.BackendId);
-        }
-
-        if (IsShadowMode)
-        {
-            DeveloperDiagnostics.LogDecision(
-                "Execution",
-                "CanonicalExecutionSuppressed",
-                "Canonical execution was suppressed because the coordinator remains in shadow mode.",
-                "ShadowOnly",
-                new Dictionary<string, object?> { ["requestId"] = request.RequestId, ["backendId"] = backend.BackendId });
-            return Rejected(request, "Shadow mode does not execute requests.");
         }
 
         if (!_activeRequests.TryAdd(request.RequestId, 0))
@@ -163,15 +135,9 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
                     ["selectionReason"] = decision.SelectionReason,
                     ["sessionGeneration"] = request.SessionGeneration
                 });
-            var directSelectionApproved = request.IsRunSelection &&
-                decision.BackendId == StructuredBackendId;
-            var directReadHostApproved = request.IsRunSelection && request.ExecuteInCurrentScope &&
-                string.Equals(decision.SelectionReason, "DirectReadHostSelectionEligible", StringComparison.Ordinal) &&
-                decision.BackendId == StructuredBackendId && _directSelectionGate.IsEnabled;
             var dispatchRequest = request with
             {
-                DirectRunSelectionApproved = directSelectionApproved,
-                DirectReadHostSelectionApproved = directReadHostApproved
+                DirectRunSelectionApproved = request.IsRunSelection
             };
             var result = await backend.ExecuteAsync(dispatchRequest, cancellationToken).ConfigureAwait(false);
             DeveloperDiagnostics.LogOperationStop(
@@ -269,10 +235,10 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
                     RequiresScriptCallIsolation: isRunFile,
                     RequiresTerminalInterrupt: true,
                     RequiresWorkingDirectoryContinuity: true),
-                "Run Selection is admitted by PSES scheduler capabilities.")
+                "Run Selection and Run File are admitted by PSES scheduler capabilities.")
             : _classifier.Classify(request);
         var requiredCapabilities = MergeRequirements(request.CapabilityRequirements, classification.RequiredCapabilities);
-        var structuredCompatibility = _structuredAvailability switch
+        var compatibility = _structuredAvailability switch
         {
             ExecutionBackendAvailability.Available => ExecutionCompatibilityState.Compatible,
             ExecutionBackendAvailability.RuntimeIncompatible => ExecutionCompatibilityState.RuntimeIncompatible,
@@ -280,181 +246,38 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
             _ => ExecutionCompatibilityState.Unknown
         };
 
+        ExecutionRoutingDecision Reject(string selectionReason, string reason, ExecutionBackendCapabilities? capabilities = null)
+            => new(request.RequestId, StructuredBackendId, capabilities ?? EmptyCapabilities, false,
+                reason, _featureGate.IsStructuredExecutionEnabled, _structuredAvailability, compatibility,
+                classification.Classification, requiredCapabilities, selectionReason, DateTimeOffset.UtcNow);
+
         if (!_featureGate.IsStructuredExecutionEnabled)
-        {
-            if (isBridgeEditorRequest)
-                return new ExecutionRoutingDecision(request.RequestId, StructuredBackendId, EmptyCapabilities, false, IsShadowMode,
-                    "Run Selection and Run File require the authenticated PSES execution bridge.", false,
-                    _structuredAvailability, structuredCompatibility, classification.Classification, requiredCapabilities,
-                    "BridgeUnavailable", "Structured execution is disabled.", DateTimeOffset.UtcNow);
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "GateOff", null);
-        }
-
-        if (_structuredAvailability == ExecutionBackendAvailability.RuntimeIncompatible)
-        {
-            if (isBridgeEditorRequest)
-                return new ExecutionRoutingDecision(request.RequestId, StructuredBackendId, EmptyCapabilities, false, IsShadowMode,
-                    "Run Selection and Run File require the authenticated PSES execution bridge.", true,
-                    _structuredAvailability, structuredCompatibility, classification.Classification, requiredCapabilities,
-                    "BridgeUnavailable", "The private bridge runtime is incompatible.", DateTimeOffset.UtcNow);
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "StructuredUnavailableRuntimeIncompatible", "The structured runtime is incompatible with the loaded in-process SMA assembly.");
-        }
-
-        if (_structuredAvailability == ExecutionBackendAvailability.InitializationFailed)
-        {
-            if (isBridgeEditorRequest)
-                return new ExecutionRoutingDecision(request.RequestId, StructuredBackendId, EmptyCapabilities, false, IsShadowMode,
-                    "Run Selection and Run File require the authenticated PSES execution bridge.", true,
-                    _structuredAvailability, structuredCompatibility, classification.Classification, requiredCapabilities,
-                    "BridgeUnavailable", "The private bridge runtime failed initialization.", DateTimeOffset.UtcNow);
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "StructuredInitializationFailed", "Structured backend initialization failed during startup.");
-        }
-
-        if (!_backends.TryGetValue(StructuredBackendId, out var structured) || structured.Availability != ExecutionBackendAvailability.Available)
-        {
-            if (isBridgeEditorRequest)
-                return new ExecutionRoutingDecision(request.RequestId, StructuredBackendId, EmptyCapabilities, false, IsShadowMode,
-                    "Run Selection requires the authenticated PSES execution bridge.", _featureGate.IsStructuredExecutionEnabled,
-                    _structuredAvailability, structuredCompatibility, classification.Classification, requiredCapabilities,
-                    "BridgeUnavailable", structured?.AvailabilityReason, DateTimeOffset.UtcNow);
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "StructuredUnavailable", structured?.AvailabilityReason ?? "The structured backend is not composed or available.");
-        }
-
-        if (isBridgeEditorRequest)
-        {
-            if (!_featureGate.IsStructuredExecutionEnabled || _structuredAvailability != ExecutionBackendAvailability.Available)
-                return new ExecutionRoutingDecision(request.RequestId, StructuredBackendId, structured.Capabilities, false, IsShadowMode,
-                    "Run Selection requires the authenticated PSES execution bridge.", _featureGate.IsStructuredExecutionEnabled,
-                    structured.Availability, structuredCompatibility, classification.Classification, requiredCapabilities,
-                    "BridgeUnavailable", "Structured bridge execution is disabled or unavailable.", DateTimeOffset.UtcNow);
-
-            var selectionCapabilityFailure = GetCapabilityFailure(requiredCapabilities, structured.Capabilities);
-            if (selectionCapabilityFailure is not null)
-                return new ExecutionRoutingDecision(request.RequestId, StructuredBackendId, structured.Capabilities, false, IsShadowMode,
-                    selectionCapabilityFailure, true, structured.Availability, structuredCompatibility,
-                    classification.Classification, requiredCapabilities, "CapabilityNotSupported", selectionCapabilityFailure,
-                    DateTimeOffset.UtcNow);
-
-            return new ExecutionRoutingDecision(request.RequestId, StructuredBackendId, structured.Capabilities, true, IsShadowMode,
-                null, true, structured.Availability, structuredCompatibility, classification.Classification,
-                requiredCapabilities, "PsesSchedulerAdmission", null, DateTimeOffset.UtcNow);
-        }
-
-        const bool directReadHostSelection = false;
-
-        if (classification.Classification == ExecutionRequestClassification.KnownInteractive &&
-            !(directReadHostSelection && _directSelectionGate.IsEnabled))
-        {
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "InteractiveCapabilityRequired", classification.Reason);
-        }
-
-        if (classification.Classification == ExecutionRequestClassification.Unknown && request.IsRunSelection)
-        {
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "SelectionNotProvenNonInteractive", classification.Reason);
-        }
-
-        if ((classification.Classification == ExecutionRequestClassification.KnownNonInteractive || directReadHostSelection) &&
-            request.IsRunSelection && !_directSelectionGate.IsEnabled)
-        {
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "DirectSelectionOptOut", "Direct PSES Run Selection was disabled for this process.");
-        }
-
-        if (classification.Classification == ExecutionRequestClassification.Unknown)
-        {
-            // Unknown means the classifier could not prove the script is in the
-            // small allow-list; it does not mean the script requires interactive
-            // terminal input.  The structured PSES backend is the safe default
-            // for these script-call requests because it preserves the owned
-            // session without typing the source through PSReadLine.  Explicitly
-            // interactive requests were handled above and still use the legacy
-            // terminal backend.
-            var unknownCapabilityFailure = GetCapabilityFailure(requiredCapabilities, structured.Capabilities);
-            if (unknownCapabilityFailure is null)
+            return Reject("BridgeUnavailable", "Structured execution is disabled.");
+        if (_structuredAvailability != ExecutionBackendAvailability.Available)
+            return Reject("BridgeUnavailable", _structuredAvailability switch
             {
-                return new ExecutionRoutingDecision(
-                    request.RequestId,
-                    StructuredBackendId,
-                    structured.Capabilities,
-                    true,
-                    IsShadowMode,
-                    null,
-                    true,
-                    structured.Availability,
-                    structuredCompatibility,
-                    classification.Classification,
-                    requiredCapabilities,
-                    "StructuredEligibleUnknown",
-                    null,
-                    DateTimeOffset.UtcNow);
-            }
-
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "CapabilityNotSupported", unknownCapabilityFailure);
-        }
-
-        if (classification.Classification != ExecutionRequestClassification.KnownNonInteractive && !directReadHostSelection)
-        {
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "CapabilityNotProven", classification.Reason);
-        }
+                ExecutionBackendAvailability.RuntimeIncompatible => "The private bridge runtime is incompatible.",
+                ExecutionBackendAvailability.InitializationFailed => "The private bridge runtime failed initialization.",
+                _ => "The private bridge runtime is unavailable."
+            });
+        if (!_backends.TryGetValue(StructuredBackendId, out var structured) ||
+            structured.Availability != ExecutionBackendAvailability.Available)
+            return Reject("BridgeUnavailable", structured?.AvailabilityReason ?? "The authoritative PSES backend is unavailable.");
 
         var capabilityFailure = GetCapabilityFailure(requiredCapabilities, structured.Capabilities);
         if (capabilityFailure is not null)
-        {
-            return SelectLegacy(request, classification, requiredCapabilities, structuredCompatibility, "CapabilityNotSupported", capabilityFailure);
-        }
+            return Reject("CapabilityNotSupported", capabilityFailure, structured.Capabilities);
+        if (!isBridgeEditorRequest && classification.Classification == ExecutionRequestClassification.KnownInteractive)
+            return Reject("InteractiveCapabilityRequired", classification.Reason ?? "Interactive execution requires the PSES scheduler.", structured.Capabilities);
 
         return new ExecutionRoutingDecision(
-            request.RequestId,
-            StructuredBackendId,
-            structured.Capabilities,
-            true,
-            IsShadowMode,
-            null,
-            true,
-            structured.Availability,
-            structuredCompatibility,
-            classification.Classification,
+            request.RequestId, StructuredBackendId, structured.Capabilities, true,
+            null, true, structured.Availability, compatibility, classification.Classification,
             requiredCapabilities,
-            directReadHostSelection ? "DirectReadHostSelectionEligible" : "StructuredEligible",
-            null,
+            isBridgeEditorRequest ? "PsesSchedulerAdmission"
+                : classification.Classification == ExecutionRequestClassification.Unknown ? "StructuredEligibleUnknown" : "StructuredEligible",
             DateTimeOffset.UtcNow);
     }
-
-    private ExecutionRoutingDecision SelectLegacy(
-        EditorExecutionRequest request,
-        ExecutionRequestClassificationResult classification,
-        ExecutionCapabilityRequirements requirements,
-        ExecutionCompatibilityState compatibility,
-        string reason,
-        string? downgradeReason)
-    {
-        if (!_backends.TryGetValue(LegacyBackendId, out var legacy) || legacy.Availability != ExecutionBackendAvailability.Available)
-        {
-            return new ExecutionRoutingDecision(request.RequestId, LegacyBackendId, EmptyCapabilities, false, IsShadowMode, "The legacy backend is not available.", _featureGate.IsStructuredExecutionEnabled, _structuredAvailability, compatibility, classification.Classification, requirements, "LegacyUnavailable", downgradeReason, DateTimeOffset.UtcNow);
-        }
-
-        var capabilityFailure = GetCapabilityFailure(requirements, legacy.Capabilities);
-        if (capabilityFailure is not null)
-        {
-            return new ExecutionRoutingDecision(request.RequestId, LegacyBackendId, legacy.Capabilities, false, IsShadowMode, capabilityFailure, _featureGate.IsStructuredExecutionEnabled, _structuredAvailability, compatibility, classification.Classification, requirements, reason, downgradeReason, DateTimeOffset.UtcNow);
-        }
-
-        return new ExecutionRoutingDecision(
-            request.RequestId,
-            LegacyBackendId,
-            legacy.Capabilities,
-            true,
-            IsShadowMode,
-            null,
-            _featureGate.IsStructuredExecutionEnabled,
-            _structuredAvailability,
-            compatibility,
-            classification.Classification,
-            requirements,
-            reason,
-            downgradeReason,
-            DateTimeOffset.UtcNow);
-    }
-
     private void LogRoutingDecision(EditorExecutionRequest request, ExecutionRoutingDecision decision, string eventName)
     {
         DeveloperDiagnostics.LogDecision(
@@ -473,9 +296,7 @@ public sealed class EditorExecutionCoordinator : IEditorExecutionCoordinator
                 ["requiredCapabilities"] = decision.RequiredCapabilities,
                 ["selectedBackend"] = decision.SelectedBackend,
                 ["selectionReason"] = decision.SelectionReason,
-                ["directRunSelectionApproved"] = request.IsRunSelection && decision.BackendId == StructuredBackendId && _directSelectionGate.IsEnabled &&
-                    (decision.Classification == ExecutionRequestClassification.KnownNonInteractive || string.Equals(decision.SelectionReason, "DirectReadHostSelectionEligible", StringComparison.Ordinal)),
-                ["fallbackOrDowngradeReason"] = decision.FallbackOrDowngradeReason,
+                ["directRunSelectionApproved"] = request.IsRunSelection && decision.Accepted,
                 ["structuredUnknownDefault"] = string.Equals(decision.SelectionReason, "StructuredEligibleUnknown", StringComparison.Ordinal),
                 ["sessionGeneration"] = request.SessionGeneration,
                 ["scriptLength"] = request.ScriptText?.Length ?? 0,
