@@ -18,7 +18,10 @@ namespace PS7ScriptDesk.Shell.Services
                 "Unsaved Changes",
                 $"Do you want to save changes to {documentName}?",
                 "Save",
-                "Discard");
+                "Discard",
+                intent: IdeMessageIntent.Warning,
+                cancelText: "Cancel",
+                secondaryDestructive: true);
             var result = dialog.ShowDialog();
             var decision = ResolveUnsavedChangesDecision(result, dialog.PrimaryAccepted, dialog.SecondaryAccepted);
             DeveloperDiagnostics.LogDecision(
@@ -103,7 +106,8 @@ namespace PS7ScriptDesk.Shell.Services
             _ = new IdeMessageDialog(
                 System.Windows.Application.Current?.MainWindow,
                 title,
-                message).ShowDialog();
+                message,
+                intent: IdeMessageIntent.Warning).ShowDialog();
         }
 
         public bool ShowConfirmation(string title, string message, string primaryText, string secondaryText, bool destructive = false)
@@ -114,7 +118,9 @@ namespace PS7ScriptDesk.Shell.Services
                 message,
                 primaryText,
                 secondaryText,
-                destructive);
+                destructive,
+                intent: IdeMessageIntent.Confirmation,
+                secondaryDestructive: destructive);
             var confirmed = dialog.ShowDialog() == true && dialog.PrimaryAccepted;
             DeveloperDiagnostics.LogDecision(
                 "UI",

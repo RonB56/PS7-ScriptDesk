@@ -85,6 +85,17 @@ public sealed class HelpContentPhase2Tests
     }
 
     [Fact]
+    public void FindReplaceHelpExplainsInlineMultilineModeAndWindowsLineEndings()
+    {
+        var text = GetTopicText("FindReplace.Regex");
+
+        Assert.Contains("(?m)", text, StringComparison.Ordinal);
+        Assert.Contains("CRLF", text, StringComparison.Ordinal);
+        Assert.Contains("LF-only", text, StringComparison.Ordinal);
+        Assert.Contains(@"(?=\r?$)", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RevisedAndNewTopics_HaveResolvableRelatedTopics()
     {
         var keys = Phase2TopicKeys.Concat(new[]

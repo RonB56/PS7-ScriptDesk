@@ -81,10 +81,30 @@ public sealed class SecondaryDialogContractTests
         }
 
         Assert.Contains("FindReplaceWindow(Window ownerWindow, EditorFindReplaceController controller", code, StringComparison.Ordinal);
+        foreach (var header in new[] { "Script Name", "Line", "Matching Text", "Original", "Replacement" })
+        {
+            Assert.Contains($"Header=\"{header}\"", xaml, StringComparison.Ordinal);
+        }
+        Assert.Contains("CanUserResizeColumns=\"True\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("Width=\"190\" MinWidth=\"120\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("ToolTip=\"{Binding DocumentToolTip}\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("Style=\"{StaticResource IdeToolWindowDataGridStyle}\"", xaml, StringComparison.Ordinal);
+        var root = FindRepositoryRoot();
+        var mainWindowCode = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.Shell", "MainWindow.xaml.cs"));
+        Assert.Contains("_editorFindReplaceController.RefreshForActiveDocument();", mainWindowCode, StringComparison.Ordinal);
+        foreach (var theme in new[] { "DarkTheme.xaml", "LightTheme.xaml", "IseBlueTheme.xaml" })
+        {
+            var resources = File.ReadAllText(Path.Combine(root, "PS7ScriptDesk.Shell", "Themes", theme));
+            Assert.Contains("x:Key=\"Theme.FindReplace.Highlight.Match\"", resources, StringComparison.Ordinal);
+            Assert.Contains("x:Key=\"Theme.FindReplace.Highlight.Active\"", resources, StringComparison.Ordinal);
+        }
         Assert.Contains("_controller.ExecuteFindNext", code, StringComparison.Ordinal);
         Assert.Contains("_controller.ExecuteFindPrev", code, StringComparison.Ordinal);
         Assert.Contains("_controller.ExecuteReplace(", code, StringComparison.Ordinal);
-        Assert.Contains("_controller.ExecuteReplaceAll(", code, StringComparison.Ordinal);
+        Assert.Contains("_controller.GetReplacementPreviewAsync(", code, StringComparison.Ordinal);
+        Assert.Contains("_controller.ApplySelectedPreview(", code, StringComparison.Ordinal);
+        Assert.Contains("_controller.ApplyAllPreview(", code, StringComparison.Ordinal);
+        Assert.Contains("Apply all replacements?", code, StringComparison.Ordinal);
         Assert.Contains("_controller.GetFindResults", code, StringComparison.Ordinal);
         Assert.Contains("_controller.NavigateToFindResult", code, StringComparison.Ordinal);
     }

@@ -1,12 +1,12 @@
-﻿<Window x:Class="PS7ScriptDesk.Shell.FindReplaceWindow"
+<Window x:Class="PS7ScriptDesk.Shell.FindReplaceWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:help="clr-namespace:PS7ScriptDesk.Shell.Help"
-        Title="Find / Replace"
-        Width="760"
-        Height="500"
-        MinWidth="680"
-        MinHeight="420"
+        Title="Find and Replace"
+        Width="780"
+        Height="178"
+        MinWidth="600"
+        MinHeight="150"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
         ShowInTaskbar="False"
@@ -16,236 +16,233 @@
         PreviewKeyDown="Window_PreviewKeyDown"
         help:ContextHelp.Key="FindReplace.Dialog">
     <Window.Resources>
+        <Style x:Key="FindReplaceColumnHeaderStyle" TargetType="DataGridColumnHeader"
+               BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
         <ContextMenu x:Key="FindReplaceTextBoxContextMenu" x:Shared="False">
-            <MenuItem Header="Undo"
-                      Command="{x:Static ApplicationCommands.Undo}"
+            <MenuItem Header="Undo" Command="{x:Static ApplicationCommands.Undo}"
                       CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}" />
             <Separator />
-            <MenuItem Header="Cut"
-                      Command="{x:Static ApplicationCommands.Cut}"
+            <MenuItem Header="Cut" Command="{x:Static ApplicationCommands.Cut}"
                       CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}" />
-            <MenuItem Header="Copy"
-                      Command="{x:Static ApplicationCommands.Copy}"
+            <MenuItem Header="Copy" Command="{x:Static ApplicationCommands.Copy}"
                       CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}" />
-            <MenuItem Header="Paste"
-                      Command="{x:Static ApplicationCommands.Paste}"
+            <MenuItem Header="Paste" Command="{x:Static ApplicationCommands.Paste}"
                       CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}" />
-            <MenuItem Header="Delete"
-                      Command="{x:Static ApplicationCommands.Delete}"
+            <MenuItem Header="Delete" Command="{x:Static ApplicationCommands.Delete}"
                       CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}" />
             <Separator />
-            <MenuItem Header="Select All"
-                      Command="{x:Static ApplicationCommands.SelectAll}"
+            <MenuItem Header="Select All" Command="{x:Static ApplicationCommands.SelectAll}"
                       CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}" />
         </ContextMenu>
     </Window.Resources>
-    <Grid Margin="{StaticResource Padding.Card}">
+    <Grid Margin="12,8,12,8">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
-
-        <StackPanel Grid.Row="0" Margin="0,0,0,14">
-            <TextBlock Text="Find and replace" Style="{StaticResource IdeDialogTitleStyle}" />
-            <TextBlock Text="Search the active script, review every match, and jump directly to a result."
-                       Style="{StaticResource IdeDialogDescriptionStyle}" />
-        </StackPanel>
-
-        <Grid Grid.Row="1">
+        <Grid Grid.Row="0" Margin="0,0,0,6">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="152" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-
-            <Grid Grid.Column="0" Margin="0,0,14,0">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                </Grid.RowDefinitions>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="80" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-
-                <TextBlock Grid.Row="0"
-                           Grid.Column="0"
-                           Margin="0,0,10,10"
-                           VerticalAlignment="Center"
-                           Text="Find:"
-                           Style="{StaticResource IdeDialogFieldLabelStyle}"
-                           AutomationProperties.Name="Find field label"
-                           help:ContextHelp.Key="FindReplace.FindText" />
-                <TextBox x:Name="FindTextBox"
-                         Grid.Row="0"
-                         Grid.Column="1"
-                         Margin="0,0,0,10"
-                         AutomationProperties.Name="Find text"
-                         AutomationProperties.HelpText="Text to find in the active script"
-                         ContextMenu="{StaticResource FindReplaceTextBoxContextMenu}"
-                         TextChanged="FindTextBox_TextChanged"
-                         help:ContextHelp.Key="FindReplace.FindText">
-                    <TextBox.InputBindings>
-                        <KeyBinding Key="V" Modifiers="Control" Command="{x:Static ApplicationCommands.Paste}" />
-                    </TextBox.InputBindings>
-                </TextBox>
-
-                <TextBlock x:Name="ReplaceLabel"
-                           Grid.Row="1"
-                           Grid.Column="0"
-                           Margin="0,0,10,10"
-                           VerticalAlignment="Center"
-                           Text="Replace:"
-                           Style="{StaticResource IdeDialogFieldLabelStyle}"
-                           AutomationProperties.Name="Replace field label"
-                           help:ContextHelp.Key="FindReplace.ReplaceText" />
-                <TextBox x:Name="ReplaceTextBox"
-                         Grid.Row="1"
-                         Grid.Column="1"
-                         Margin="0,0,0,10"
-                         AutomationProperties.Name="Replace text"
-                         AutomationProperties.HelpText="Replacement text for the active script"
-                         ContextMenu="{StaticResource FindReplaceTextBoxContextMenu}"
-                         help:ContextHelp.Key="FindReplace.ReplaceText">
-                    <TextBox.InputBindings>
-                        <KeyBinding Key="V" Modifiers="Control" Command="{x:Static ApplicationCommands.Paste}" />
-                    </TextBox.InputBindings>
-                </TextBox>
-
-                <StackPanel Grid.Row="2"
-                            Grid.Column="1"
-                            Orientation="Horizontal"
-                            Margin="0,0,0,12">
-                    <CheckBox x:Name="MatchCaseCheckBox"
-                              Margin="0,0,18,0"
-                              VerticalAlignment="Center"
-                              Content="Match _case"
-                              AutomationProperties.Name="Match case"
-                              Checked="SearchOption_Changed"
-                              Unchecked="SearchOption_Changed"
-                              help:ContextHelp.Key="FindReplace.MatchCase" />
-                    <CheckBox x:Name="WholeWordCheckBox"
-                              Margin="0,0,18,0"
-                              VerticalAlignment="Center"
-                              Content="_Whole word"
-                              AutomationProperties.Name="Whole word"
-                              ToolTip="Match only complete words"
-                              Checked="SearchOption_Changed"
-                              Unchecked="SearchOption_Changed"
-                              help:ContextHelp.Key="FindReplace.WholeWord" />
-                    <CheckBox x:Name="UseRegexCheckBox"
-                              VerticalAlignment="Center"
-                              Content="Use regular _expression"
-                              AutomationProperties.Name="Use regular expression"
-                              ToolTip="Allows pattern-based searching. Examples: \d+ finds numbers; \$\w+ finds PowerShell variables."
-                              Checked="SearchOption_Changed"
-                              Unchecked="SearchOption_Changed"
-                              help:ContextHelp.Key="FindReplace.Regex" />
-                </StackPanel>
-
-                <Border Grid.Row="3"
-                        Style="{StaticResource IdeDialogResultPanelStyle}"
-                        Grid.ColumnSpan="2"
-                        AutomationProperties.Name="Find result summary">
-                    <DockPanel LastChildFill="True">
-                        <TextBlock x:Name="CountText"
-                                   DockPanel.Dock="Left"
-                                   FontWeight="SemiBold"
-                                   Text="0 matches"
-                                   AutomationProperties.Name="Find result count"
-                                   AutomationProperties.LiveSetting="Polite" />
-                        <TextBlock Text="Select a result to jump to it; double-click or press Enter to jump again."
-                                   Margin="16,0,0,0"
-                                   Foreground="{DynamicResource Theme.Text.Secondary}"
-                                   TextTrimming="CharacterEllipsis" />
-                    </DockPanel>
-                </Border>
-
-                <Grid Grid.Row="4" Grid.ColumnSpan="2">
-                    <ListBox x:Name="ResultsListBox"
-                             MouseDoubleClick="ResultsListBox_MouseDoubleClick"
-                             KeyDown="ResultsListBox_KeyDown"
-                             SelectionChanged="ResultsListBox_SelectionChanged"
-                             AutomationProperties.Name="Find results"
-                             AutomationProperties.HelpText="Select a result to navigate to its location"
-                             help:ContextHelp.Key="FindReplace.FindNext">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <Grid Margin="0,1">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="84" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0"
-                                               Text="{Binding Location}"
-                                               FontWeight="SemiBold"
-                                               Foreground="{DynamicResource Theme.Text.Primary}" />
-                                    <TextBlock Grid.Column="1"
-                                               Text="{Binding Preview}"
-                                               Foreground="{DynamicResource Theme.Text.Secondary}"
-                                               TextTrimming="CharacterEllipsis" />
-                                </Grid>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-                    <TextBlock x:Name="ResultsEmptyText"
-                               Text="Type search text to see matching lines here."
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center"
-                               Foreground="{DynamicResource Theme.Text.Secondary}"
-                               IsHitTestVisible="False"
-                               AutomationProperties.Name="Find results empty state" />
-                </Grid>
-            </Grid>
-
-            <StackPanel Grid.Column="1" VerticalAlignment="Top">
-                <Button Content="Find _Next"
-                        Margin="0,0,0,8"
-                        Style="{StaticResource IdeDialogPrimaryButtonStyle}"
-                        IsDefault="True"
-                        AutomationProperties.Name="Find next"
-                        Click="FindNext_Click"
-                        ToolTip="Find Next (F3)"
-                        help:ContextHelp.Key="FindReplace.FindNext" />
-                <Button Content="Find _Previous"
-                        Margin="0,0,0,8"
-                        Style="{StaticResource IdeDialogSecondaryButtonStyle}"
-                        AutomationProperties.Name="Find previous"
-                        Click="FindPrev_Click"
-                        ToolTip="Find Previous (Shift+F3)"
-                        help:ContextHelp.Key="FindReplace.FindNext" />
-                <Button Content="_Replace"
-                        Margin="0,0,0,8"
-                        Style="{StaticResource IdeDialogSecondaryButtonStyle}"
-                        AutomationProperties.Name="Replace one"
-                        Click="Replace_Click"
-                        help:ContextHelp.Key="FindReplace.ReplaceOne" />
-                <Button Content="Replace _All"
-                        Margin="0,0,0,8"
-                        Style="{StaticResource IdeDialogSecondaryButtonStyle}"
-                        AutomationProperties.Name="Replace all"
-                        Click="ReplaceAll_Click"
-                        help:ContextHelp.Key="FindReplace.ReplaceAll" />
-                <Button Content="Close"
-                        Margin="0,10,0,0"
-                        Style="{StaticResource IdeDialogTertiaryButtonStyle}"
-                        AutomationProperties.Name="Close Find and Replace"
-                        Click="Close_Click"
-                        help:ContextHelp.Key="FindReplace.Dialog" />
+            <TextBlock Text="Find and Replace" Style="{StaticResource IdeDialogTitleStyle}"
+                       FontSize="16" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <ToggleButton x:Name="PinWindowButton" Content="Pin" Width="42" Height="26" Margin="0,0,6,0"
+                              Style="{StaticResource IdeBottomPaneTabToggleButtonStyle}"
+                              Checked="PinWindow_Changed" Unchecked="PinWindow_Changed"
+                              AutomationProperties.Name="Show Find and Replace on the taskbar"
+                              ToolTip="Keep this owned window available from the taskbar; it will not stay above unrelated apps" />
+                <ToggleButton x:Name="FindModeButton" Content="Find" IsChecked="True" Width="58" Height="26"
+                              Style="{StaticResource IdeBottomPaneTabToggleButtonStyle}" Click="FindMode_Click"
+                              AutomationProperties.Name="Find mode" />
+                <ToggleButton x:Name="ReplaceModeButton" Content="Replace" Width="72" Height="26"
+                              Style="{StaticResource IdeBottomPaneTabToggleButtonStyle}" Click="ReplaceMode_Click"
+                              AutomationProperties.Name="Replace mode" />
+                <Button Content="Help" Margin="8,0,0,0" Padding="10,2" MinHeight="26"
+                        Style="{StaticResource IdeDialogTertiaryButtonStyle}" Click="Help_Click"
+                        ToolTip="Open Find and Replace help (F1)" AutomationProperties.Name="Find and Replace help" />
+                <Button Content="Close" Margin="4,0,0,0" Padding="8,2" MinHeight="26"
+                        Style="{StaticResource IdeDialogTertiaryButtonStyle}" Click="Close_Click"
+                        AutomationProperties.Name="Close Find and Replace" />
             </StackPanel>
         </Grid>
-
-        <TextBlock x:Name="StatusText"
-                   Grid.Row="2"
-                   Margin="0,12,0,0"
-                   Foreground="{DynamicResource Theme.Status.Error.Foreground}"
-                   Text=""
-                   TextWrapping="Wrap"
-                   AutomationProperties.Name="Find and replace status"
-                   AutomationProperties.LiveSetting="Polite"
-                   help:ContextHelp.Key="FindReplace.Dialog" />
+        <Grid Grid.Row="1" Margin="0,0,0,5">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="48" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="Find" VerticalAlignment="Center" Style="{StaticResource IdeDialogFieldLabelStyle}"
+                       Margin="0" AutomationProperties.Name="Find field label" help:ContextHelp.Key="FindReplace.FindText" />
+            <TextBox x:Name="FindTextBox" Grid.Column="1" MinHeight="28" Margin="0,0,8,0"
+                     AutomationProperties.Name="Find text" AutomationProperties.HelpText="Text to find in the current script"
+                     ContextMenu="{StaticResource FindReplaceTextBoxContextMenu}" TextChanged="FindTextBox_TextChanged"
+                     help:ContextHelp.Key="FindReplace.FindText">
+                <TextBox.InputBindings><KeyBinding Key="V" Modifiers="Control" Command="{x:Static ApplicationCommands.Paste}" /></TextBox.InputBindings>
+            </TextBox>
+            <Button x:Name="FindHistoryButton" Grid.Column="2" Content="▾" MinWidth="22" Height="28" Margin="0,0,5,0"
+                    Style="{StaticResource IdeDialogTertiaryButtonStyle}" Click="FindHistory_Click"
+                    AutomationProperties.Name="Find history" ToolTip="Choose a recent find query" />
+            <CheckBox x:Name="MatchCaseCheckBox" Grid.Column="3" Content="Aa" Margin="0,0,3,0" Padding="4,2"
+                      VerticalAlignment="Center" ToolTip="Match case" AutomationProperties.Name="Match case"
+                      Checked="SearchOption_Changed" Unchecked="SearchOption_Changed" help:ContextHelp.Key="FindReplace.MatchCase" />
+            <CheckBox x:Name="WholeWordCheckBox" Grid.Column="4" Content="ab" Margin="0,0,3,0" Padding="4,2"
+                      VerticalAlignment="Center" ToolTip="Match whole words" AutomationProperties.Name="Whole word"
+                      Checked="SearchOption_Changed" Unchecked="SearchOption_Changed" help:ContextHelp.Key="FindReplace.WholeWord" />
+            <CheckBox x:Name="UseRegexCheckBox" Grid.Column="5" Content=".*" Margin="0,0,6,0" Padding="4,2"
+                      VerticalAlignment="Center" ToolTip="Regex help: \d+ finds digits; (\$\w+) captures a PowerShell variable; use $1 in Replace for capture 1. Regex replacement uses .NET capture syntax."
+                      AutomationProperties.Name="Use regular expression" Checked="SearchOption_Changed" Unchecked="SearchOption_Changed"
+                      help:ContextHelp.Key="FindReplace.Regex" />
+            <StackPanel Grid.Column="6" Orientation="Horizontal">
+                <Button Content="Previous" Margin="0,0,4,0" MinHeight="28" Padding="9,2"
+                        Style="{StaticResource IdeDialogSecondaryButtonStyle}" AutomationProperties.Name="Find previous"
+                        Click="FindPrev_Click" ToolTip="Find Previous (Shift+F3)" help:ContextHelp.Key="FindReplace.FindNext" />
+                <Button Content="Next" MinHeight="28" Padding="10,2" IsDefault="True"
+                        Style="{StaticResource IdeDialogPrimaryButtonStyle}" AutomationProperties.Name="Find next"
+                        Click="FindNext_Click" ToolTip="Find Next (F3)" help:ContextHelp.Key="FindReplace.FindNext" />
+            </StackPanel>
+        </Grid>
+        <Grid x:Name="ReplaceRow" Grid.Row="2" Margin="0,0,0,5" Visibility="Collapsed">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="48" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="Replace" VerticalAlignment="Center" Style="{StaticResource IdeDialogFieldLabelStyle}"
+                       Margin="0" AutomationProperties.Name="Replace field label" help:ContextHelp.Key="FindReplace.ReplaceText" />
+            <TextBox x:Name="ReplaceTextBox" Grid.Column="1" MinHeight="28" Margin="0,0,8,0"
+                     AutomationProperties.Name="Replace text" AutomationProperties.HelpText="Replacement text; leave empty to remove matches"
+                     ContextMenu="{StaticResource FindReplaceTextBoxContextMenu}" TextChanged="ReplaceTextBox_TextChanged"
+                     help:ContextHelp.Key="FindReplace.ReplaceText">
+                <TextBox.InputBindings><KeyBinding Key="V" Modifiers="Control" Command="{x:Static ApplicationCommands.Paste}" /></TextBox.InputBindings>
+            </TextBox>
+            <Button x:Name="ReplacementHistoryButton" Grid.Column="2" Content="▾" MinWidth="22" Height="28" Margin="0,0,5,0"
+                    Style="{StaticResource IdeDialogTertiaryButtonStyle}" Click="ReplacementHistory_Click"
+                    AutomationProperties.Name="Replacement history" ToolTip="Choose a recent replacement" />
+            <Button x:Name="ReplaceButton" Grid.Column="3" Content="Replace" Margin="0,0,4,0" MinHeight="28" Padding="9,2"
+                    Style="{StaticResource IdeDialogSecondaryButtonStyle}" AutomationProperties.Name="Replace one"
+                    Click="Replace_Click" help:ContextHelp.Key="FindReplace.ReplaceOne" />
+            <Button x:Name="ReplaceAllButton" Grid.Column="4" Content="Preview all…" MinHeight="28" Padding="9,2"
+                    Style="{StaticResource IdeDialogSecondaryButtonStyle}" AutomationProperties.Name="Replace all"
+                    Click="ReplaceAll_Click" ToolTip="Review every replacement before applying" help:ContextHelp.Key="FindReplace.ReplaceAll" />
+        </Grid>
+        <DockPanel Grid.Row="3" LastChildFill="True" Margin="0,1,0,0">
+            <Border DockPanel.Dock="Left" Style="{StaticResource IdeDialogResultPanelStyle}"
+                    Padding="5,1" Margin="0" AutomationProperties.Name="Find result summary">
+                <TextBlock x:Name="CountText" Text="0 matches" FontWeight="SemiBold"
+                           VerticalAlignment="Center" AutomationProperties.Name="Find result count" AutomationProperties.LiveSetting="Polite" />
+            </Border>
+            <ToggleButton x:Name="ResultsExpander" DockPanel.Dock="Right" Content="Preview" IsChecked="False"
+                          Checked="ResultsExpander_Expanded" Unchecked="ResultsExpander_Collapsed"
+                          Style="{StaticResource IdeBottomPaneTabToggleButtonStyle}"
+                          AutomationProperties.Name="Replacement preview" ToolTip="Show or hide search result locations" />
+            <StackPanel Orientation="Horizontal" Margin="12,0,0,0" VerticalAlignment="Center">
+                <CheckBox x:Name="WrapAroundCheckBox" Content="Wrap" IsChecked="True" VerticalAlignment="Center"
+                          ToolTip="Continue from the beginning or end after reaching a document boundary"
+                          AutomationProperties.Name="Wrap around" Checked="SearchOption_Changed" Unchecked="SearchOption_Changed" />
+                <ComboBox x:Name="ScopeComboBox" Margin="12,0,0,0" MinWidth="130" Height="26"
+                          SelectionChanged="Scope_Changed" AutomationProperties.Name="Search scope"
+                          ToolTip="Choose the scripts or captured selection included in search">
+                    <ComboBoxItem Content="Current script" Tag="CurrentScript" IsSelected="True" />
+                    <ComboBoxItem Content="Selected text" Tag="SelectedText" />
+                    <ComboBoxItem Content="All open scripts" Tag="AllOpenScripts" />
+                </ComboBox>
+                <CheckBox x:Name="RememberHistoryCheckBox" Content="Remember history" Margin="8,0,0,0"
+                          VerticalAlignment="Center" Checked="RememberHistory_Changed" Unchecked="RememberHistory_Changed"
+                          AutomationProperties.Name="Remember Find and Replace history"
+                          ToolTip="Allow recent Find and Replace text to be saved in application settings" />
+                <CheckBox x:Name="HighlightAllCheckBox" Content="Highlight" Margin="8,0,0,0"
+                          VerticalAlignment="Center" Checked="HighlightAll_Changed" Unchecked="HighlightAll_Changed"
+                          AutomationProperties.Name="Highlight all matches"
+                          ToolTip="Highlight all matches in the active editor; the active match uses a stronger accent" />
+                <Button x:Name="ApplySelectedButton" Content="Apply selected" Margin="8,0,3,0" Padding="7,2"
+                        Visibility="Collapsed" Style="{StaticResource IdeDialogSecondaryButtonStyle}"
+                        Click="ApplySelected_Click" AutomationProperties.Name="Apply selected replacements" />
+                <Button x:Name="ApplyAllButton" Content="Apply all" Margin="0" Padding="7,2"
+                        Visibility="Collapsed" Style="{StaticResource IdeDialogDestructiveButtonStyle}"
+                        Click="ApplyAll_Click" AutomationProperties.Name="Apply all replacements" />
+            </StackPanel>
+        </DockPanel>
+        <Grid Grid.Row="4" x:Name="ResultsPane" Visibility="Collapsed" Margin="0,6,0,0">
+            <DataGrid x:Name="ResultsGrid" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
+                      CanUserResizeColumns="True" IsReadOnly="True" HeadersVisibility="Column"
+                      SelectionMode="Single" SelectionUnit="FullRow" GridLinesVisibility="Horizontal"
+                      HorizontalGridLinesBrush="{DynamicResource Theme.Border.Subtle}"
+                      MouseDoubleClick="ResultsListBox_MouseDoubleClick" KeyDown="ResultsListBox_KeyDown"
+                      SelectionChanged="ResultsListBox_SelectionChanged"
+                      VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                      ScrollViewer.CanContentScroll="True" Style="{StaticResource IdeToolWindowDataGridStyle}"
+                      ColumnHeaderHeight="32" ColumnHeaderStyle="{StaticResource FindReplaceColumnHeaderStyle}"
+                      AutomationProperties.Name="Find results" AutomationProperties.HelpText="Select a result to navigate to its location"
+                      help:ContextHelp.Key="FindReplace.FindNext">
+                <DataGrid.Columns>
+                    <DataGridTemplateColumn Header="Script Name" Width="190" MinWidth="120" IsReadOnly="True">
+                        <DataGridTemplateColumn.CellTemplate><DataTemplate>
+                            <TextBlock Text="{Binding DocumentName}" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding DocumentToolTip}" VerticalAlignment="Center" />
+                        </DataTemplate></DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTextColumn Header="Line" Binding="{Binding Line}" Width="64" IsReadOnly="True" />
+                    <DataGridTemplateColumn Header="Matching Text" Width="*" IsReadOnly="True">
+                        <DataGridTemplateColumn.CellTemplate><DataTemplate>
+                            <TextBlock Text="{Binding Preview}" Foreground="{DynamicResource Theme.Text.Secondary}"
+                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Preview}" VerticalAlignment="Center" />
+                        </DataTemplate></DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                </DataGrid.Columns>
+            </DataGrid>
+            <TextBlock x:Name="ResultsEmptyText" Text="Type search text to see matching lines here."
+                       HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Theme.Text.Secondary}"
+                       IsHitTestVisible="False" AutomationProperties.Name="Find results empty state" />
+            <DockPanel x:Name="ReplacementPreviewPane" Visibility="Collapsed">
+                <DockPanel DockPanel.Dock="Top" LastChildFill="False" Margin="0,0,0,3">
+                    <TextBlock x:Name="SelectedReplacementCount" Text="0 selected" VerticalAlignment="Center"
+                               AutomationProperties.Name="Selected replacement count" />
+                    <Button DockPanel.Dock="Right" Content="Clear" Padding="7,2" Margin="4,0,0,0"
+                            Style="{StaticResource IdeDialogTertiaryButtonStyle}" Click="ClearPreviewSelection_Click"
+                            AutomationProperties.Name="Clear replacement selection" />
+                    <Button DockPanel.Dock="Right" Content="Select all" Padding="7,2"
+                            Style="{StaticResource IdeDialogTertiaryButtonStyle}" Click="SelectAllPreview_Click"
+                            AutomationProperties.Name="Select all replacements" />
+                </DockPanel>
+                <DataGrid x:Name="ReplacementPreviewGrid" AutoGenerateColumns="False"
+                          CanUserAddRows="False" CanUserDeleteRows="False" IsReadOnly="False"
+                          HeadersVisibility="Column" ColumnHeaderHeight="32"
+                          ColumnHeaderStyle="{StaticResource FindReplaceColumnHeaderStyle}"
+                          SelectionMode="Extended" SelectionUnit="FullRow"
+                          SelectionChanged="ReplacementPreviewGrid_SelectionChanged"
+                          AutomationProperties.Name="Replacement preview rows">
+                    <DataGrid.Columns>
+                        <DataGridCheckBoxColumn Header="Apply" Binding="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="52" />
+                        <DataGridTemplateColumn Header="Script Name" Width="180" MinWidth="110" IsReadOnly="True">
+                            <DataGridTemplateColumn.CellTemplate><DataTemplate>
+                                <TextBlock Text="{Binding DocumentName}" TextTrimming="CharacterEllipsis"
+                                           ToolTip="{Binding DocumentToolTip}" VerticalAlignment="Center" />
+                            </DataTemplate></DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Line" Binding="{Binding Line}" IsReadOnly="True" Width="58" />
+                        <DataGridTextColumn Header="Original" Binding="{Binding Original}" IsReadOnly="True" Width="*" />
+                        <DataGridTextColumn Header="Replacement" Binding="{Binding Replacement}" IsReadOnly="True" Width="*" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+        </Grid>
+        <TextBlock x:Name="StatusText" Grid.Row="5" Margin="0,5,0,0" Foreground="{DynamicResource Theme.Status.Error.Foreground}"
+                   Text="" TextWrapping="Wrap" AutomationProperties.Name="Find and replace status"
+                   AutomationProperties.LiveSetting="Polite" help:ContextHelp.Key="FindReplace.Dialog" />
     </Grid>
 </Window>

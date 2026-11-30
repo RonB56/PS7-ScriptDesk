@@ -114,6 +114,34 @@ namespace PS7ScriptDesk.Domain.Models
         /// <summary>Whether selected editor text should force a high-contrast foreground instead of preserving syntax colors.</summary>
         public bool ForceHighContrastSelectedText { get; set; } = true;
 
+        /// <summary>Whether Find/Replace text history may be persisted in application settings.</summary>
+        public bool RememberFindReplaceHistory { get; set; }
+
+        public List<string> FindReplaceFindHistory { get; set; } = new();
+
+        public List<string> FindReplaceReplacementHistory { get; set; } = new();
+
+        public bool FindReplaceMatchCase { get; set; }
+
+        public bool FindReplaceWholeWord { get; set; }
+
+        public bool FindReplaceUseRegex { get; set; }
+
+        public bool FindReplaceWrapAround { get; set; } = true;
+
+        public bool FindReplaceHighlightAll { get; set; }
+
+        /// <summary>Whether Find/Replace is also available as an owned taskbar window.</summary>
+        public bool FindReplacePinned { get; set; }
+
+        public double? FindReplaceWindowWidth { get; set; }
+
+        public double? FindReplaceWindowHeight { get; set; }
+
+        public double? FindReplaceWindowLeft { get; set; }
+
+        public double? FindReplaceWindowTop { get; set; }
+
         /// <summary>Whether contextual help UI is enabled across the shell.</summary>
         public bool IsContextHelpEnabled { get; set; }
 

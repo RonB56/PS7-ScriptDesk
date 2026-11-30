@@ -2,24 +2,64 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Message"
-        Width="480"
+        Width="500"
         SizeToContent="Height"
-        MinWidth="360"
-        MaxWidth="720"
+        MinWidth="380"
+        MaxWidth="760"
         WindowStartupLocation="CenterOwner"
-        ResizeMode="NoResize"
+        ResizeMode="CanResize"
         ShowInTaskbar="False"
         Style="{DynamicResource IdeSecondaryWindowStyle}"
         AutomationProperties.Name="ScriptDesk message dialog"
         PreviewKeyDown="Window_PreviewKeyDown">
-    <Grid Margin="{DynamicResource Padding.Card}">
-        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-        <TextBlock Grid.Row="0" Text="{Binding DialogTitle, RelativeSource={RelativeSource AncestorType=Window}}" Style="{DynamicResource IdeDialogTitleStyle}" AutomationProperties.Name="Message title" />
-        <TextBlock Grid.Row="1" Margin="0,8,0,14" Text="{Binding Message, RelativeSource={RelativeSource AncestorType=Window}}" Style="{DynamicResource IdeDialogDescriptionStyle}" AutomationProperties.Name="Message content" />
-        <Border Grid.Row="2" Style="{DynamicResource IdeDialogFooterStyle}">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <Grid Grid.Row="0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="36" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Border x:Name="SemanticIconBorder" Width="28" Height="28" CornerRadius="14"
+                    VerticalAlignment="Top" Margin="0,2,10,0" Background="{DynamicResource Theme.Surface.Tertiary}"
+                    AutomationProperties.Name="Message type">
+                <TextBlock x:Name="SemanticIcon" Text="i" FontWeight="Bold" FontSize="16"
+                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="{DynamicResource Theme.Accent.Primary}" />
+            </Border>
+            <StackPanel Grid.Column="1">
+                <TextBlock Text="{Binding DialogTitle, RelativeSource={RelativeSource AncestorType=Window}}"
+                           Style="{DynamicResource IdeDialogTitleStyle}" AutomationProperties.Name="Message title" />
+                <TextBlock Margin="0,6,0,0" Text="{Binding Message, RelativeSource={RelativeSource AncestorType=Window}}"
+                           Style="{DynamicResource IdeDialogDescriptionStyle}" AutomationProperties.Name="Message content" />
+                <Expander x:Name="DetailsExpander" Margin="0,8,0,0" Header="Technical details"
+                          Visibility="Collapsed" AutomationProperties.Name="Technical details disclosure">
+                    <Grid Margin="0,6,0,0">
+                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                        <TextBox x:Name="DetailsTextBox" Grid.Row="0" IsReadOnly="True" AcceptsReturn="True"
+                                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" MaxHeight="180"
+                                 FontFamily="{StaticResource Theme.MonoFontFamily}" FontSize="12"
+                                 AutomationProperties.Name="Technical details" />
+                        <Button Grid.Row="1" Content="Copy details" HorizontalAlignment="Right" Margin="0,6,0,0"
+                                Style="{DynamicResource IdeDialogTertiaryButtonStyle}" Click="CopyDetails_Click"
+                                AutomationProperties.Name="Copy technical details" />
+                    </Grid>
+                </Expander>
+            </StackPanel>
+        </Grid>
+        <Border Grid.Row="1" Style="{DynamicResource IdeDialogFooterStyle}">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button x:Name="PrimaryButton" Content="{Binding PrimaryText, RelativeSource={RelativeSource AncestorType=Window}}" IsDefault="True" Style="{DynamicResource IdeDialogPrimaryButtonStyle}" AutomationProperties.Name="Confirm message" Click="PrimaryButton_Click" />
-                <Button x:Name="SecondaryButton" Content="{Binding SecondaryText, RelativeSource={RelativeSource AncestorType=Window}}" Margin="8,0,0,0" Style="{DynamicResource IdeDialogTertiaryButtonStyle}" AutomationProperties.Name="Cancel message" Click="SecondaryButton_Click" />
+                <Button x:Name="CancelButton" Content="{Binding CancelText, RelativeSource={RelativeSource AncestorType=Window}}"
+                        Visibility="Collapsed" Margin="0,0,8,0" Style="{DynamicResource IdeDialogTertiaryButtonStyle}"
+                        AutomationProperties.Name="Cancel" Click="CancelButton_Click" />
+                <Button x:Name="SecondaryButton" Content="{Binding SecondaryText, RelativeSource={RelativeSource AncestorType=Window}}"
+                        Visibility="Collapsed" Margin="0,0,8,0" Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                        AutomationProperties.Name="Secondary action" Click="SecondaryButton_Click" />
+                <Button x:Name="PrimaryButton" Content="{Binding PrimaryText, RelativeSource={RelativeSource AncestorType=Window}}"
+                        IsDefault="True" Style="{DynamicResource IdeDialogPrimaryButtonStyle}"
+                        AutomationProperties.Name="Primary action" Click="PrimaryButton_Click" />
             </StackPanel>
         </Border>
     </Grid>

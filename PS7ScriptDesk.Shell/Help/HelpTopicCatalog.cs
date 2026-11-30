@@ -411,25 +411,26 @@ namespace PS7ScriptDesk.Shell.Help
                 ["FindReplace.Dialog"] = Topic(
                     "FindReplace.Dialog",
                     "Find / Replace window",
-                    "This dialog focuses search and replace work on the active editor tab.",
-                    "Use it when you want a more deliberate text-editing workflow than keyboard shortcuts alone.",
-                    "This window works on the active tab only. It is not a multi-file search tool.",
+                    "Search and replace in the current script, a captured selection, or all open scripts.",
+                    "Use it for a quick find, cross-tab review, or previewed replacement workflow.",
+                    "All-open search covers supported open PowerShell scripts only. Files are never opened or saved automatically.",
+                    Section("Shortcuts", false, "Ctrl+F — Find", "Ctrl+H — Replace", "F3 / Shift+F3 — Next / previous", "F1 — Help", "Escape — Hide the window"),
                     related: new[] { "Command.Find", "Command.Replace" }),
 
                 ["FindReplace.FindText"] = Topic(
                     "FindReplace.FindText",
                     "Find text box",
-                    "Type the text you want to search for in the active document.",
-                    "Use it before Find Next, Replace, or Replace All.",
-                    "Empty search text cannot produce useful results.",
+                    "Type literal text or, when regex is enabled, a .NET regular expression.",
+                    "Use it with Current script, Selected text, or All open scripts scope.",
+                    "Selected text bounds the regex input: lookaround cannot read outside that range. Empty text produces no matches; invalid expressions and timed-out searches show an explanation.",
                     related: new[] { "FindReplace.Dialog", "FindReplace.FindNext" }),
 
                 ["FindReplace.ReplaceText"] = Topic(
                     "FindReplace.ReplaceText",
                     "Replace text box",
-                    "Type the text that should replace the search text.",
-                    "Use it for Replace and Replace All.",
-                    "This value is ignored if you only use Find Next.",
+                    "Type the replacement text. In regex mode, capture references such as $1 insert captured text.",
+                    "Use Preview all to inspect the actual changes before applying selected or all replacements.",
+                    "An empty replacement removes matched text. Changes are undoable per document and are not saved automatically.",
                     related: new[] { "FindReplace.Dialog", "FindReplace.ReplaceOne", "FindReplace.ReplaceAll" }),
 
                 ["FindReplace.MatchCase"] = Topic(
@@ -451,33 +452,45 @@ namespace PS7ScriptDesk.Shell.Help
                 ["FindReplace.Regex"] = Topic(
                     "FindReplace.Regex",
                     "Use regex",
-                    "Treats the Find text as a .NET regular expression.",
-                    "Use it when you need pattern-based searching instead of plain text searching.",
-                    "Regex search is more powerful, but invalid or overly broad patterns can produce confusing matches. Turn it off when you only need literal text matching.",
+                    "Treats Find as a bounded .NET regular expression and enables capture-group replacements.",
+                    "Use regex for structured patterns; turn it off for literal text.",
+                    "Malformed patterns show parser details. Search stops safely on timeout and rejects zero-length matches.",
+                    Section("Common patterns", false,
+                        @"\d+ — one or more digits",
+                        @"\$(\w+) — a PowerShell variable name in capture group 1",
+                        @"^(\w+)\s*=\s*'([^']*)'$ — an assignment with name/value capture groups",
+                        @"(?m)^(\$\w+) = '(\w+)'(?=\r?$) — multiline assignment pattern for LF or CRLF files"),
+                    Section("Line boundaries", false,
+                        "The default .NET regex mode is not multiline: ^ and $ refer to the input boundaries. Add inline (?m) when ^ and $ should match each line.",
+                        "CRLF uses a carriage return before the line feed; (?=\\r?$) accepts that optional carriage return as well as LF-only line endings."),
+                    Section("Capture replacements", false,
+                        @"$1 — inserts capture group 1",
+                        @"$2 — inserts capture group 2",
+                        "Use Preview all to check the actual .NET replacement output before applying it."),
                     related: new[] { "FindReplace.FindText" }),
 
                 ["FindReplace.FindNext"] = Topic(
                     "FindReplace.FindNext",
                     "Find Next",
-                    "Moves to the next matching occurrence in the active tab.",
-                    "Use it to review matches one at a time.",
-                    "The search wraps when needed, but only inside the current document.",
+                    "Moves to the next or previous validated result in the selected scope.",
+                    "Use it to review matches and navigate across open scripts.",
+                    "Wrap can be disabled. Results from changed or closed documents are rejected.",
                     related: new[] { "FindReplace.FindText", "Command.Find" }),
 
                 ["FindReplace.ReplaceOne"] = Topic(
                     "FindReplace.ReplaceOne",
                     "Replace current match",
-                    "Replaces the current match and then continues the search workflow.",
-                    "Use it when you want careful one-by-one replacement.",
-                    "This is safer than Replace All when you are not sure every occurrence should change.",
+                    "Replaces the current match in the active script.",
+                    "Use it for one-at-a-time editing in Current script scope.",
+                    "For selected or all-open scopes, review the preview and apply selected replacements instead.",
                     related: new[] { "FindReplace.ReplaceAll", "Command.Replace" }),
 
                 ["FindReplace.ReplaceAll"] = Topic(
                     "FindReplace.ReplaceAll",
                     "Replace All",
-                    "Replaces every match in the active document.",
-                    "Use it when you are confident the replacement should happen everywhere in the current tab.",
-                    "Replace All can make many changes very quickly, so save thoughtfully afterward.",
+                    "Builds a preview for matches in the selected scope and applies all selected rows after confirmation.",
+                    "Use it after checking the count, affected documents, and replacement text.",
+                    "Each document is grouped for Undo, but a failure can leave earlier documents changed. Refresh stale previews; files are not saved automatically.",
                     related: new[] { "FindReplace.ReplaceOne", "Command.Replace" }),
 
                 ["Command.GoToLine"] = Topic(

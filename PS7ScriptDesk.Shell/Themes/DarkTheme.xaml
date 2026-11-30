@@ -95,6 +95,8 @@
     <SolidColorBrush x:Key="Theme.Menu.Separator" Color="#334155"/>
 
     <SolidColorBrush x:Key="Theme.Selection.Background" Color="#1D4ED8"/>
+    <SolidColorBrush x:Key="Theme.FindReplace.Highlight.Match" Color="#804E3A0C"/>
+    <SolidColorBrush x:Key="Theme.FindReplace.Highlight.Active" Color="#C879500E"/>
 
     <SolidColorBrush x:Key="Theme.Status.Warning.Background" Color="#3B2B13"/>
     <SolidColorBrush x:Key="Theme.Status.Warning.Border" Color="#D4A550"/>

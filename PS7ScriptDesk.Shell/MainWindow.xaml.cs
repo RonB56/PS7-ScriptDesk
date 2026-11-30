@@ -583,7 +583,12 @@ namespace PS7ScriptDesk.Shell
                     {
                         ViewModel.StatusText = status;
                     }
-                });
+                },
+                CaptureFindReplaceDocuments,
+                ActivateFindReplaceDocument,
+                _loadedSettings,
+                SaveApplicationSettings,
+                ApplyFindReplaceDocumentEdits);
             InitializeComponent();
             if (_runtimeSessionCoordinator is not null)
                 _runtimeSessionCoordinator.StateChanged += RuntimeSessionCoordinator_StateChanged;
@@ -5771,8 +5776,10 @@ namespace PS7ScriptDesk.Shell
         public void ExecuteReplace(string findText, string replaceText, bool matchCase, bool wholeWord = false, bool useRegex = false)
             => _editorFindReplaceController.ExecuteReplace(findText, replaceText, matchCase, wholeWord, useRegex);
 
-        public void ExecuteReplaceAll(string findText, string replaceText, bool matchCase, bool wholeWord = false, bool useRegex = false)
-            => _editorFindReplaceController.ExecuteReplaceAll(findText, replaceText, matchCase, wholeWord, useRegex);
+        public void ExecuteReplaceAll(string findText, string replaceText, bool matchCase, bool wholeWord = false,
+            bool useRegex = false, CancellationToken cancellationToken = default)
+            => _editorFindReplaceController.ExecuteReplaceAll(findText, replaceText, matchCase, wholeWord, useRegex,
+                cancellationToken: cancellationToken);
         private void ConfigureEditorTextEditor(TextEditor editorTextEditor)
         {
             if (!_configuredEditors.Add(editorTextEditor))
@@ -9850,6 +9857,48 @@ namespace PS7ScriptDesk.Shell
         private void OpenFindReplaceWindow(bool showReplace)
             => _editorFindReplaceController.OpenFindReplaceWindow(showReplace);
 
+        private IReadOnlyList<FindReplaceDocumentSnapshot> CaptureFindReplaceDocuments()
+        {
+            if (ViewModel is null) return Array.Empty<FindReplaceDocumentSnapshot>();
+            return ViewModel.OpenTabs
+                .OfType<EditorTabViewModel>()
+                .Where(tab => tab.IsPowerShellDocument)
+                .Select(tab => new FindReplaceDocumentSnapshot(
+                    tab.DiagnosticDocument.DocumentId,
+                    tab.DiagnosticDocument.Revision,
+                    tab.Title,
+                    tab.CaptureContentSnapshot(),
+                    FilePath: tab.FilePath))
+                .ToArray();
+        }
+
+        private void ActivateFindReplaceDocument(Guid documentId)
+        {
+            var tab = ViewModel?.OpenTabs.OfType<EditorTabViewModel>()
+                .FirstOrDefault(candidate => candidate.DiagnosticDocument.DocumentId == documentId);
+            if (tab is not null && ViewModel is not null)
+            {
+                ViewModel.SelectedTab = tab;
+            }
+        }
+
+        private FindReplaceApplicationResult ApplyFindReplaceDocumentEdits(IReadOnlyList<FindReplaceDocumentEditPlan> plans)
+        {
+            return FindReplaceDocumentEditApplication.Apply(plans, ResolveFindReplaceDocumentSession, Dispatcher);
+        }
+
+        private EditorDocumentSession? ResolveFindReplaceDocumentSession(Guid documentId)
+        {
+            var tab = ViewModel?.OpenTabs.OfType<EditorTabViewModel>()
+                .FirstOrDefault(candidate => candidate.IsPowerShellDocument && candidate.DiagnosticDocument.DocumentId == documentId);
+            if (tab is null) return null;
+            if (_documentSessionsByTab.TryGetValue(tab, out var session) && !session.IsDisposed) return session;
+            session = new EditorDocumentSession(tab, Dispatcher);
+            session.EditorMutationCommitted += EditorDocumentSession_EditorMutationCommitted;
+            _documentSessionsByTab[tab] = session;
+            return session;
+        }
+
         public IReadOnlyList<FindResultRow> GetFindResults(string findText, bool matchCase, bool wholeWord = false, bool useRegex = false)
             => _editorFindReplaceController.GetFindResults(findText, matchCase, wholeWord, useRegex);
 
@@ -10424,6 +10473,7 @@ namespace PS7ScriptDesk.Shell
 
             if (e.PropertyName == nameof(MainWindowViewModel.SelectedTab))
             {
+                _editorFindReplaceController.RefreshForActiveDocument();
                 DeveloperDiagnostics.LogInfo(
                     "Editor",
                     "Selected tab changed.",
@@ -11930,6 +11980,7 @@ namespace PS7ScriptDesk.Shell
             settings.UiScalePercent = _uiScaleService.CurrentPercentage;
             settings.IsContextHelpEnabled = IsContextHelpEnabled;
             CopyDeveloperDiagnosticsSettings(_loadedSettings, settings);
+            CopyFindReplaceSettings(_loadedSettings, settings);
 
             if (ViewModel?.IsExplorerVisible == true && ExplorerColumnDefinition.ActualWidth >= MinimumExplorerWidth)
             {
@@ -12022,6 +12073,26 @@ namespace PS7ScriptDesk.Shell
             destination.DeveloperDiagnosticsRetentionHours = source.DeveloperDiagnosticsRetentionHours;
             destination.DeveloperDiagnosticsWriteJsonLines = source.DeveloperDiagnosticsWriteJsonLines;
             destination.DeveloperDiagnosticsWriteReadableLog = source.DeveloperDiagnosticsWriteReadableLog;
+        }
+
+        private static void CopyFindReplaceSettings(ApplicationSettings source, ApplicationSettings destination)
+        {
+            destination.RememberFindReplaceHistory = source.RememberFindReplaceHistory;
+            destination.FindReplaceFindHistory = source.RememberFindReplaceHistory
+                ? new List<string>(source.FindReplaceFindHistory ?? new List<string>())
+                : new List<string>();
+            destination.FindReplaceReplacementHistory = source.RememberFindReplaceHistory
+                ? new List<string>(source.FindReplaceReplacementHistory ?? new List<string>())
+                : new List<string>();
+            destination.FindReplaceMatchCase = source.FindReplaceMatchCase;
+            destination.FindReplaceWholeWord = source.FindReplaceWholeWord;
+            destination.FindReplaceUseRegex = source.FindReplaceUseRegex;
+            destination.FindReplaceWrapAround = source.FindReplaceWrapAround;
+            destination.FindReplaceHighlightAll = source.FindReplaceHighlightAll;
+            destination.FindReplaceWindowWidth = source.FindReplaceWindowWidth;
+            destination.FindReplaceWindowHeight = source.FindReplaceWindowHeight;
+            destination.FindReplaceWindowLeft = source.FindReplaceWindowLeft;
+            destination.FindReplaceWindowTop = source.FindReplaceWindowTop;
         }
 
         private DeveloperDiagnosticsStateSnapshot BuildDeveloperDiagnosticsSnapshot()

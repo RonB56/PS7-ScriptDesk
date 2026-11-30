@@ -1,0 +1,58 @@
+# PS7 ScriptDesk Freeware and Source-Available License
+
+Version 1.0
+
+Copyright © 2026 Ron Barnes. All rights reserved.
+
+## 1. Permitted Use
+
+Permission is granted, free of charge, to individuals, businesses, educational institutions, government agencies, and other organizations to install and use PS7 ScriptDesk for personal, professional, educational, and commercial purposes.
+
+## 2. Source Code Availability
+
+The PS7 ScriptDesk source code is made publicly available for inspection, reference, evaluation, and educational review.
+
+Public availability of the source code does not constitute a grant of open-source licensing rights.
+
+## 3. Restrictions
+
+Except as expressly permitted by applicable law, applicable third-party licenses, or the copyright holder's prior written authorization, users may not:
+
+- Modify, adapt, or create derivative works from the proprietary PS7 ScriptDesk source code.
+- Redistribute, sublicense, sell, rent, or otherwise commercially distribute PS7 ScriptDesk.
+- Incorporate proprietary PS7 ScriptDesk source code into another software product.
+- Rebrand or distribute PS7 ScriptDesk under another name.
+- Remove or alter copyright, attribution, or licensing notices.
+- Claim ownership or authorship of the original PS7 ScriptDesk software or source code.
+
+These restrictions do not limit rights expressly granted under the applicable GitHub Terms of Service.
+
+## 4. Ownership
+
+All rights, title, and interest in the original PS7 ScriptDesk software, source code, branding, documentation, and associated intellectual property remain with their respective copyright holders.
+
+All rights not expressly granted by this license are reserved.
+
+## 5. Third-Party Components
+
+PS7 ScriptDesk incorporates third-party software components that are governed by their respective licenses.
+
+These components are identified in THIRD-PARTY-NOTICES.txt and other applicable licensing documentation.
+
+Nothing in this license restricts or supersedes rights granted under the applicable third-party licenses.
+
+## 6. Disclaimer of Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+## 7. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+## 8. Additional Permissions
+
+Any permissions beyond those expressly granted by this license require prior written authorization from the copyright holder.
+
+## 9. Licensing Classification
+
+PS7 ScriptDesk is proprietary freeware with publicly available source code. It is not distributed under an Open Source Initiative-approved license.
