@@ -1,238 +1,234 @@
-using System;
-using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
 using ICSharpCode.AvalonEdit.CodeCompletion;
 using ICSharpCode.AvalonEdit.Document;
 using ICSharpCode.AvalonEdit.Editing;
 using ICSharpCode.AvalonEdit.Snippets;
 
-namespace PS7ScriptDesk.Shell.Editor
+namespace PS7ScriptDesk.Shell.Editor;
+
+/// <summary>Loads normalized built-in PowerShell snippets for IntelliSense and the selector.</summary>
+public sealed class PowerShellSnippetProvider
 {
-    /// <summary>
-    /// Provides AvalonEdit <see cref="Snippet"/> insertions for common PowerShell structures.
-    /// Snippets are triggered from the IntelliSense completion list when the user types a
-    /// recognised prefix (e.g. <c>func</c>, <c>if</c>, <c>try</c>).
-    /// </summary>
-    public sealed class PowerShellSnippetProvider
+    private readonly IReadOnlyList<SnippetDefinition> _snippets;
+
+    public PowerShellSnippetProvider()
     {
-        private readonly Dictionary<string, SnippetDefinition> _snippets;
+        var snippets = LoadMicrosoftDefinitions().Concat(LoadScriptDeskDefinitions())
+            .OrderBy(definition => definition.Source == "Microsoft PowerShell" ? 0 : 1)
+            .ThenBy(definition => definition.Name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        _snippets = snippets;
+    }
 
-        public PowerShellSnippetProvider()
+    public IEnumerable<ICompletionData> GetCompletions(string fragment)
+    {
+        var filter = fragment ?? string.Empty;
+        var yieldedPrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var definition in _snippets)
         {
-            _snippets = BuildSnippets();
-        }
-
-        /// <summary>Returns snippet completion items whose prefix starts with <paramref name="fragment"/>.</summary>
-        public IEnumerable<ICompletionData> GetCompletions(string fragment)
-        {
-            foreach (var kv in _snippets)
+            var matchingPrefixes = definition.Prefixes
+                .Where(prefix => prefix.StartsWith(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matchingPrefixes.Length > 0)
             {
-                var filter = fragment ?? string.Empty;
-                if (kv.Key.StartsWith(filter, StringComparison.OrdinalIgnoreCase) ||
-                    kv.Value.Description.Contains(filter, StringComparison.OrdinalIgnoreCase))
-                {
-                    yield return new SnippetCompletionData(kv.Value);
-                }
+                foreach (var prefix in matchingPrefixes)
+                    if (yieldedPrefixes.Add(prefix)) yield return new SnippetCompletionData(definition, prefix);
+            }
+            else if (definition.Description.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                     yieldedPrefixes.Add(definition.Prefix))
+            {
+                yield return new SnippetCompletionData(definition, definition.Prefix);
             }
         }
+    }
 
-        private static Dictionary<string, SnippetDefinition> BuildSnippets()
+    public IReadOnlyCollection<SnippetDefinition> GetDefinitions() => _snippets;
+
+    internal static bool IsNativeSnippetInputActive(TextArea textArea) =>
+        textArea.StackedInputHandlers.Any(handler => handler.GetType().Name == "SnippetInputHandler");
+
+    internal static bool CanInsertAtCurrentSelection(TextArea textArea)
+    {
+        if (textArea.Document is null || textArea.MultiCaretCount != 1 ||
+            !textArea.ReadOnlySectionProvider.CanInsert(textArea.Caret.Offset)) return false;
+        var selection = textArea.Selection.SurroundingSegment;
+        return selection is null || textArea.ReadOnlySectionProvider.GetDeletableSegments(selection)
+            .Sum(segment => segment.Length) == selection.Length;
+    }
+
+    internal static void InsertCompletion(TextArea textArea, ISegment completionSegment, SnippetDefinition definition)
+    {
+        ArgumentNullException.ThrowIfNull(textArea);
+        ArgumentNullException.ThrowIfNull(completionSegment);
+        ArgumentNullException.ThrowIfNull(definition);
+        var document = textArea.Document;
+        if (document is null || !CanInsertAtCurrentSelection(textArea) || completionSegment.Offset < 0 ||
+            completionSegment.Length < 0 || completionSegment.EndOffset > document.TextLength ||
+            completionSegment.EndOffset != textArea.Caret.Offset ||
+            textArea.ReadOnlySectionProvider.GetDeletableSegments(completionSegment)
+                .Sum(segment => segment.Length) != completionSegment.Length) return;
+
+        // Construct first so malformed source cannot remove the user's typed completion prefix.
+        var snippet = definition.BuildSnippet(textArea);
+        document.UndoStack.StartUndoGroup();
+        try
         {
-            return new Dictionary<string, SnippetDefinition>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["func"] = new SnippetDefinition(
-                    prefix:      "func",
-                    description: "function definition",
-                    text:        "function ${FunctionName} {\r\n    ${param()}\r\n    ${cursor}\r\n}"),
+            document.Remove(completionSegment.Offset, completionSegment.Length);
+            snippet.Insert(textArea);
+        }
+        finally
+        {
+            document.UndoStack.EndUndoGroup();
+        }
+    }
 
+    private static IEnumerable<SnippetDefinition> LoadScriptDeskDefinitions()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Editor", "Snippets", "ScriptDesk.PowerShell.json");
+        if (!File.Exists(path)) return Array.Empty<SnippetDefinition>();
+        using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+        return document.RootElement.EnumerateArray().Select(item =>
+        {
+            var prefix = item.GetProperty("prefix").GetString() ?? string.Empty;
+            return new SnippetDefinition(
+                item.GetProperty("name").GetString() ?? prefix,
+                new[] { prefix },
+                item.GetProperty("description").GetString() ?? string.Empty,
+                item.GetProperty("body").GetString() ?? string.Empty,
+                "ScriptDesk",
+                item.GetProperty("category").GetString() ?? "Other");
+        }).ToArray();
+    }
 
-                ["advancedfunc"] = new SnippetDefinition(
-                    prefix:      "advancedfunc",
-                    description: "advanced function with CmdletBinding and param block",
-                    text:        "function ${FunctionName} {\r\n    [CmdletBinding()]\r\n    param (\r\n        [Parameter(Mandatory)]\r\n        [string] $${ParameterName}\r\n    )\r\n\r\n    begin {\r\n    }\r\n\r\n    process {\r\n        ${cursor}\r\n    }\r\n\r\n    end {\r\n    }\r\n}"),
+    private static IEnumerable<SnippetDefinition> LoadMicrosoftDefinitions()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Editor", "Snippets", "Microsoft.PowerShell.json");
+        if (!File.Exists(path)) return Array.Empty<SnippetDefinition>();
+        using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+        var definitions = document.RootElement.EnumerateObject().Select(TryLoadMicrosoftDefinition).ToArray();
+        var rejectedIndex = Array.FindIndex(definitions, definition => definition is null);
+        if (rejectedIndex >= 0)
+        {
+            var rejectedName = document.RootElement.EnumerateObject().ElementAt(rejectedIndex).Name;
+            throw new FormatException($"Microsoft snippet '{rejectedName}' could not be adapted.");
+        }
+        return definitions.Select(definition => definition!).ToArray();
+    }
 
-                ["pipeline"] = new SnippetDefinition(
-                    prefix:      "pipeline",
-                    description: "pipeline with Where-Object and ForEach-Object",
-                    text:        "${source} | Where-Object { ${condition} } | ForEach-Object {\r\n    ${cursor}\r\n}"),
+    private static SnippetDefinition? TryLoadMicrosoftDefinition(JsonProperty property)
+    {
+        if (!property.Value.TryGetProperty("prefix", out var prefixElement) ||
+            !property.Value.TryGetProperty("body", out var bodyElement)) return null;
+        var prefixes = ReadPrefixes(prefixElement);
+        // Keep the upstream keyword while letting Microsoft's try template win the shared `try` completion.
+        if (property.Name.Equals("try-catch-finally", StringComparison.OrdinalIgnoreCase) &&
+            !prefixes.Contains("try", StringComparer.OrdinalIgnoreCase))
+        {
+            prefixes = prefixes.Append("try").ToArray();
+        }
+        if (prefixes.Length == 0 || prefixes.Any(string.IsNullOrWhiteSpace)) return null;
+        var body = ReadBody(bodyElement);
+        if (!PowerShellSnippetFormatAdapter.IsSupportedMicrosoftBody(body)) return null;
+        return new SnippetDefinition(property.Name, prefixes, ReadDescription(property.Value), body,
+            "Microsoft PowerShell", MicrosoftCategory(property.Name), usesMicrosoftDefaults: true);
+    }
 
-                ["class"] = new SnippetDefinition(
-                    prefix:      "class",
-                    description: "PowerShell class",
-                    text:        "class ${ClassName} {\r\n    [string] $${PropertyName}\r\n\r\n    ${ClassName}([string] $${PropertyName}) {\r\n        $this.${PropertyName} = $${PropertyName}\r\n    }\r\n\r\n    [void] ${MethodName}() {\r\n        ${cursor}\r\n    }\r\n}"),
+    private static string[] ReadPrefixes(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => new[] { element.GetString() ?? string.Empty },
+        JsonValueKind.Array => element.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
+            .Select(item => item.GetString() ?? string.Empty).ToArray(),
+        _ => Array.Empty<string>()
+    };
 
-                ["ifelse"] = new SnippetDefinition(
-                    prefix:      "ifelse",
-                    description: "if / else block",
-                    text:        "if (${condition}) {\r\n    ${cursor}\r\n} else {\r\n    \r\n}"),
+    private static string ReadBody(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => element.GetString() ?? string.Empty,
+        JsonValueKind.Array => string.Join("\r\n", element.EnumerateArray()
+            .Where(item => item.ValueKind == JsonValueKind.String).Select(item => item.GetString() ?? string.Empty)),
+        _ => string.Empty
+    };
 
-                ["ifelseif"] = new SnippetDefinition(
-                    prefix:      "ifelseif",
-                    description: "if / elseif / else block",
-                    text:        "if (${condition}) {\r\n    ${cursor}\r\n} elseif (${condition2}) {\r\n    \r\n} else {\r\n    \r\n}"),
+    private static string ReadDescription(JsonElement definition) =>
+        definition.TryGetProperty("description", out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? string.Empty : "Microsoft PowerShell snippet";
 
-                ["try"] = new SnippetDefinition(
-                    prefix:      "try",
-                    description: "try / catch / finally block",
-                    text:        "try {\r\n    ${cursor}\r\n} catch {\r\n    Write-Error $_.Exception.Message\r\n} finally {\r\n    \r\n}"),
+    private static string MicrosoftCategory(string name) => name switch
+    {
+        "ArgumentCompleterAttribute" or "Parameter" or "Parameter_Block" or "Parameter-LiteralPath" or
+            "Parameter-Path" or "Parameter-Path-Wildcards" or "Parameter: Suppress PSScriptAnalyzer Rule" => "Parameters",
+        "Calculated Property" or "Hashtable" or "PSCustomObject" => "Objects",
+        "Class" or "Class Constructor" or "Class Method" or "Class Property" or "Hidden Property" or
+            "IArgumentCompleter Class" or "Enum" => "Classes",
+        "Comment Block" or "Function Help" or "Region Block" => "Documentation",
+        "do-until" or "do-while" or "for" or "for-reversed" or "foreach" or "foreach-item" or
+            "Foreach with Progress" or "while" => "Loops",
+        "ForEach-Object -Parallel" or "Parallel Pipeline Function" => "Parallel Processing",
+        "else" or "elseif" or "if" or "IfShouldProcess" or "switch" or "Ternary Operator" => "Conditionals",
+        "try-catch" or "try-catch-finally" or "try-finally" => "Error Handling",
+        "Here-String" or "Here-String (Literal)" => "Strings",
+        "ModuleManifest" => "Modules",
+        "Suppress PSScriptAnalyzer Rule" or "Scope: Suppress PSScriptAnalyzer Rule" or
+            "Function: Suppress PSScriptAnalyzer Rule" => "Analysis",
+        "Function-Advanced" or "Function-Advanced-Doc-Full-Example-From-ISE" or
+            "Function-Inline" or "function" or "Pipeline Function" => "Functions",
+        "splat" => "Parameters",
+        _ => "PowerShell"
+    };
 
-                ["foreach"] = new SnippetDefinition(
-                    prefix:      "foreach",
-                    description: "foreach loop",
-                    text:        "foreach (${item} in ${collection}) {\r\n    ${cursor}\r\n}"),
+    public sealed class SnippetDefinition
+    {
+        private readonly bool _usesMicrosoftDefaults;
 
-                ["for"] = new SnippetDefinition(
-                    prefix:      "for",
-                    description: "for loop",
-                    text:        "for ($i = 0; $i -lt ${count}; $i++) {\r\n    ${cursor}\r\n}"),
+        public string Prefix { get; }
+        public IReadOnlyList<string> Prefixes { get; }
+        public string Name { get; }
+        public string Source { get; }
+        public string Category { get; }
+        public string Description { get; }
+        public string Text { get; }
+        public string KeywordText => string.Join(", ", Prefixes);
+        public string SourceCategory => $"{Source} · {Category}";
 
-                ["while"] = new SnippetDefinition(
-                    prefix:      "while",
-                    description: "while loop",
-                    text:        "while (${condition}) {\r\n    ${cursor}\r\n}"),
-
-                ["dowhile"] = new SnippetDefinition(
-                    prefix:      "dowhile",
-                    description: "do / while loop",
-                    text:        "do {\r\n    ${cursor}\r\n} while (${condition})"),
-
-                ["switch"] = new SnippetDefinition(
-                    prefix:      "switch",
-                    description: "switch statement",
-                    text:        "switch (${expression}) {\r\n    '${value1}' { ${cursor} }\r\n    default    { }\r\n}"),
-
-                ["param"] = new SnippetDefinition(
-                    prefix:      "param",
-                    description: "param block",
-                    text:        "param (\r\n    [Parameter(Mandatory)]\r\n    [string] $${ParameterName}${cursor}\r\n)"),
-
-                ["help"] = new SnippetDefinition(
-                    prefix:      "help",
-                    description: "comment-based help block",
-                    text:        "<#\r\n.SYNOPSIS\r\n    ${Synopsis}\r\n\r\n.DESCRIPTION\r\n    ${Description}\r\n\r\n.PARAMETER ${ParameterName}\r\n    ${ParameterDescription}\r\n\r\n.EXAMPLE\r\n    ${cursor}\r\n#>"),
-
-                ["pscustomobject"] = new SnippetDefinition(
-                    prefix:      "pscustomobject",
-                    description: "ordered PSCustomObject output object",
-                    text:        "[pscustomobject][ordered] @{\r\n    ${PropertyName} = ${Value}\r\n    ${cursor}\r\n}"),
-
-                ["beginprocessend"] = new SnippetDefinition(
-                    prefix:      "beginprocessend",
-                    description: "advanced pipeline function blocks",
-                    text:        "begin {\r\n    ${begin}\r\n}\r\n\r\nprocess {\r\n    ${cursor}\r\n}\r\n\r\nend {\r\n    ${end}\r\n}"),
-
-                ["requires"] = new SnippetDefinition(
-                    prefix:      "requires",
-                    description: "#requires statement for PowerShell version/module",
-                    text:        "#requires -Version ${Version}\r\n#requires -Modules ${ModuleName}\r\n${cursor}"),
-
-                ["usingnamespace"] = new SnippetDefinition(
-                    prefix:      "usingnamespace",
-                    description: "using namespace statement",
-                    text:        "using namespace ${Namespace}\r\n${cursor}"),
-
-                ["usingmodule"] = new SnippetDefinition(
-                    prefix:      "usingmodule",
-                    description: "using module statement",
-                    text:        "using module ${ModuleName}\r\n${cursor}"),
-
-                ["validatedparam"] = new SnippetDefinition(
-                    prefix:      "validatedparam",
-                    description: "validated mandatory string parameter",
-                    text:        "[Parameter(Mandatory)]\r\n[ValidateNotNullOrEmpty()]\r\n[string] $${ParameterName}${cursor}"),
-
-                ["region"] = new SnippetDefinition(
-                    prefix:      "region",
-                    description: "#region / #endregion block",
-                    text:        "#region ${RegionName}\r\n${cursor}\r\n#endregion ${RegionName}"),
-            };
+        public SnippetDefinition(string name, IReadOnlyList<string> prefixes, string description, string text,
+            string source, string category, bool usesMicrosoftDefaults = false)
+        {
+            Name = name;
+            Prefixes = prefixes;
+            Prefix = prefixes[0];
+            Source = source;
+            Category = category;
+            Description = description;
+            Text = text;
+            _usesMicrosoftDefaults = usesMicrosoftDefaults;
         }
 
-        // -------------------------------------------------------------------------
-        // Inner types
-        // -------------------------------------------------------------------------
-
-        public sealed class SnippetDefinition
+        public Snippet BuildSnippet(TextArea? textArea = null)
         {
-            public string Prefix      { get; }
-            public string Description { get; }
-            public string Text        { get; }
-
-            public SnippetDefinition(string prefix, string description, string text)
-            {
-                Prefix      = prefix;
-                Description = description;
-                Text        = text;
-            }
-
-            /// <summary>
-            /// Builds an AvalonEdit <see cref="Snippet"/> from the definition, converting
-            /// <c>${name}</c> placeholders to <see cref="SnippetReplaceableTextElement"/> objects
-            /// and <c>${cursor}</c> to a <see cref="SnippetCaretElement"/>.
-            /// </summary>
-            public Snippet BuildSnippet()
-            {
-                var snippet = new Snippet();
-                var remaining = Text;
-
-                while (remaining.Length > 0)
-                {
-                    var start = remaining.IndexOf("${", StringComparison.Ordinal);
-                    if (start < 0)
-                    {
-                        snippet.Elements.Add(new SnippetTextElement { Text = remaining });
-                        break;
-                    }
-
-                    if (start > 0)
-                    {
-                        snippet.Elements.Add(new SnippetTextElement { Text = remaining[..start] });
-                    }
-
-                    var end = remaining.IndexOf('}', start + 2);
-                    if (end < 0)
-                    {
-                        snippet.Elements.Add(new SnippetTextElement { Text = remaining[start..] });
-                        break;
-                    }
-
-                    var name = remaining[(start + 2)..end];
-                    if (string.Equals(name, "cursor", StringComparison.Ordinal))
-                    {
-                        snippet.Elements.Add(new SnippetCaretElement());
-                    }
-                    else
-                    {
-                        snippet.Elements.Add(new SnippetReplaceableTextElement { Text = name });
-                    }
-
-                    remaining = remaining[(end + 1)..];
-                }
-
-                return snippet;
-            }
+            if (!_usesMicrosoftDefaults) return PowerShellSnippetFormatAdapter.Build(Text);
+            var selectedText = textArea?.Selection.GetText() ?? string.Empty;
+            return PowerShellSnippetFormatAdapter.BuildMicrosoftBody(Text, selectedText);
         }
 
-        private sealed class SnippetCompletionData : ICompletionData
+        public string BuildPreviewText()
         {
-            private readonly SnippetDefinition _definition;
+            var editor = new ICSharpCode.AvalonEdit.TextEditor();
+            BuildSnippet(editor.TextArea).Insert(editor.TextArea);
+            return editor.Text;
+        }
+    }
 
-            public SnippetCompletionData(SnippetDefinition definition)
-            {
-                _definition = definition;
-            }
+    private sealed class SnippetCompletionData(SnippetDefinition definition, string prefix) : ICompletionData
+    {
+        public System.Windows.Media.ImageSource? Image => null;
+        public string Text => prefix;
+        public object Content => $"snippet: {prefix}";
+        public object Description => $"{definition.Source} · {definition.Category} — {definition.Description}";
+        public double Priority => 95;
 
-            public System.Windows.Media.ImageSource? Image => null;
-            public string Text    => _definition.Prefix;
-            public object Content => $"snippet: {_definition.Prefix}";
-            public object Description => $"Snippet — {_definition.Description}";
-            public double Priority   => 95; // Keep snippets near the top when relevant.
-
-            public void Complete(TextArea textArea, ISegment completionSegment, EventArgs insertionRequestEventArgs)
-            {
-                // Remove the typed prefix that triggered this completion, then insert snippet.
-                textArea.Document.Remove(completionSegment.Offset, completionSegment.Length);
-                _definition.BuildSnippet().Insert(textArea);
-            }
+        public void Complete(TextArea textArea, ISegment completionSegment, EventArgs insertionRequestEventArgs)
+        {
+            InsertCompletion(textArea, completionSegment, definition);
         }
     }
 }

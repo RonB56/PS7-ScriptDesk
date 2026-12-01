@@ -24,6 +24,10 @@ public sealed record EditorCommandDefinition(
     CommandSurfaces Surfaces = CommandSurfaces.CommandPalette,
     KeyGesture? ShortcutGesture = null)
 {
+    public bool RequiresSelection { get; init; } = true;
+
+    public string? ToolTipText { get; init; }
+
     public string? ContextGroup { get; init; }
 
     public string? ContextSubgroup { get; init; }
@@ -119,13 +123,9 @@ public static class EditorContextCommandProvider
         bool hasNonEmptySelection)
     {
         ArgumentNullException.ThrowIfNull(registry);
-        if (!hasNonEmptySelection)
-        {
-            return Array.Empty<EditorCommandDefinition>();
-        }
-
         return registry.Commands
             .Where(command => (command.Surfaces & CommandSurfaces.EditorContextMenu) != 0)
+            .Where(command => hasNonEmptySelection || !command.RequiresSelection)
             .Where(command => command.CanExecute())
             .ToArray();
     }

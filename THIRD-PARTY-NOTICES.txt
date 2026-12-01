@@ -184,5 +184,23 @@ Notice:
 The bundled module is distributed under the MIT License. The complete upstream license and dependency notices are included beside the bundled module.
 
 ============================================================
+Microsoft PowerShell VS Code Snippet Definitions
+============================================================
+
+Project:
+PowerShell/vscode-powershell — snippets/PowerShell.json
+
+Source revision:
+03cf548e9ad04209e03e6153cc0443ac7120eac0
+
+Source file SHA-256:
+94D78F4C4543AFC4F8F4A3FC9DFA7FF63DB23F3DB14C7DABA7FCB6DB371DDCC8
+
+License:
+MIT License, Copyright (c) Microsoft Corporation
+
+The corresponding license text and acquisition provenance are distributed beside the snippet definitions under PS7ScriptDesk.Shell/Editor/Snippets/.
+
+============================================================
 End of third-party notices
 ============================================================

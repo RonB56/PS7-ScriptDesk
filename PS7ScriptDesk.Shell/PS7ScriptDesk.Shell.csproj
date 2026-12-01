@@ -19,10 +19,10 @@
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and ('$(Platform)' == 'AnyCPU' or '$(Platform)' == 'Any CPU' or '$(Platform)' == '')">win-x64</RuntimeIdentifier>
     <!-- The package carries the Windows App SDK lifecycle payload for each RID. -->
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
-    <Version>11.0.12</Version>
-    <AssemblyVersion>11.0.12.0</AssemblyVersion>
-    <FileVersion>11.0.12.0</FileVersion>
-    <InformationalVersion>11.0.12</InformationalVersion>
+    <Version>11.0.13</Version>
+    <AssemblyVersion>11.0.13.0</AssemblyVersion>
+    <FileVersion>11.0.13.0</FileVersion>
+    <InformationalVersion>11.0.13</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyTitle>PS7 ScriptDesk</AssemblyTitle>
     <Product>PS7 ScriptDesk</Product>
@@ -47,6 +47,23 @@
 
   <ItemGroup>
     <Content Include="Assets\PS7ScriptDesk.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Editor\Snippets\ScriptDesk.PowerShell.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Editor\Snippets\Microsoft.PowerShell.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Editor\Snippets\LICENSE.txt">
+      <Link>Editor\Snippets\LICENSE.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Editor\Snippets\PROVENANCE.txt">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>

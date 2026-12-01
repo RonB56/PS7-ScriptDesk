@@ -86,6 +86,14 @@ docs/LocalOnly_NotForGitHub/
 # Portable release build output
 PortableBuild/
 
+# Repository-root development output and historical workspaces (keep root-scoped).
+/artifacts/
+/work/
+/runner-evidence/
+/source-before/
+/source-after/
+/*.obj
+
 # ==================================================
 # Private Engineering Evidence and AvalonEdit
 # ==================================================

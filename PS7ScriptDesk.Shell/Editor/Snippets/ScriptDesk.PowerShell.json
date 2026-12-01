@@ -1,0 +1,23 @@
+[
+  { "name": "function", "prefix": "func", "category": "Functions", "description": "function definition", "body": "function ${FunctionName} {\r\n    ${param()}\r\n    ${cursor}\r\n}" },
+  { "name": "advancedfunc", "prefix": "advancedfunc", "category": "Functions", "description": "advanced function with CmdletBinding and param block", "body": "function ${FunctionName} {\r\n    [CmdletBinding()]\r\n    param (\r\n        [Parameter(Mandatory)]\r\n        [string] $${ParameterName}\r\n    )\r\n\r\n    begin {\r\n    }\r\n\r\n    process {\r\n        ${cursor}\r\n    }\r\n\r\n    end {\r\n    }\r\n}" },
+  { "name": "pipeline", "prefix": "pipeline", "category": "Functions", "description": "pipeline with Where-Object and ForEach-Object", "body": "${source} | Where-Object { ${condition} } | ForEach-Object {\r\n    ${cursor}\r\n}" },
+  { "name": "class", "prefix": "class", "category": "Classes", "description": "PowerShell class", "body": "class ${ClassName} {\r\n    [string] $${PropertyName}\r\n\r\n    ${ClassName}([string] $${PropertyName}) {\r\n        \\$this.${PropertyName} = \\$${PropertyName}\r\n    }\r\n\r\n    [void] ${MethodName}() {\r\n        ${cursor}\r\n    }\r\n}" },
+  { "name": "ifelse", "prefix": "ifelse", "category": "Conditionals", "description": "if / else block", "body": "if (${condition}) {\r\n    ${cursor}\r\n} else {\r\n    \r\n}" },
+  { "name": "ifelseif", "prefix": "ifelseif", "category": "Conditionals", "description": "if / elseif / else block", "body": "if (${condition}) {\r\n    ${cursor}\r\n} elseif (${condition2}) {\r\n    \r\n} else {\r\n    \r\n}" },
+  { "name": "try", "prefix": "try", "category": "Error Handling", "description": "try / catch / finally block", "body": "try {\r\n    ${cursor}\r\n} catch {\r\n    Write-Error \\$_.Exception.Message\r\n} finally {\r\n    \r\n}" },
+  { "name": "foreach", "prefix": "foreach", "category": "Loops", "description": "foreach loop", "body": "foreach (${item} in ${collection}) {\r\n    ${cursor}\r\n}" },
+  { "name": "for", "prefix": "for", "category": "Loops", "description": "for loop", "body": "for (\\$i = 0; \\$i -lt ${count}; \\$i++) {\r\n    ${cursor}\r\n}" },
+  { "name": "while", "prefix": "while", "category": "Loops", "description": "while loop", "body": "while (${condition}) {\r\n    ${cursor}\r\n}" },
+  { "name": "dowhile", "prefix": "dowhile", "category": "Loops", "description": "do / while loop", "body": "do {\r\n    ${cursor}\r\n} while (${condition})" },
+  { "name": "switch", "prefix": "switch", "category": "Conditionals", "description": "switch statement", "body": "switch (${expression}) {\r\n    '${value1}' { ${cursor} }\r\n    default    { }\r\n}" },
+  { "name": "param", "prefix": "param", "category": "Parameters", "description": "param block", "body": "param (\r\n    [Parameter(Mandatory)]\r\n    [string] $${ParameterName}${cursor}\r\n)" },
+  { "name": "help", "prefix": "help", "category": "Documentation", "description": "comment-based help block", "body": "<#\r\n.SYNOPSIS\r\n    ${Synopsis}\r\n\r\n.DESCRIPTION\r\n    ${Description}\r\n\r\n.PARAMETER ${ParameterName}\r\n    ${ParameterDescription}\r\n\r\n.EXAMPLE\r\n    ${cursor}\r\n#>" },
+  { "name": "pscustomobject", "prefix": "pscustomobject", "category": "Objects", "description": "ordered PSCustomObject output object", "body": "[pscustomobject][ordered] @{\r\n    ${PropertyName} = ${Value}\r\n    ${cursor}\r\n}" },
+  { "name": "beginprocessend", "prefix": "beginprocessend", "category": "Functions", "description": "advanced pipeline function blocks", "body": "begin {\r\n    ${begin}\r\n}\r\n\r\nprocess {\r\n    ${cursor}\r\n}\r\n\r\nend {\r\n    ${end}\r\n}" },
+  { "name": "requires", "prefix": "requires", "category": "Modules", "description": "#requires statement for PowerShell version/module", "body": "#requires -Version ${Version}\r\n#requires -Modules ${ModuleName}\r\n${cursor}" },
+  { "name": "usingnamespace", "prefix": "usingnamespace", "category": "Modules", "description": "using namespace statement", "body": "using namespace ${Namespace}\r\n${cursor}" },
+  { "name": "usingmodule", "prefix": "usingmodule", "category": "Modules", "description": "using module statement", "body": "using module ${ModuleName}\r\n${cursor}" },
+  { "name": "validatedparam", "prefix": "validatedparam", "category": "Parameters", "description": "validated mandatory string parameter", "body": "[Parameter(Mandatory)]\r\n[ValidateNotNullOrEmpty()]\r\n[string] $${ParameterName}${cursor}" },
+  { "name": "region", "prefix": "region", "category": "Documentation", "description": "#region / #endregion block", "body": "#region ${RegionName}\r\n${cursor}\r\n#endregion ${RegionName}" }
+]

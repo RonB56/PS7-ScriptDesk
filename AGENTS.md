@@ -169,6 +169,8 @@ Apply these review guidelines to all newly implemented features:
 | Cyclomatic complexity | 10 or less | Over 20 |
 | Method parameter count | 5 or fewer | Over 8 |
 
+
+
 These are engineering review guidelines, not arbitrary hard caps. Every new threshold exceedance requires technical justification and independent review. An existing oversized class is not authorized to grow merely because it already exceeds a threshold.
 
 ### Required before-and-after feature metrics
@@ -188,3 +190,11 @@ Before implementing a substantial feature:
 7. The owner establishes the GitHub Desktop baseline.
 
 If the proposed implementation cannot satisfy these modularity requirements, stop for an architectural decision. Do not silently expand the allowed central-file scope.
+
+## 11. Repository hygiene and local-only development material
+
+- Keep temporary development folders, generated compiler/build outputs, and unnecessary historical source copies out of repository-root and public production-source locations. Do not add unauthorized root files or directories.
+- Keep all Codex task evidence under `docs\LocalOnly_NotForGitHub\Codex_Work\<TASK-ID>`. Use approved ignored locations for temporary engineering work; preserve useful historical evidence under `docs\LocalOnly_NotForGitHub\RepositoryArchive\` with original relative paths when relocation is needed.
+- Before relocating or removing any path, verify current build, runtime, packaging, test, documentation, and tool dependencies. Preserve legitimate source, required runtime staging, private packages, application resources, licenses, and accepted feature content.
+- Do not alter `.gitignore` without owner authorization. Codex performs no Git operations; the owner controls Git and index cleanup.
+- Keep development components cohesive, avoid unnecessary architectural bloat, and do not introduce a repository-management framework for hygiene work.

@@ -3363,6 +3363,12 @@ namespace PS7ScriptDesk.Shell
 
             var multiCaretCount = editorTextEditor.TextArea.MultiCaretCount;
             var hasMultipleCarets = multiCaretCount > 1;
+            if (!hasMultipleCarets && PowerShellSnippetProvider.IsNativeSnippetInputActive(editorTextEditor.TextArea) &&
+                key is Key.Tab or Key.Return or Key.Escape)
+            {
+                // Let AvalonEdit's active native snippet handler own placeholder navigation and exit keys.
+                return;
+            }
             if (hasMultipleCarets)
             {
                 if (modifiers == ModifierKeys.None && key == Key.Escape)
@@ -4985,6 +4991,29 @@ namespace PS7ScriptDesk.Shell
 
         private void CommandPalette_Click(object sender, RoutedEventArgs e) => OpenCommandPalette();
 
+        private void OpenSnippetSelector(TextEditor editor)
+        {
+            if (editor.Document is null || editor.IsReadOnly || editor.TextArea.MultiCaretCount != 1 ||
+                !PowerShellSnippetProvider.CanInsertAtCurrentSelection(editor.TextArea) ||
+                editor.DataContext is not EditorTabViewModel tab || !tab.IsPowerShellDocument || HasCompletionWindowFor(editor))
+            {
+                return;
+            }
+
+            var document = editor.Document;
+            var selector = new SnippetSelectorWindow(this, _intelliSenseService.SnippetDefinitions);
+            if (selector.ShowDialog() != true || selector.SelectedDefinition is not { } definition ||
+                !ReferenceEquals(editor.Document, document) || editor.IsReadOnly || editor.TextArea.MultiCaretCount != 1 ||
+                !PowerShellSnippetProvider.CanInsertAtCurrentSelection(editor.TextArea) ||
+                editor.DataContext is not EditorTabViewModel activeTab || !activeTab.IsPowerShellDocument || HasCompletionWindowFor(editor))
+            {
+                return;
+            }
+
+            definition.BuildSnippet(editor.TextArea).Insert(editor.TextArea);
+            editor.Focus();
+        }
+
         private void EditorContextMenu_Opened(object sender, RoutedEventArgs e)
         {
             if (sender is not System.Windows.Controls.ContextMenu contextMenu || contextMenu.PlacementTarget is not TextEditor editor)
@@ -5003,6 +5032,18 @@ namespace PS7ScriptDesk.Shell
             }
 
             var registry = CreateEditorCommandRegistry(editor);
+            foreach (var existingItem in contextMenu.Items.OfType<WpfMenuItem>()
+                         .Where(item => item.Tag is EditorCommandDefinition { Id: "snippet.insert" }).ToArray())
+            {
+                contextMenu.Items.Remove(existingItem);
+            }
+
+            var snippetCommand = registry.Commands.Single(command => command.Id == "snippet.insert");
+            var snippetMenuItem = EditorContextMenuBuilder.CreateRootCommandMenuItem(
+                snippetCommand, command => ExecuteEditorContextCommand(editor, command));
+            snippetMenuItem.IsEnabled = snippetCommand.CanExecute();
+            contextMenu.Items.Insert(Math.Min(3, contextMenu.Items.Count), snippetMenuItem);
+
             var commands = EditorContextMenuBuilder.Populate(
                 selectionMenu,
                 transformMenu,
@@ -5024,7 +5065,7 @@ namespace PS7ScriptDesk.Shell
 
         private void ExecuteEditorContextCommand(TextEditor editor, EditorCommandDefinition command)
         {
-            if (editor.SelectionLength <= 0 || !command.CanExecute())
+            if ((command.RequiresSelection && editor.SelectionLength <= 0) || !command.CanExecute())
             {
                 return;
             }
@@ -5065,6 +5106,9 @@ namespace PS7ScriptDesk.Shell
         private EditorCommandRegistry CreateEditorCommandRegistry(TextEditor? editor)
         {
             bool CanEdit() => editor?.Document is not null && !editor.IsReadOnly;
+            bool CanInsertSnippet() => CanEdit() && editor!.TextArea.MultiCaretCount == 1 &&
+                PowerShellSnippetProvider.CanInsertAtCurrentSelection(editor.TextArea) &&
+                editor.DataContext is EditorTabViewModel tab && tab.IsPowerShellDocument && !HasCompletionWindowFor(editor);
             bool CanCaretEdit() => CanEdit() && editor!.SelectionLength == 0;
             bool CanSelectionEdit() => CanEdit() && editor!.SelectionLength > 0;
             // Consume Ctrl+M even when no region/manager is available: ToggleFoldAtCaret
@@ -5165,6 +5209,13 @@ namespace PS7ScriptDesk.Shell
                 new("editor.unfoldAll", "Unfold All", "Folding", "", new[] { "unfold", "expand", "all" },
                     CanUnfoldAll, () => { if (editor is not null) _editorFoldingController.UnfoldAll(editor); }),
                 new("editor.toggleComment", "Toggle Line Comment", "Editor", "Ctrl+/", new[] { "comment", "uncomment", "hash" }, CanEdit, () => ToggleCommentForEditor(editor!)),
+                new("snippet.insert", "Insert Snippet", "PowerShell", "Ctrl+J", new[] { "snippet", "code", "template", "insert" },
+                    CanInsertSnippet, () => OpenSnippetSelector(editor!), CommandSurfaces.None,
+                    ShortcutGesture: new KeyGesture(Key.J, ModifierKeys.Control))
+                {
+                    RequiresSelection = false,
+                    ToolTipText = "Browse and search available Microsoft PowerShell and ScriptDesk code snippets. Select a reusable code template to insert at the current editor location."
+                },
                 new("editor.indent", "Indent Selection", "Editor", "Tab", new[] { "indent", "tab" }, CanEdit, () => ApplyTransform("Indent", (document, start, length) => EditorProductivityCommands.Indent(document, start, length))),
                 new("editor.outdent", "Outdent Selection", "Editor", "Shift+Tab", new[] { "outdent", "unindent" }, CanEdit, () => ApplyTransform("Outdent", (document, start, length) => EditorProductivityCommands.Outdent(document, start, length))),
                 new("editor.moveUp", "Move Line/Selection Up", "Editor", "Alt+Up", new[] { "move", "line", "block" }, CanEdit, () => MoveLineUp(editor!)),

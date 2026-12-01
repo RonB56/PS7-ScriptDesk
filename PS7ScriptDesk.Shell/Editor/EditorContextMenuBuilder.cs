@@ -9,6 +9,15 @@ namespace PS7ScriptDesk.Shell.Editor;
 
 public static class EditorContextMenuBuilder
 {
+    public static WpfMenuItem CreateRootCommandMenuItem(
+        EditorCommandDefinition command,
+        Action<EditorCommandDefinition> execute)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(execute);
+        return CreateCommandMenuItem(command, execute);
+    }
+
     public static IReadOnlyList<EditorCommandDefinition> Populate(
         WpfMenuItem selectionMenu,
         WpfMenuItem transformMenu,
@@ -94,6 +103,15 @@ public static class EditorContextMenuBuilder
             InputGestureText = command.ShortcutText,
             Tag = command
         };
+        if (!string.IsNullOrWhiteSpace(command.ToolTipText))
+        {
+            menuItem.ToolTip = new TextBlock
+            {
+                Text = command.ToolTipText,
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 360
+            };
+        }
         menuItem.Click += (_, _) => execute(command);
         return menuItem;
     }

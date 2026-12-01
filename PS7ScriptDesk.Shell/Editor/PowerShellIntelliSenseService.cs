@@ -31,6 +31,8 @@ namespace PS7ScriptDesk.Shell.Editor
         private readonly IntelliSenseProviderCoordinator _providerCoordinator = new();
         private readonly IAuthoritativeLiveCompletionProvider? _authoritativeCompletionProvider;
         private readonly PowerShellSnippetProvider _snippetProvider = new();
+
+        public IReadOnlyCollection<PowerShellSnippetProvider.SnippetDefinition> SnippetDefinitions => _snippetProvider.GetDefinitions();
         private readonly Dictionary<TextEditor, string> _authoritativeDocumentUris = new();
         private readonly Dictionary<TextEditor, Guid> _untitledDocumentIds = new();
         private readonly Dictionary<string, Task> _pendingDocumentCloses = new(StringComparer.OrdinalIgnoreCase);

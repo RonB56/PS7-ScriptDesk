@@ -140,6 +140,64 @@ public sealed class EditorContextCommandProviderTests
         });
     }
 
+    [Fact]
+    public void BuilderIncludesAvailableCommandsWithoutSelectionAndWrapsTheirTooltips()
+    {
+        RunOnStaThread(() =>
+        {
+            var command = Definition("snippet.insert", "Insert Snippet", "PowerShell", "Ctrl+J", () => true, () => { },
+                CommandSurfaces.EditorContextMenu) with
+            {
+                RequiresSelection = false,
+                ToolTipText = "Browse and search reusable PowerShell code templates to insert at the current editor location.",
+                ContextGroup = "Selection"
+            };
+            var selection = new MenuItem { Header = "Selection" };
+            var transform = new MenuItem { Header = "Transform" };
+            var more = new MenuItem { Header = "More" };
+
+            var commands = EditorContextMenuBuilder.Populate(selection, transform, more,
+                new EditorCommandRegistry(new[] { command }), false, _ => { });
+
+            Assert.Single(commands);
+            var item = Assert.IsType<MenuItem>(Assert.Single(selection.Items));
+            Assert.Equal("Insert Snippet", item.Header);
+            Assert.Equal("Ctrl+J", item.InputGestureText);
+            var tooltip = Assert.IsType<TextBlock>(item.ToolTip);
+            Assert.Equal(TextWrapping.Wrap, tooltip.TextWrapping);
+            Assert.Contains("PowerShell code templates", tooltip.Text, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public void RootSnippetEntryUsesTheRegisteredCommandAndShortcutCallback()
+    {
+        WpfTestDispatcher.Run(() =>
+        {
+            var executions = 0;
+            var command = Definition("snippet.insert", "Insert Snippet", "PowerShell", "Ctrl+J",
+                () => true, () => executions++, CommandSurfaces.None) with
+            {
+                RequiresSelection = false,
+                ToolTipText = "Browse and search available Microsoft PowerShell and ScriptDesk code snippets. Select a reusable code template to insert at the current editor location."
+            };
+            var invoked = new List<EditorCommandDefinition>();
+            var item = EditorContextMenuBuilder.CreateRootCommandMenuItem(command, invoked.Add);
+
+            Assert.Equal("Insert Snippet", item.Header);
+            Assert.Equal("Ctrl+J", item.InputGestureText);
+            Assert.Same(command, item.Tag);
+            var tooltip = Assert.IsType<TextBlock>(item.ToolTip);
+            Assert.Equal(TextWrapping.Wrap, tooltip.TextWrapping);
+            Assert.Contains("Microsoft PowerShell and ScriptDesk", tooltip.Text, StringComparison.Ordinal);
+
+            item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            var selectedCommand = Assert.Single(invoked);
+            selectedCommand.Execute();
+            Assert.Equal(1, executions);
+        });
+    }
+
     private static EditorCommandDefinition Definition(
         string id,
         string name,
