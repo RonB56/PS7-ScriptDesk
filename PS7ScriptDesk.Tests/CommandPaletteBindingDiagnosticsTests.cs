@@ -13,7 +13,7 @@ namespace PS7ScriptDesk.Tests;
 public sealed class CommandPaletteBindingDiagnosticsTests
 {
     [Fact]
-    public void PaletteDisplayTextBindingMustResolveOnTheActualResultObject()
+    public void PaletteDisplayNameBindingMustResolveOnTheActualResultObject()
     {
         string? visibleText = null;
         WpfTestDispatcher.Run(() =>
@@ -21,8 +21,9 @@ public sealed class CommandPaletteBindingDiagnosticsTests
             var definition = new EditorCommandDefinition("test.visible", "TEST COMMAND VISIBLE", string.Empty, string.Empty, Array.Empty<string>(), () => true, () => { });
             var item = new CommandPaletteItem(definition);
             var textBlock = new TextBlock();
-            textBlock.SetBinding(TextBlock.TextProperty, new Binding("DisplayText"));
+            textBlock.SetBinding(TextBlock.TextProperty, new Binding("DisplayName"));
             textBlock.DataContext = item;
+            BindingOperations.GetBindingExpression(textBlock, TextBlock.TextProperty)?.UpdateTarget();
             WpfTestDispatcher.Dispatcher.Invoke(DispatcherPriority.DataBind, new Action(() => { }));
             visibleText = textBlock.Text;
         });
@@ -51,7 +52,7 @@ public sealed class CommandPaletteBindingDiagnosticsTests
                 owner.Show();
                 var registry = new EditorCommandRegistry(new[] { definition });
                 palette = new CommandPaletteWindow(owner, registry);
-                var resultsField = typeof(CommandPaletteWindow).GetField("_results", BindingFlags.Instance | BindingFlags.NonPublic);
+                var resultsField = typeof(CommandPaletteWindow).GetField("ResultsList", BindingFlags.Instance | BindingFlags.NonPublic);
                 var results = Assert.IsType<ListBox>(resultsField?.GetValue(palette));
                 Assert.IsType<DataTemplate>(results.ItemTemplate);
                 palette.Show();

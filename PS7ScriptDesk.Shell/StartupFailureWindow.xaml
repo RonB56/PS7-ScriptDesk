@@ -17,6 +17,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -26,17 +27,25 @@
         <TextBlock Grid.Row="1" Margin="0,10,0,8"
                    Text="The editor remains available. Copy the details or open diagnostic logs for support."
                    Style="{StaticResource IdeDialogDescriptionStyle}" TextWrapping="Wrap" />
-        <TextBox x:Name="FailureDetailsText" Grid.Row="2" MinHeight="90" MaxHeight="360"
-                 IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
-                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
-                 AutomationProperties.Name="Terminal startup failure details" />
-        <TextBlock x:Name="CopyStatusText" Grid.Row="3" Margin="0,8,0,0" TextWrapping="Wrap"
+        <TextBlock Grid.Row="2" Margin="0,4,0,6"
+                   Text="Technical details"
+                   Style="{StaticResource IdeDialogFieldLabelStyle}"
+                   AutomationProperties.Name="Technical details heading" />
+        <Border Grid.Row="3" Style="{StaticResource IdeDialogPanelStyle}">
+            <TextBox x:Name="FailureDetailsText" MinHeight="90" MaxHeight="360"
+                     IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                     AutomationProperties.Name="Terminal startup failure details" />
+        </Border>
+        <TextBlock x:Name="CopyStatusText" Grid.Row="4" Margin="0,8,0,0" TextWrapping="Wrap"
                    Style="{StaticResource IdeDialogDescriptionStyle}" AutomationProperties.LiveSetting="Polite" />
-        <WrapPanel Grid.Row="4" Margin="0,14,0,0" HorizontalAlignment="Right">
-            <Button Margin="0,0,8,0" Content="Copy Details" Click="CopyDetails_Click" />
-            <Button Margin="0,0,8,0" Content="Open Logs Folder" Click="OpenLogs_Click" />
-            <Button Content="Dismiss" IsDefault="True" Click="Dismiss_Click"
-                    Style="{StaticResource IdeDialogPrimaryButtonStyle}" />
-        </WrapPanel>
+        <Border Grid.Row="5" Style="{StaticResource IdeDialogFooterStyle}">
+            <WrapPanel HorizontalAlignment="Right">
+                <Button Margin="0,0,8,8" Content="Copy Details" Style="{StaticResource IdeDialogSecondaryButtonStyle}" Click="CopyDetails_Click" />
+                <Button Margin="0,0,8,8" Content="Open Logs Folder" Style="{StaticResource IdeDialogSecondaryButtonStyle}" Click="OpenLogs_Click" />
+                <Button Content="Dismiss" IsDefault="True" Click="Dismiss_Click"
+                        Style="{StaticResource IdeDialogPrimaryButtonStyle}" />
+            </WrapPanel>
+        </Border>
     </Grid>
 </Window>

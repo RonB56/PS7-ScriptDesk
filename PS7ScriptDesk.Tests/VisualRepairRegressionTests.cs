@@ -33,12 +33,12 @@ public sealed class VisualRepairRegressionTests
                 CompletionItemKind.Command);
             var snippet = new PowerShellSnippetProvider().GetCompletions("if").First();
 
-            var documentedDescription = Assert.IsType<string>(documented.Description);
-            var undocumentedDescription = Assert.IsType<string>(undocumented.Description);
+            var documentedDescription = Assert.IsType<PowerShellCompletionDescription>(documented.Description).Text;
+            var undocumentedDescription = Assert.IsType<PowerShellCompletionDescription>(undocumented.Description).Text;
             var snippetDescription = Assert.IsType<string>(snippet.Description);
 
             Assert.Contains("Returns an item", documentedDescription, StringComparison.Ordinal);
-            Assert.Equal("cmdlet / function", undocumentedDescription);
+            Assert.Equal($"Get-Thing{Environment.NewLine}cmdlet / function", undocumentedDescription);
             Assert.DoesNotContain(typeof(TextBox).FullName!, documentedDescription, StringComparison.Ordinal);
             Assert.DoesNotContain(typeof(StackPanel).FullName!, documentedDescription, StringComparison.Ordinal);
             Assert.DoesNotContain(typeof(TextBlock).FullName!, documentedDescription, StringComparison.Ordinal);
@@ -145,7 +145,7 @@ public sealed class VisualRepairRegressionTests
             window.CompletionList.SelectItem("Get-Chi");
 
             Assert.Same(item, window.CompletionList.SelectedItem);
-            Assert.IsType<string>(window.CompletionList.SelectedItem.Description);
+            Assert.IsType<PowerShellCompletionDescription>(window.CompletionList.SelectedItem.Description);
         });
     }
 

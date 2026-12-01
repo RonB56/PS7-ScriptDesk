@@ -39,8 +39,26 @@ public sealed class TooltipThemeResourceTests
         Assert.Contains("x:Key=\"WrappedTooltipContentTemplate\"", appXaml, StringComparison.Ordinal);
         Assert.Contains("<ContentPresenter Content=\"{Binding}\"", appXaml, StringComparison.Ordinal);
         Assert.Contains("MaxWidth=\"520\"", appXaml, StringComparison.Ordinal);
-        Assert.Contains("TextWrapping=\"Wrap\"", appXaml, StringComparison.Ordinal);
-        Assert.Contains("TextTrimming=\"None\"", appXaml, StringComparison.Ordinal);
+        XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var document = XDocument.Parse(appXaml);
+        var tooltipTemplate = document.Descendants(presentation + "DataTemplate")
+            .Single(element => (string?)element.Attribute(xaml + "Key") == "WrappedTooltipContentTemplate");
+        var tooltipStringTemplate = tooltipTemplate
+            .Element(presentation + "ContentPresenter")?
+            .Element(presentation + "ContentPresenter.Resources")?
+            .Elements(presentation + "DataTemplate")
+            .SingleOrDefault(element => (string?)element.Attribute("DataType") == "{x:Type sys:String}");
+        Assert.NotNull(tooltipStringTemplate);
+        Assert.DoesNotContain(document.Descendants(presentation + "DataTemplate"), element =>
+            element != tooltipStringTemplate && (string?)element.Attribute("DataType") == "{x:Type sys:String}");
+        var wrappedString = tooltipStringTemplate!.Element(presentation + "TextBlock");
+        Assert.NotNull(wrappedString);
+        Assert.Equal("{Binding}", (string?)wrappedString!.Attribute("Text"));
+        Assert.Equal("Wrap", (string?)wrappedString.Attribute("TextWrapping"));
+        Assert.Equal("None", (string?)wrappedString.Attribute("TextTrimming"));
+        Assert.Equal("520", (string?)wrappedString.Attribute("MaxWidth"));
+        Assert.Equal("{DynamicResource Theme.ToolTip.Foreground}", (string?)wrappedString.Attribute("Foreground"));
         Assert.Contains("Property=\"ContentTemplate\" Value=\"{StaticResource WrappedTooltipContentTemplate}\"", appXaml, StringComparison.Ordinal);
 
         Assert.Contains("<Style x:Key=\"ContextHelpToolTipStyle\" TargetType=\"ToolTip\">", appXaml, StringComparison.Ordinal);
@@ -50,10 +68,11 @@ public sealed class TooltipThemeResourceTests
     }
 
     [Fact]
-    public void CompletionDescriptionsRemainPlainTextForTheSharedTooltipTemplate()
+    public void CompletionDescriptionsUseDedicatedBoundedPlainTextPresentation()
     {
         var mainWindowCode = File.ReadAllText(GetRepositoryPath("PS7ScriptDesk.Shell", "MainWindow.xaml.cs"));
         var completionDataCode = File.ReadAllText(GetRepositoryPath("PS7ScriptDesk.Shell", "Editor", "PowerShellCompletionData.cs"));
+        var appXaml = File.ReadAllText(GetRepositoryPath("PS7ScriptDesk.Shell", "App.xaml"));
 
         Assert.Contains("SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, \"Theme.ToolTip.Background\")", mainWindowCode, StringComparison.Ordinal);
         Assert.Contains("SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, \"Theme.ToolTip.Foreground\")", mainWindowCode, StringComparison.Ordinal);
@@ -62,11 +81,15 @@ public sealed class TooltipThemeResourceTests
         Assert.Contains("MaxWidth = 760", mainWindowCode, StringComparison.Ordinal);
         Assert.DoesNotContain("TextTrimming = TextTrimming.CharacterEllipsis", mainWindowCode, StringComparison.Ordinal);
 
-        Assert.Contains("public object Description => BuildDescriptionText(RawDescription, Kind)", completionDataCode, StringComparison.Ordinal);
-        Assert.Contains("private static string BuildDescriptionText", completionDataCode, StringComparison.Ordinal);
-        Assert.Contains("private static string BuildDescriptionText", completionDataCode, StringComparison.Ordinal);
+        Assert.Contains("public object Description => new PowerShellCompletionDescription(", completionDataCode, StringComparison.Ordinal);
+        Assert.Contains("private static string BuildDescriptionText(string displayName, string description, CompletionItemKind kind)", completionDataCode, StringComparison.Ordinal);
         Assert.DoesNotContain("new StackPanel", completionDataCode, StringComparison.Ordinal);
-        Assert.Contains("{kindLabel}{Environment.NewLine}{description}", completionDataCode, StringComparison.Ordinal);
+        Assert.Contains("IsExactHeadingDuplicate(paragraph, displayName, kindLabel)", completionDataCode, StringComparison.Ordinal);
+        Assert.Contains("HasSpecificLocalClassification(bodyParagraphs)", completionDataCode, StringComparison.Ordinal);
+        Assert.Contains("DataType=\"{x:Type editor:PowerShellCompletionDescription}\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("TextWrapping=\"Wrap\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("MaxHeight=\"360\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("VerticalScrollBarVisibility=\"Auto\"", appXaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -79,7 +102,8 @@ public sealed class TooltipThemeResourceTests
         Assert.True(templateStart >= 0 && templateEnd > templateStart);
         var template = appXaml[templateStart..templateEnd];
         Assert.Contains("<ContentPresenter Content=\"{Binding}\"", template, StringComparison.Ordinal);
-        Assert.DoesNotContain("TextBlock Text=\"{Binding}\"", template, StringComparison.Ordinal);
+        Assert.Contains("<ContentPresenter.Resources>", template, StringComparison.Ordinal);
+        Assert.Contains("TextBlock Text=\"{Binding}\"", template, StringComparison.Ordinal);
         Assert.Contains("MaxWidth=\"520\"", template, StringComparison.Ordinal);
     }
 

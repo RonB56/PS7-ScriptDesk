@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Controls;
@@ -47,7 +48,8 @@ namespace PS7ScriptDesk.Shell.Editor
         public string RawDescription { get; }
 
         /// <summary>Plain tooltip text so the shared tooltip template never stringifies a WPF control.</summary>
-        public object Description => BuildDescriptionText(RawDescription, Kind);
+        public object Description => new PowerShellCompletionDescription(
+            BuildDescriptionText(Content?.ToString() ?? string.Empty, RawDescription, Kind));
 
         public double Priority { get; }
 
@@ -146,7 +148,7 @@ namespace PS7ScriptDesk.Shell.Editor
 
             var labels = new[]
             {
-                " ",  // Text
+                "·",  // Text
                 "H",  // History
                 ">",  // Command/Cmdlet
                 "F",  // ProviderItem (File)
@@ -172,13 +174,13 @@ namespace PS7ScriptDesk.Shell.Editor
 
         private static ImageSource CreateBadgeIcon(Color background, string label)
         {
-            const double size = 14;
-            const double radius = 2;
+            const double size = 16;
+            const double radius = 3;
 
             var brush = new SolidColorBrush(background);
             brush.Freeze();
 
-            var foreground = Brushes.White;
+            var foreground = GetReadableBadgeForeground(background);
 
             var geom = new RectangleGeometry(new Rect(0, 0, size, size), radius, radius);
             var rectDrawing = new GeometryDrawing(brush, null, geom);
@@ -189,7 +191,7 @@ namespace PS7ScriptDesk.Shell.Editor
                 System.Globalization.CultureInfo.InvariantCulture,
                 FlowDirection.LeftToRight,
                 typeface,
-                8.5,
+                9,
                 foreground,
                 1.0);
 
@@ -209,19 +211,73 @@ namespace PS7ScriptDesk.Shell.Editor
             return image;
         }
 
+        private static SolidColorBrush GetReadableBadgeForeground(Color background)
+        {
+            static double Linearize(byte component)
+            {
+                var value = component / 255d;
+                return value <= 0.04045 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4);
+            }
+
+            var luminance = 0.2126 * Linearize(background.R) +
+                            0.7152 * Linearize(background.G) +
+                            0.0722 * Linearize(background.B);
+            return luminance > 0.179 ? Brushes.Black : Brushes.White;
+        }
+
         // ─────────────────────────────────────────────────────────────────────
         // Rich description panel
         // ─────────────────────────────────────────────────────────────────────
 
-        private static string BuildDescriptionText(string description, CompletionItemKind kind)
+        private static string BuildDescriptionText(string displayName, string description, CompletionItemKind kind)
         {
             var kindLabel = GetKindLabel(kind);
-            if (string.IsNullOrWhiteSpace(description))
-                return kindLabel;
+            var bodyParagraphs = System.Text.RegularExpressions.Regex.Split(
+                    (description ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n'),
+                    "\\n[ \\t]*\\n")
+                .Select(paragraph => paragraph.Trim('\n'))
+                .Where(paragraph => !string.IsNullOrWhiteSpace(paragraph))
+                .Where(paragraph => !IsExactHeadingDuplicate(paragraph, displayName, kindLabel))
+                .ToArray();
 
-            return string.IsNullOrEmpty(kindLabel)
-                ? description
-                : $"{kindLabel}{Environment.NewLine}{description}";
+            var hasSpecificLocalClassification = HasSpecificLocalClassification(bodyParagraphs);
+            var heading = string.Join(Environment.NewLine,
+                new[] { displayName, hasSpecificLocalClassification ? string.Empty : kindLabel }
+                    .Where(value => !string.IsNullOrWhiteSpace(value)));
+            var body = string.Join(Environment.NewLine + Environment.NewLine, bodyParagraphs);
+
+            if (string.IsNullOrWhiteSpace(body)) return heading;
+            return string.IsNullOrWhiteSpace(heading)
+                ? body
+                : $"{heading}{Environment.NewLine}{Environment.NewLine}{body}";
+        }
+
+        private static bool IsExactHeadingDuplicate(string paragraph, string displayName, string kindLabel)
+        {
+            var trimmed = paragraph.Trim();
+            return (!string.IsNullOrWhiteSpace(displayName) &&
+                    string.Equals(trimmed, displayName.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                   (!string.IsNullOrWhiteSpace(kindLabel) &&
+                    string.Equals(trimmed, kindLabel.Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool HasSpecificLocalClassification(string[] paragraphs)
+        {
+            if (paragraphs.Length == 0)
+            {
+                return false;
+            }
+
+            var firstLine = paragraphs[0].Split('\n', 2)[0].Trim();
+            var moduleSeparator = firstLine.IndexOf(" • Module: ", StringComparison.Ordinal);
+            if (moduleSeparator <= 0 || moduleSeparator + " • Module: ".Length >= firstLine.Length)
+            {
+                return false;
+            }
+
+            var classification = firstLine[..moduleSeparator].Trim();
+            return new[] { "Cmdlet", "Function", "Filter", "ExternalScript", "Application", "Alias", "Workflow", "Script", "Configuration", "PowerShell alias" }
+                .Contains(classification, StringComparer.OrdinalIgnoreCase);
         }
 
         private static string GetKindLabel(CompletionItemKind kind) => kind switch
@@ -240,4 +296,6 @@ namespace PS7ScriptDesk.Shell.Editor
             _ => string.Empty,
         };
     }
+
+    public sealed record PowerShellCompletionDescription(string Text);
 }

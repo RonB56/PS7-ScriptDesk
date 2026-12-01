@@ -1,4 +1,7 @@
 using PS7ScriptDesk.Shell.Editor;
+using PS7ScriptDesk.Shell;
+using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 
 namespace PS7ScriptDesk.Tests;
@@ -92,5 +95,51 @@ public sealed class EditorColorUtilitiesTests
             Assert.True(brush.IsFrozen);
             Assert.Throws<InvalidOperationException>(() => brush.Color = Colors.White);
         });
+    }
+
+    [Fact]
+    public void ColorDialogUpdatesValidPreviewAndRetainsItForInvalidInput()
+    {
+        WpfTestDispatcher.Run(() =>
+        {
+            _ = EnsureShellApplication();
+            var validationCalls = new List<(string Title, string Message)>();
+            var owner = new Window();
+            owner.Show();
+            owner.Hide();
+            var dialog = new EditorColorDialog(
+                owner,
+                "Editor Text Color",
+                "Choose a text color.",
+                Color.FromRgb(1, 2, 3),
+                (title, message) => validationCalls.Add((title, message)));
+            var input = Assert.IsType<TextBox>(dialog.FindName("ColorHexTextBox"));
+            var preview = Assert.IsType<Border>(dialog.FindName("ColorPreviewBorder"));
+
+            input.Text = "#0f4c81";
+            Assert.Equal(Color.FromRgb(15, 76, 129), Assert.IsType<SolidColorBrush>(preview.Background).Color);
+
+            input.Text = "not a color";
+            Assert.Equal(Color.FromRgb(15, 76, 129), Assert.IsType<SolidColorBrush>(preview.Background).Color);
+
+            var apply = Assert.IsType<Button>(dialog.FindName("ApplyButton"));
+            apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("Invalid Color", Assert.Single(validationCalls).Title);
+            Assert.Contains("#RRGGBB", validationCalls[0].Message, StringComparison.Ordinal);
+            dialog.Close();
+            owner.Close();
+        });
+    }
+
+    private static App EnsureShellApplication()
+    {
+        if (System.Windows.Application.Current is App existingApp)
+        {
+            return existingApp;
+        }
+
+        var app = new App();
+        app.InitializeComponent();
+        return app;
     }
 }

@@ -41,7 +41,11 @@ public sealed class WholeApplicationVisualConsistencyTests
         Assert.Contains("Foreground=\"{DynamicResource Theme.Text.Secondary}\"", goToLineXaml, StringComparison.Ordinal);
         Assert.Contains("Style=\"{StaticResource IdeDialogPrimaryButtonStyle}\"", goToLineXaml, StringComparison.Ordinal);
         Assert.Contains("Style=\"{DynamicResource IdeDialogPrimaryButtonStyle}\"", conflictXaml, StringComparison.Ordinal);
-        Assert.True(CountOccurrences(conflictXaml, "Style=\"{DynamicResource IdeDialogSecondaryButtonStyle}\"") >= 3);
+        Assert.True(CountOccurrences(conflictXaml, "Style=\"{DynamicResource IdeDialogSecondaryButtonStyle}\"") >= 2);
+        Assert.Contains("Style=\"{DynamicResource IdeDestructiveButtonStyle}\"", conflictXaml, StringComparison.Ordinal);
+        Assert.Contains("Discard the editor changes and load the current file from disk.", conflictXaml, StringComparison.Ordinal);
+        Assert.Contains("Replace the current disk version with the editor content.", conflictXaml, StringComparison.Ordinal);
+        Assert.Contains("Keep the changed disk file and save the editor content to another path.", conflictXaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -55,7 +59,7 @@ public sealed class WholeApplicationVisualConsistencyTests
             Assert.Contains("Background=\"{DynamicResource Theme.App.Background}\"", xaml, StringComparison.Ordinal);
             Assert.Contains("Style=\"{DynamicResource IdeDialogPanelStyle}\"", xaml, StringComparison.Ordinal);
             Assert.Contains("Style=\"{DynamicResource IdeDialogSecondaryButtonStyle}\"", xaml, StringComparison.Ordinal);
-            Assert.Contains("<WrapPanel Grid.Row=", xaml, StringComparison.Ordinal);
+            Assert.Contains("<WrapPanel", xaml, StringComparison.Ordinal);
             Assert.DoesNotContain("<UniformGrid Grid.Row=", xaml, StringComparison.Ordinal);
             Assert.DoesNotContain("#F8FBFF", xaml, StringComparison.Ordinal);
             Assert.DoesNotContain("#172033", xaml, StringComparison.Ordinal);
@@ -65,8 +69,12 @@ public sealed class WholeApplicationVisualConsistencyTests
 
         Assert.Contains("Content=\"Browse for pwsh.exe\"", runtimeXaml, StringComparison.Ordinal);
         Assert.Contains("Style=\"{DynamicResource IdeDialogPrimaryButtonStyle}\"", runtimeXaml, StringComparison.Ordinal);
+        Assert.Contains("Resolve PowerShell runtime", runtimeXaml, StringComparison.Ordinal);
+        Assert.Contains("Text=\"Support\"", runtimeXaml, StringComparison.Ordinal);
         Assert.Contains("Content=\"Install Update Now\"", updateXaml, StringComparison.Ordinal);
         Assert.Contains("Style=\"{DynamicResource IdeDialogPrimaryButtonStyle}\"", updateXaml, StringComparison.Ordinal);
+        Assert.Contains("Open Logs Folder", updateXaml, StringComparison.Ordinal);
+        Assert.Contains("Copy Logs Path", updateXaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -218,8 +226,7 @@ public sealed class WholeApplicationVisualConsistencyTests
         var appXaml = ReadRepositoryFile("PS7ScriptDesk.Shell", "App.xaml");
         var restWizardXaml = ReadRepositoryFile("PS7ScriptDesk.Shell", "Dialogs", "RestApiPublishWizardWindow.xaml");
 
-        Assert.Contains("Theme.Surface.Secondary", helpCode, StringComparison.Ordinal);
-        Assert.Contains("Theme.Border.Subtle", helpCode, StringComparison.Ordinal);
+        Assert.Contains("IdeDialogPanelStyle", helpCode, StringComparison.Ordinal);
         Assert.Contains("Theme.Text.Primary", helpCode, StringComparison.Ordinal);
         Assert.DoesNotContain("MediaColor.FromRgb", helpCode, StringComparison.Ordinal);
         Assert.DoesNotContain("new SolidColorBrush", helpCode, StringComparison.Ordinal);

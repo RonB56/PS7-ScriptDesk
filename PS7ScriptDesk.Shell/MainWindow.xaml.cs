@@ -49,6 +49,7 @@ using PS7ScriptDesk.Shell.Dialogs;
 using PS7ScriptDesk.Shell.Controls;
 using PS7ScriptDesk.Shell.Debug;
 using PS7ScriptDesk.Shell.Editor;
+using PS7ScriptDesk.Shell.Features.CommandBuilder;
 using PS7ScriptDesk.Shell.Help;
 using PS7ScriptDesk.Shell.Interaction;
 using PS7ScriptDesk.Shell.Layout;
@@ -284,6 +285,7 @@ namespace PS7ScriptDesk.Shell
         private readonly WorkspaceLayoutCoordinator _layoutCoordinator;
         private string? _nativeTitleBarTheme;
         private readonly PowerShellIntelliSenseService _intelliSenseService;
+        private readonly DistinctCommandBuilderProcess _distinctCommandBuilderProcess = new();
         private readonly InProcessPowerShellSyntaxDiagnosticsService _liveSyntaxDiagnosticsService = new();
         private readonly PowerShellDiagnosticsService _diagnosticsService = new();
         private readonly ScriptDiagnosticStore _scriptDiagnosticStore = new();
@@ -590,6 +592,8 @@ namespace PS7ScriptDesk.Shell
                 SaveApplicationSettings,
                 ApplyFindReplaceDocumentEdits);
             InitializeComponent();
+            UpdateDistinctCommandBuilderAvailability();
+            _distinctCommandBuilderProcess.AvailabilityChanged += DistinctCommandBuilderProcess_AvailabilityChanged;
             if (_runtimeSessionCoordinator is not null)
                 _runtimeSessionCoordinator.StateChanged += RuntimeSessionCoordinator_StateChanged;
             _storeUpdatePresenter = new StoreUpdatePresenter(this, StoreUpdateBannerHost, status =>
@@ -1479,6 +1483,7 @@ namespace PS7ScriptDesk.Shell
                 TerminalStartupTrace.Write("UI_SYNCHRONIZATION_CONTEXT_BOUND", $"viewModelId={ViewModel.GetHashCode():X8}");
                 ViewModel.PropertyChanged -= ViewModel_PropertyChanged;
                 ViewModel.PropertyChanged += ViewModel_PropertyChanged;
+                UpdateDistinctCommandBuilderAvailability();
                 ViewModel.ExeExportProgressChanged -= ViewModel_ExeExportProgressChanged;
                 ViewModel.ExeExportProgressChanged += ViewModel_ExeExportProgressChanged;
                 DeveloperDiagnostics.LogInfo("Startup", "ViewModel bound to synchronization context and PropertyChanged handler attached.");
@@ -6372,6 +6377,37 @@ namespace PS7ScriptDesk.Shell
             return null;
         }
 
+        private async void InteractiveCommandBuilder_Click(object sender, RoutedEventArgs e)
+        {
+            if (ViewModel?.IsRunAvailable != true) return;
+            await ViewModel.RunSelectionAsync("Show-Command", sourceInfo: null).ConfigureAwait(true);
+        }
+
+        private void DistinctCommandBuilder_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_distinctCommandBuilderProcess.TryStart(ViewModel?.EffectiveRuntimeExecutablePath, out var failure))
+            {
+                if (ViewModel is not null) ViewModel.StatusText = failure ?? "The Distinct Command Builder could not be started.";
+                UpdateDistinctCommandBuilderAvailability();
+            }
+        }
+
+        private void DistinctCommandBuilderProcess_AvailabilityChanged(object? sender, EventArgs e)
+        {
+            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                UpdateDistinctCommandBuilderAvailability();
+                if (!_distinctCommandBuilderProcess.IsRunning && _distinctCommandBuilderProcess.LastExitCode is int exitCode && exitCode != 0 && ViewModel is not null)
+                    ViewModel.StatusText = $"Distinct Command Builder exited with code {exitCode}.";
+            }));
+        }
+
+        private void UpdateDistinctCommandBuilderAvailability()
+        {
+            DistinctCommandBuilderMenuItem.IsEnabled = _distinctCommandBuilderProcess.CanLaunch(ViewModel?.EffectiveRuntimeExecutablePath);
+        }
+
         private TextEditor? ResolveEditorFromEventSender(object? sender)
         {
             if (sender is DependencyObject dependencyObject)
@@ -10244,6 +10280,8 @@ namespace PS7ScriptDesk.Shell
                 _manualAnalyzerCancellation?.Dispose();
                 _psScriptAnalyzerService?.Dispose();
                 _liveAnalyzerScheduler?.Dispose();
+                _distinctCommandBuilderProcess.AvailabilityChanged -= DistinctCommandBuilderProcess_AvailabilityChanged;
+                _distinctCommandBuilderProcess.Dispose();
                 _intelliSenseService.Dispose();
                 _activeCompletionCts?.Cancel();
                 _activeCompletionCts?.Dispose();
@@ -10458,6 +10496,8 @@ namespace PS7ScriptDesk.Shell
 
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName == nameof(MainWindowViewModel.EffectiveRuntimeItem))
+                UpdateDistinctCommandBuilderAvailability();
             if (e.PropertyName == nameof(MainWindowViewModel.IsConsoleInputActive))
             {
                 UpdateTerminalInteractionRoutingContext();

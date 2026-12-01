@@ -490,6 +490,18 @@
             </MenuItem>
 
             <MenuItem Header="_Tools" help:ContextHelp.Key="Menu.Tools">
+                <MenuItem Header="Command _Builder">
+                    <MenuItem x:Name="InteractiveCommandBuilderMenuItem"
+                              Header="_Interactive"
+                              ToolTip="Open Microsoft's native Command Builder using the current ScriptDesk PowerShell session. Commands and functions available in the current session can be discovered. The console remains occupied until the Command Builder closes."
+                              IsEnabled="{Binding IsRunAvailable}"
+                              Click="InteractiveCommandBuilder_Click" />
+                    <MenuItem x:Name="DistinctCommandBuilderMenuItem"
+                              Header="_Distinct"
+                              ToolTip="Open Microsoft's native Command Builder in an independent PowerShell process. The ScriptDesk console remains available. Generated commands can be copied and pasted into the editor or console."
+                              Click="DistinctCommandBuilder_Click" />
+                </MenuItem>
+                <Separator />
                 <MenuItem Header="_Developer Diagnostics">
                     <MenuItem x:Name="EnableDeveloperDiagnosticsMenuItem"
                               Header="_Enable Developer Diagnostics"
@@ -1385,7 +1397,7 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <Grid Grid.Row="0">
+                    <Grid Grid.Row="0" Grid.Column="0">
                         <TabControl ItemsSource="{Binding OpenTabs}"
                                     help:ContextHelp.Key="Editor.TabStrip"
                                     ItemContainerStyle="{StaticResource IdeCompactEditorTabItemStyle}"

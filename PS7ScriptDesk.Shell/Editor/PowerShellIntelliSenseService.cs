@@ -768,6 +768,12 @@ namespace PS7ScriptDesk.Shell.Editor
             _completionService.RefreshMetadata(runtimeInfo);
         }
 
+        public IReadOnlyList<PowerShellCommandReference> GetCachedCommandReferences(string? runtimePath)
+            => _completionService.GetCachedCommandReferences(runtimePath);
+
+        public Task<PowerShellQuickInfo?> GetCommandQuickInfoAsync(string commandName, string runtimePath, CancellationToken cancellationToken)
+            => _completionService.GetCommandQuickInfoAsync(commandName, runtimePath, requireParameters: true, cancellationToken);
+
         public void Dispose()
         {
             _completionService.Dispose();
@@ -1231,7 +1237,18 @@ namespace PS7ScriptDesk.Shell.Editor
 
         private static void ApplyCompletionListTheme(CompletionWindow window)
         {
-            if (window?.CompletionList?.ListBox is not { } listBox)
+            if (window is null)
+            {
+                return;
+            }
+
+            window.ResizeMode = System.Windows.ResizeMode.NoResize;
+
+            window.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, "Theme.Completion.Background");
+            window.SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, "Theme.Completion.Foreground");
+            window.SetResourceReference(System.Windows.Controls.Control.BorderBrushProperty, "Theme.Completion.Border");
+
+            if (window.CompletionList?.ListBox is not { } listBox)
             {
                 return;
             }
@@ -1239,6 +1256,7 @@ namespace PS7ScriptDesk.Shell.Editor
             listBox.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, "Theme.Completion.Background");
             listBox.SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, "Theme.Completion.Foreground");
             listBox.SetResourceReference(System.Windows.Controls.Control.BorderBrushProperty, "Theme.Completion.Border");
+            listBox.Style = window.TryFindResource("PowerShellCompletionListBoxStyle") as System.Windows.Style;
             listBox.ItemContainerStyle = window.TryFindResource("PowerShellCompletionListBoxItemStyle") as System.Windows.Style;
 
             window.CompletionList.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, "Theme.Completion.Background");
@@ -1252,14 +1270,15 @@ namespace PS7ScriptDesk.Shell.Editor
 
             if (commandReference.IsAlias)
             {
-                builder.Append(string.IsNullOrWhiteSpace(commandReference.ResolvedCommandName)
-                    ? "PowerShell alias: " + commandReference.Name
-                    : "PowerShell alias: " + commandReference.Name + " -> " + commandReference.ResolvedCommandName);
+                builder.Append("PowerShell alias");
+                if (!string.IsNullOrWhiteSpace(commandReference.ResolvedCommandName))
+                {
+                    builder.Append(" -> ").Append(commandReference.ResolvedCommandName.Trim());
+                }
             }
             else
             {
-                builder.Append(string.IsNullOrWhiteSpace(commandReference.Kind) ? "PowerShell command" : commandReference.Kind);
-                builder.Append(": ").Append(commandReference.Name);
+                builder.Append(string.IsNullOrWhiteSpace(commandReference.Kind) ? "PowerShell command" : commandReference.Kind.Trim());
             }
 
             if (!string.IsNullOrWhiteSpace(commandReference.ModuleName))
@@ -1270,7 +1289,7 @@ namespace PS7ScriptDesk.Shell.Editor
             if (quickInfo is not null)
             {
                 var synopsis = quickInfo.Synopsis?.Trim();
-                if (!string.IsNullOrWhiteSpace(synopsis))
+                if (!string.IsNullOrWhiteSpace(synopsis) && !IsCommandNameOnly(synopsis, commandReference))
                 {
                     builder.AppendLine();
                     builder.AppendLine();
@@ -1278,23 +1297,32 @@ namespace PS7ScriptDesk.Shell.Editor
                 }
                 else if (!string.IsNullOrWhiteSpace(quickInfo.Syntax))
                 {
-                    var syntaxLine = quickInfo.Syntax
+                    var syntaxLines = quickInfo.Syntax
                         .Replace("\r\n", "\n", StringComparison.Ordinal)
                         .Replace('\r', '\n')
                         .Split('\n')
                         .Select(line => line.Trim())
-                        .FirstOrDefault(line => !string.IsNullOrWhiteSpace(line));
+                        .Where(line => !string.IsNullOrWhiteSpace(line))
+                        .Where(line => !IsCommandNameOnly(line, commandReference))
+                        .ToArray();
 
-                    if (!string.IsNullOrWhiteSpace(syntaxLine))
+                    if (syntaxLines.Length > 0)
                     {
                         builder.AppendLine();
                         builder.AppendLine();
-                        builder.Append(syntaxLine);
+                        builder.Append(string.Join(Environment.NewLine, syntaxLines));
                     }
                 }
             }
 
             return builder.ToString();
+        }
+
+        private static bool IsCommandNameOnly(string text, PowerShellCommandReference commandReference)
+        {
+            return string.Equals(text.Trim(), commandReference.Name?.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                   (!string.IsNullOrWhiteSpace(commandReference.ResolvedCommandName) &&
+                    string.Equals(text.Trim(), commandReference.ResolvedCommandName.Trim(), StringComparison.OrdinalIgnoreCase));
         }
 
         private void LogFirstCompletionRequestIfNeeded(

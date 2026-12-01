@@ -5,7 +5,8 @@
         Title="File Changed Outside PS7 ScriptDesk"
         Width="640"
         SizeToContent="Height"
-        MaxHeight="520"
+        MinHeight="520"
+        MaxHeight="760"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
@@ -18,65 +19,90 @@
     <Grid Margin="{DynamicResource Padding.Card}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <TextBlock Grid.Row="0"
                    Style="{DynamicResource IdeDialogTitleStyle}"
                    Text="This script changed outside PS7 ScriptDesk."
+                   TextWrapping="Wrap"
                    Margin="0,0,0,12" />
 
-        <StackPanel Grid.Row="1" Margin="0,0,0,18">
+        <ScrollViewer Grid.Row="1"
+                      MaxHeight="650"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+          <StackPanel>
             <TextBlock TextWrapping="Wrap"
+                       Margin="0,0,0,12"
                        Style="{DynamicResource IdeDialogDescriptionStyle}"
                        Text="Saving normally would overwrite the version currently on disk." />
-            <Border Style="{DynamicResource IdeDialogResultPanelStyle}" Margin="0,10,0,0">
-              <StackPanel>
-            <TextBlock x:Name="FilePathText"
-                       Margin="0,10,0,0"
-                       FontWeight="SemiBold"
-                       TextWrapping="Wrap"
-                       AutomationProperties.Name="Affected file path" />
-            <TextBlock x:Name="ConflictReasonText"
-                       Margin="0,6,0,0"
-                       TextWrapping="Wrap" />
-              </StackPanel>
+            <Border Style="{DynamicResource IdeDialogResultPanelStyle}" Margin="0,0,0,8">
+                <StackPanel>
+                    <TextBlock x:Name="FilePathText"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap"
+                               AutomationProperties.Name="Affected file path" />
+                    <TextBlock x:Name="ConflictReasonText"
+                               Margin="0,6,0,0"
+                               TextWrapping="Wrap" />
+                </StackPanel>
             </Border>
-        </StackPanel>
+                <Border Style="{DynamicResource IdeDialogPanelStyle}" Margin="0,0,0,8">
+                    <StackPanel>
+                        <Button Content="Reload from Disk"
+                                HorizontalAlignment="Stretch"
+                                Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                                AutomationProperties.Name="Reload file from disk"
+                                Click="ReloadButton_Click"
+                                help:ContextHelp.Key="Files.ExternalChanges" />
+                        <TextBlock Text="Discard the editor changes and load the current file from disk."
+                                   Margin="0,6,0,0"
+                                   Style="{DynamicResource IdeDialogFieldHelpStyle}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{DynamicResource IdeDialogPanelStyle}" Margin="0,0,0,8">
+                    <StackPanel>
+                        <Button Content="Overwrite Disk"
+                                HorizontalAlignment="Stretch"
+                                Style="{DynamicResource IdeDestructiveButtonStyle}"
+                                AutomationProperties.Name="Overwrite disk file"
+                                Click="OverwriteButton_Click"
+                                help:ContextHelp.Key="Files.ExternalChanges" />
+                        <TextBlock Text="Replace the current disk version with the editor content."
+                                   Margin="0,6,0,0"
+                                   Style="{DynamicResource IdeDialogFieldHelpStyle}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{DynamicResource IdeDialogPanelStyle}">
+                    <StackPanel>
+                        <Button Content="Save As..."
+                                HorizontalAlignment="Stretch"
+                                Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                                AutomationProperties.Name="Save file as another path"
+                                Click="SaveAsButton_Click"
+                                help:ContextHelp.Key="Files.ExternalChanges" />
+                        <TextBlock Text="Keep the changed disk file and save the editor content to another path."
+                                   Margin="0,6,0,0"
+                                   Style="{DynamicResource IdeDialogFieldHelpStyle}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+          </StackPanel>
+        </ScrollViewer>
 
-        <Border Grid.Row="2" Style="{DynamicResource IdeDialogFooterStyle}">
-          <UniformGrid Rows="1" Columns="4">
-            <Button Content="Reload from Disk"
-                    Margin="0,0,6,0"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Reload file from disk"
-                    Click="ReloadButton_Click"
-                    ToolTip="Discard the editor changes and load the current file from disk."
-                    help:ContextHelp.Key="Files.ExternalChanges" />
-            <Button Content="Overwrite Disk"
-                    Margin="2,0,4,0"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Overwrite disk file"
-                    Click="OverwriteButton_Click"
-                    ToolTip="Replace the current disk version with the editor content."
-                    help:ContextHelp.Key="Files.ExternalChanges" />
-            <Button Content="Save As..."
-                    Margin="4,0,2,0"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Save file as another path"
-                    Click="SaveAsButton_Click"
-                    ToolTip="Keep the changed disk file and save the editor content to another path."
-                    help:ContextHelp.Key="Files.ExternalChanges" />
+        <Border Grid.Row="2" Margin="0,12,0,0" Style="{DynamicResource IdeDialogFooterStyle}">
             <Button Content="Cancel"
-                    Margin="6,0,0,0"
+                    HorizontalAlignment="Right"
                     IsDefault="True"
                     IsCancel="True"
                     Style="{DynamicResource IdeDialogPrimaryButtonStyle}"
                     AutomationProperties.Name="Cancel external file change"
                     Click="CancelButton_Click"
                     help:ContextHelp.Key="Files.ExternalChanges" />
-          </UniformGrid>
         </Border>
     </Grid>
 </Window>

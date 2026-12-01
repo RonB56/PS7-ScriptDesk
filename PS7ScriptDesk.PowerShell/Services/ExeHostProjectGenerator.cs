@@ -244,6 +244,7 @@ internal static class Program
         string? workspace = null;
         try
         {
+            var callerWorkingDirectory = Environment.CurrentDirectory;
             var applicationRoot = AppContext.BaseDirectory;
             var runtimeRoot = ExportSettings.BundledRuntime
                 ? (ExportSettings.PackageFormat == "SingleFile" ? MaterializeRuntime() : Path.Combine(applicationRoot, "Runtime"))
@@ -259,7 +260,7 @@ internal static class Program
             using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("PS7ScriptDesk.ExportedScript") ?? throw new InvalidOperationException("The exported script resource is missing."))
             using (var output = File.Create(scriptPath)) input.CopyTo(output);
 
-            var startInfo = new ProcessStartInfo { FileName = executable, UseShellExecute = false, WorkingDirectory = string.IsNullOrWhiteSpace(ExportSettings.WorkingDirectory) ? applicationRoot : ExportSettings.WorkingDirectory };
+            var startInfo = new ProcessStartInfo { FileName = executable, UseShellExecute = false, WorkingDirectory = string.IsNullOrWhiteSpace(ExportSettings.WorkingDirectory) ? callerWorkingDirectory : ExportSettings.WorkingDirectory };
             startInfo.ArgumentList.Add("-NoLogo");
             if (!ExportSettings.LoadProfile) startInfo.ArgumentList.Add("-NoProfile");
             startInfo.ArgumentList.Add("-ExecutionPolicy"); startInfo.ArgumentList.Add("Bypass");

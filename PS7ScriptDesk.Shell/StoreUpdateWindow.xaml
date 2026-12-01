@@ -11,10 +11,11 @@
         ShowInTaskbar="False"
         ResizeMode="CanMinimize"
         Background="{DynamicResource Theme.App.Background}"
+        Style="{DynamicResource IdeSecondaryWindowStyle}"
         help:ContextHelp.Key="App.StoreUpdate"
         Loaded="Window_Loaded"
         PreviewKeyDown="Window_PreviewKeyDown">
-    <Grid Margin="20">
+    <Grid Margin="{DynamicResource Padding.Card}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -24,8 +25,7 @@
 
         <TextBlock x:Name="TitleTextBlock"
                    Grid.Row="0"
-                   FontSize="20"
-                   FontWeight="SemiBold"
+                   Style="{DynamicResource IdeDialogTitleStyle}"
                    TextWrapping="Wrap" />
 
         <Border Grid.Row="1"
@@ -71,35 +71,39 @@
             </StackPanel>
         </ScrollViewer>
 
-        <WrapPanel Grid.Row="3"
-                   Margin="0,18,0,0"
-                   HorizontalAlignment="Right">
-            <Button x:Name="InstallNowButton"
-                    Content="Install Update Now"
-                    Margin="0,0,7,7"
-                    Style="{DynamicResource IdeDialogPrimaryButtonStyle}"
-                    Click="InstallNowButton_Click"
-                    help:ContextHelp.Key="App.StoreUpdate" />
-            <Button Content="Open Microsoft Store / manual instructions"
-                    Margin="0,0,7,7"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    Click="OpenStoreButton_Click"
-                    help:ContextHelp.Key="App.StoreUpdate" />
-            <Button Content="Open Logs Folder"
-                    Margin="0,0,7,7"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    Click="OpenLogsFolderButton_Click"
-                    help:ContextHelp.Key="Help.Logs" />
-            <Button Content="Copy Logs Path"
-                    Margin="0,0,7,7"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    Click="CopyLogsPathButton_Click"
-                    help:ContextHelp.Key="Help.Logs" />
-            <Button x:Name="CloseOrExitButton"
-                    Margin="0"
-                    Style="{DynamicResource IdeDialogTertiaryButtonStyle}"
-                    Click="CloseOrExitButton_Click"
-                    help:ContextHelp.Key="App.StoreUpdate" />
-        </WrapPanel>
+        <StackPanel Grid.Row="3" Margin="0,12,0,0">
+            <WrapPanel>
+                <Button x:Name="InstallNowButton"
+                        Content="Install Update Now"
+                        Margin="0,0,7,7"
+                        Style="{DynamicResource IdeDialogPrimaryButtonStyle}"
+                        Click="InstallNowButton_Click"
+                        help:ContextHelp.Key="App.StoreUpdate" />
+                <Button Content="Open Microsoft Store / manual instructions"
+                        Margin="0,0,7,7"
+                        Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                        Click="OpenStoreButton_Click"
+                        help:ContextHelp.Key="App.StoreUpdate" />
+            </WrapPanel>
+            <WrapPanel>
+                <Button Content="Open Logs Folder"
+                        Margin="0,0,7,7"
+                        Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                        Click="OpenLogsFolderButton_Click"
+                        help:ContextHelp.Key="Help.Logs" />
+                <Button Content="Copy Logs Path"
+                        Margin="0,0,7,7"
+                        Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                        Click="CopyLogsPathButton_Click"
+                        help:ContextHelp.Key="Help.Logs" />
+            </WrapPanel>
+            <Border Style="{DynamicResource IdeDialogFooterStyle}">
+                <Button x:Name="CloseOrExitButton"
+                        HorizontalAlignment="Right"
+                        Style="{DynamicResource IdeDialogTertiaryButtonStyle}"
+                        Click="CloseOrExitButton_Click"
+                        help:ContextHelp.Key="App.StoreUpdate" />
+            </Border>
+        </StackPanel>
     </Grid>
 </Window>

@@ -31,8 +31,8 @@ public sealed class IntelliSenseParameterProjectionTests
                 Assert.NotEmpty(window!.CompletionList.CompletionData);
                 foreach (var completion in window.CompletionList.CompletionData.Cast<PowerShellCompletionData>())
                 {
-                    Assert.IsType<string>(completion.Description);
-                    Assert.DoesNotContain("System.Windows.Controls.StackPanel", completion.Description.ToString(), StringComparison.Ordinal);
+                    var description = Assert.IsType<PowerShellCompletionDescription>(completion.Description);
+                    Assert.DoesNotContain("System.Windows.Controls.StackPanel", description.Text, StringComparison.Ordinal);
                 }
                 window.Close();
             }
@@ -183,12 +183,13 @@ public sealed class IntelliSenseParameterProjectionTests
                 "-ErrorAction", "-ErrorAction", string.Empty, 0, 0,
                 CompletionItemKind.ParameterName);
 
-            Assert.Equal("parameter", completion.Description);
+            Assert.Equal($"-ErrorAction{Environment.NewLine}parameter", Assert.IsType<PowerShellCompletionDescription>(completion.Description).Text);
 
             var documentedCompletion = new PowerShellCompletionData(
                 "-ErrorAction", "-ErrorAction", "Controls error handling.", 0, 0,
                 CompletionItemKind.ParameterName);
-            Assert.Equal($"parameter{Environment.NewLine}Controls error handling.", documentedCompletion.Description);
+            Assert.Equal($"-ErrorAction{Environment.NewLine}parameter{Environment.NewLine}{Environment.NewLine}Controls error handling.",
+                Assert.IsType<PowerShellCompletionDescription>(documentedCompletion.Description).Text);
         });
     }
 

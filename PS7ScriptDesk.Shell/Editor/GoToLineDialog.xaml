@@ -3,8 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:help="clr-namespace:PS7ScriptDesk.Shell.Help"
         Title="Go to Line"
-        Width="320"
-        Height="130"
+        Width="380"
+        SizeToContent="Height"
+        MinWidth="360"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
@@ -18,17 +19,29 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,10" help:ContextHelp.Key="GoToLine.Dialog">
-            <TextBlock Text="Line number" Style="{StaticResource IdeDialogFieldLabelStyle}" Margin="0,0,10,0" AutomationProperties.Name="Line number label" help:ContextHelp.Key="GoToLine.LineNumber" />
-            <TextBlock x:Name="RangeHintText"
+        <StackPanel Grid.Row="0" Margin="0,0,0,12" help:ContextHelp.Key="GoToLine.Dialog">
+            <TextBlock Text="Enter the line number you want the editor to navigate to."
+                       Margin="0,0,0,12"
+                       Style="{StaticResource IdeDialogDescriptionStyle}"
+                       TextWrapping="Wrap" />
+            <DockPanel LastChildFill="True">
+                <TextBlock Text="Line number"
+                           DockPanel.Dock="Left"
+                           Style="{StaticResource IdeDialogFieldLabelStyle}"
+                           Margin="0,0,12,0"
+                           AutomationProperties.Name="Line number label"
+                           help:ContextHelp.Key="GoToLine.LineNumber" />
+                <TextBlock x:Name="RangeHintText"
                        Foreground="{DynamicResource Theme.Text.Secondary}"
                        FontSize="{StaticResource Theme.FontSize.Caption}"
                        VerticalAlignment="Center"
+                       TextWrapping="Wrap"
                        AutomationProperties.Name="Valid line range"
                        help:ContextHelp.Key="GoToLine.LineNumber" />
+            </DockPanel>
         </StackPanel>
 
         <TextBox x:Name="LineNumberBox"
@@ -41,24 +54,24 @@
                  help:ContextHelp.Key="GoToLine.LineNumber" />
 
         <Border Grid.Row="2" Style="{StaticResource IdeDialogFooterStyle}">
-          <UniformGrid Rows="1" Columns="2">
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="Cancel"
+                    IsCancel="True"
+                    Margin="0,0,8,0"
+                    Style="{StaticResource IdeDialogSecondaryButtonStyle}"
+                    AutomationProperties.Name="Cancel go to line"
+                    Click="CancelButton_Click"
+                    help:ContextHelp.Key="GoToLine.Dialog" />
             <Button x:Name="OkButton"
-                    Content="Go"
+                    Content="Go to Line"
                     IsDefault="True"
-                    Margin="0,0,6,0"
+                    MinWidth="104"
                     Style="{StaticResource IdeDialogPrimaryButtonStyle}"
                     AutomationProperties.Name="Go to line"
                     Click="OkButton_Click"
                     IsEnabled="False"
                     help:ContextHelp.Key="GoToLine.Go" />
-            <Button Content="Cancel"
-                    IsCancel="True"
-                    Margin="6,0,0,0"
-                    Style="{StaticResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Cancel go to line"
-                    Click="CancelButton_Click"
-                    help:ContextHelp.Key="GoToLine.Dialog" />
-          </UniformGrid>
+          </StackPanel>
         </Border>
     </Grid>
 </Window>

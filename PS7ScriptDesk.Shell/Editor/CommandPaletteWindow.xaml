@@ -1,0 +1,195 @@
+<Window x:Class="PS7ScriptDesk.Shell.Editor.CommandPaletteWindow"
+        x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:editor="clr-namespace:PS7ScriptDesk.Shell.Editor"
+        Title="Command Palette"
+        Width="680"
+        MinWidth="600"
+        MaxWidth="750"
+        MinHeight="170"
+        MaxHeight="430"
+        SizeToContent="Height"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        Background="Transparent"
+        Foreground="{DynamicResource Theme.Text.Primary}">
+    <Border Padding="14"
+            Background="{DynamicResource Theme.Surface.Primary}"
+            BorderBrush="{DynamicResource Theme.Border.Subtle}"
+            BorderThickness="1"
+            CornerRadius="10">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <Grid Margin="2,0,2,11">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Command Palette"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           VerticalAlignment="Center" />
+                <Border Grid.Column="1"
+                        Padding="7,3"
+                        Background="{DynamicResource Theme.Surface.Secondary}"
+                        CornerRadius="4">
+                    <TextBlock Text="Esc"
+                               FontSize="11"
+                               Foreground="{DynamicResource Theme.Text.Secondary}" />
+                </Border>
+            </Grid>
+
+            <Border Grid.Row="1"
+                    Margin="0,0,0,10"
+                    Padding="10,2"
+                    MinHeight="40"
+                    Background="{DynamicResource Theme.Surface.Secondary}"
+                    BorderBrush="{DynamicResource Theme.Border.Subtle}"
+                    BorderThickness="1"
+                    CornerRadius="6">
+                <DockPanel LastChildFill="True" VerticalAlignment="Center">
+                    <Path Width="15"
+                          Height="15"
+                          Margin="0,0,9,0"
+                          VerticalAlignment="Center"
+                          Fill="Transparent"
+                          Stroke="{DynamicResource Theme.Text.Secondary}"
+                          StrokeThickness="1.7"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          Data="M 10.5,10.5 L 14.5,14.5 M 11.5,6.5 A 5,5 0 1 1 1.5,6.5 A 5,5 0 1 1 11.5,6.5" />
+                    <TextBox x:Name="SearchBox"
+                             MinHeight="32"
+                             Padding="0,5"
+                             BorderThickness="0"
+                             Background="Transparent"
+                             Foreground="{DynamicResource Theme.Text.Primary}"
+                             CaretBrush="{DynamicResource Theme.Text.Primary}"
+                             FontSize="14"
+                             ToolTip="Type a command name or keyword"
+                             AutomationProperties.Name="Search commands" />
+                </DockPanel>
+            </Border>
+
+            <ListBox x:Name="ResultsList"
+                     Grid.Row="2"
+                     MaxHeight="300"
+                     Background="{DynamicResource Theme.Surface.Secondary}"
+                     Foreground="{DynamicResource Theme.Text.Primary}"
+                     BorderThickness="0"
+                     Padding="2"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     AutomationProperties.Name="Command results">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Padding" Value="10,5" />
+                        <Setter Property="Margin" Value="0,1" />
+                        <Setter Property="MinHeight" Value="43" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Foreground" Value="{DynamicResource Theme.Text.Primary}" />
+                        <Setter Property="TextElement.Foreground" Value="{DynamicResource Theme.Text.Primary}" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <Border x:Name="RowBorder"
+                                            Padding="{TemplateBinding Padding}"
+                                            Background="Transparent"
+                                            CornerRadius="5">
+                                        <ContentPresenter VerticalAlignment="Center" />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="RowBorder" Property="Background" Value="{DynamicResource Theme.Menu.HoverBackground}" />
+                                            <Setter Property="Foreground" Value="{DynamicResource Theme.Menu.HoverForeground}" />
+                                            <Setter Property="TextElement.Foreground" Value="{DynamicResource Theme.Menu.HoverForeground}" />
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="RowBorder" Property="Background" Value="{DynamicResource Theme.Menu.SelectedBackground}" />
+                                            <Setter Property="Foreground" Value="{DynamicResource Theme.Menu.SelectedForeground}" />
+                                            <Setter Property="TextElement.Foreground" Value="{DynamicResource Theme.Menu.SelectedForeground}" />
+                                        </Trigger>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter Property="Opacity" Value="0.55" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate DataType="{x:Type editor:CommandPaletteItem}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="{Binding DisplayName}"
+                                       FontSize="13"
+                                       FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="ShortcutText"
+                                       Grid.Column="1"
+                                       Text="{Binding ShortcutText}"
+                                       Margin="12,0,0,0"
+                                       FontFamily="{DynamicResource Theme.MonoFontFamily}"
+                                       FontSize="11"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="CategoryText"
+                                       Grid.Row="1"
+                                       Grid.ColumnSpan="2"
+                                       Margin="0,2,0,0"
+                                       Text="{Binding Category}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource Theme.Text.Secondary}"
+                                       TextTrimming="CharacterEllipsis" />
+                        </Grid>
+                        <DataTemplate.Triggers>
+                            <DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=ListBoxItem}, Path=IsSelected}" Value="True">
+                                <Setter TargetName="ShortcutText" Property="Foreground" Value="{DynamicResource Theme.Menu.SelectedForeground}" />
+                                <Setter TargetName="CategoryText" Property="Foreground" Value="{DynamicResource Theme.Menu.SelectedForeground}" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=ListBoxItem}, Path=IsMouseOver}" Value="True">
+                                <Setter TargetName="ShortcutText" Property="Foreground" Value="{DynamicResource Theme.Menu.HoverForeground}" />
+                                <Setter TargetName="CategoryText" Property="Foreground" Value="{DynamicResource Theme.Menu.HoverForeground}" />
+                            </DataTrigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+
+            <TextBlock x:Name="EmptyState"
+                       Grid.Row="2"
+                       Margin="4,12"
+                       Padding="10,8"
+                       Text="No matching commands"
+                       FontSize="13"
+                       Foreground="{DynamicResource Theme.Text.Secondary}"
+                       Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite" />
+
+            <StackPanel Grid.Row="3"
+                        Margin="2,10,2,0"
+                        Orientation="Horizontal">
+                <TextBlock Text="↑ ↓ Navigate" FontSize="11" Foreground="{DynamicResource Theme.Text.Secondary}" />
+                <TextBlock Text="Enter Execute" Margin="16,0,0,0" FontSize="11" Foreground="{DynamicResource Theme.Text.Secondary}" />
+                <TextBlock Text="Esc Close" Margin="16,0,0,0" FontSize="11" Foreground="{DynamicResource Theme.Text.Secondary}" />
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>

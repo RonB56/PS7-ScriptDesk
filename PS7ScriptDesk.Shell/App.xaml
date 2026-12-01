@@ -1,7 +1,8 @@
-﻿<Application x:Class="PS7ScriptDesk.Shell.App"
+<Application x:Class="PS7ScriptDesk.Shell.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:shell="clr-namespace:PS7ScriptDesk.Shell"
+             xmlns:editor="clr-namespace:PS7ScriptDesk.Shell.Editor"
              xmlns:sys="clr-namespace:System;assembly=mscorlib">
     <Application.Resources>
         <ResourceDictionary>
@@ -73,7 +74,30 @@
         <DataTemplate x:Key="WrappedTooltipContentTemplate">
             <ContentPresenter Content="{Binding}"
                               MaxWidth="520"
-                              TextElement.Foreground="{DynamicResource Theme.ToolTip.Foreground}" />
+                              TextElement.Foreground="{DynamicResource Theme.ToolTip.Foreground}">
+                <ContentPresenter.Resources>
+                    <DataTemplate DataType="{x:Type sys:String}">
+                        <TextBlock Text="{Binding}"
+                                   MaxWidth="520"
+                                   TextWrapping="Wrap"
+                                   TextTrimming="None"
+                                   Foreground="{DynamicResource Theme.ToolTip.Foreground}" />
+                    </DataTemplate>
+                </ContentPresenter.Resources>
+            </ContentPresenter>
+        </DataTemplate>
+
+        <DataTemplate DataType="{x:Type editor:PowerShellCompletionDescription}">
+            <ScrollViewer MaxWidth="520"
+                          MaxHeight="360"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
+                <TextBlock Text="{Binding Text}"
+                           MaxWidth="520"
+                           TextWrapping="Wrap"
+                           TextTrimming="None"
+                           TextElement.Foreground="{DynamicResource Theme.ToolTip.Foreground}" />
+            </ScrollViewer>
         </DataTemplate>
 
         <Style TargetType="ToolTip">
@@ -90,7 +114,8 @@
         </Style>
 
         <Style x:Key="PowerShellCompletionListBoxItemStyle" TargetType="ListBoxItem">
-            <Setter Property="Padding" Value="6,3" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="MinHeight" Value="25" />
             <Setter Property="Margin" Value="0" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="Foreground" Value="{DynamicResource Theme.Completion.Foreground}" />
@@ -126,6 +151,34 @@
                                 <Setter Property="Opacity" Value="1" />
                             </Trigger>
                         </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PowerShellCompletionListBoxStyle" TargetType="ListBox">
+            <Setter Property="Background" Value="{DynamicResource Theme.Completion.Background}" />
+            <Setter Property="Foreground" Value="{DynamicResource Theme.Completion.Foreground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource Theme.Completion.Border}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="3" />
+            <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBox">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7"
+                                Padding="{TemplateBinding Padding}">
+                            <ScrollViewer x:Name="PART_ScrollViewer"
+                                          Focusable="False"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled">
+                                <ItemsPresenter />
+                            </ScrollViewer>
+                        </Border>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>

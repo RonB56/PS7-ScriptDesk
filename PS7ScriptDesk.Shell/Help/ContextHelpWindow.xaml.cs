@@ -179,17 +179,26 @@ namespace PS7ScriptDesk.Shell.Help
 
         private TextBlock CreateBrowseHeading(string text, Thickness? margin = null)
         {
-            return new TextBlock
+            var heading = new TextBlock
             {
                 Text = text,
-                FontSize = 16,
-                FontWeight = FontWeights.Bold,
                 Margin = margin ?? new Thickness(0, 0, 0, 8)
             };
+            heading.SetResourceReference(TextBlock.StyleProperty, "IdeDialogTitleStyle");
+            return heading;
         }
 
         private WpfButton CreateCategoryButton(HelpCategory category)
         {
+            var titleText = new TextBlock { Text = category.Title, FontWeight = FontWeights.SemiBold };
+            titleText.SetResourceReference(TextBlock.ForegroundProperty, "Theme.Text.Primary");
+            var descriptionText = new TextBlock
+            {
+                Text = category.Description,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+            descriptionText.SetResourceReference(TextBlock.ForegroundProperty, "Theme.Text.Secondary");
             var button = new WpfButton
             {
                 Margin = new Thickness(0, 0, 0, 8),
@@ -199,11 +208,12 @@ namespace PS7ScriptDesk.Shell.Help
                 {
                     Children =
                     {
-                        new TextBlock { Text = category.Title, FontWeight = FontWeights.SemiBold },
-                        new TextBlock { Text = category.Description, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) }
+                        titleText,
+                        descriptionText
                     }
                 }
             };
+            button.SetResourceReference(WpfButton.StyleProperty, "IdeDialogSecondaryButtonStyle");
             AutomationProperties.SetName(button, $"Browse {category.Title} Help topics");
             button.Click += (_, _) => NavigateTo(HelpNavigationState.ForCategory(category.Key));
             return button;
@@ -211,6 +221,15 @@ namespace PS7ScriptDesk.Shell.Help
 
         private WpfButton CreateTopicButton(HelpTopic topic)
         {
+            var titleText = new TextBlock { Text = topic.Title, FontWeight = FontWeights.SemiBold };
+            titleText.SetResourceReference(TextBlock.ForegroundProperty, "Theme.Text.Primary");
+            var descriptionText = new TextBlock
+            {
+                Text = topic.QuickSummary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+            descriptionText.SetResourceReference(TextBlock.ForegroundProperty, "Theme.Text.Secondary");
             var button = new WpfButton
             {
                 Margin = new Thickness(0, 0, 0, 8),
@@ -220,11 +239,12 @@ namespace PS7ScriptDesk.Shell.Help
                 {
                     Children =
                     {
-                        new TextBlock { Text = topic.Title, FontWeight = FontWeights.SemiBold },
-                        new TextBlock { Text = topic.QuickSummary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) }
+                        titleText,
+                        descriptionText
                     }
                 }
             };
+            button.SetResourceReference(WpfButton.StyleProperty, "IdeDialogSecondaryButtonStyle");
             AutomationProperties.SetName(button, $"Open Help topic {topic.Title}");
             button.Click += (_, _) => ShowTopic(topic);
             return button;
@@ -336,32 +356,21 @@ namespace PS7ScriptDesk.Shell.Help
 
         private Border CreateSectionContainer(string heading, UIElement content)
         {
+            var headingText = new TextBlock
+            {
+                Text = heading,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            headingText.SetResourceReference(TextBlock.StyleProperty, "IdeDialogFieldLabelStyle");
+            var body = new StackPanel();
+            body.Children.Add(headingText);
+            body.Children.Add(content);
             var border = new Border
             {
                 Margin = new Thickness(0, 0, 0, 12),
-                Padding = new Thickness(14),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Child = new StackPanel
-                {
-                    Children =
-                    {
-                        new TextBlock
-                        {
-                            Text = heading,
-                            FontSize = 16,
-                            FontWeight = FontWeights.Bold,
-                            Margin = new Thickness(0, 0, 0, 8),
-                        },
-                        content
-                    }
-                }
+                Child = body
             };
-            border.SetResourceReference(Border.BackgroundProperty, "Theme.Surface.Secondary");
-            border.SetResourceReference(Border.BorderBrushProperty, "Theme.Border.Subtle");
-
-            var headingText = (TextBlock)((StackPanel)border.Child).Children[0];
-            headingText.SetResourceReference(TextBlock.ForegroundProperty, "Theme.Text.Primary");
+            border.SetResourceReference(Border.StyleProperty, "IdeDialogPanelStyle");
             if (content is TextBlock contentTextBlock)
             {
                 contentTextBlock.SetResourceReference(TextBlock.ForegroundProperty, "Theme.Text.Primary");

@@ -40,38 +40,44 @@
                    AutomationProperties.Name="Recovery guidance" />
 
         <Border Grid.Row="3" Style="{StaticResource IdeDialogFooterStyle}">
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="Restore"
-                        Margin="6,0,0,0"
-                        Style="{StaticResource IdeDialogPrimaryButtonStyle}"
-                        IsDefault="True"
-                        AutomationProperties.Name="Restore recovered script"
-                        ToolTip="Open recovered content in an editor tab."
-                        Tag="Restore"
-                        Click="RecoveryAction_Click" />
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <Button Content="Discard"
-                        Margin="6,0,0,0"
+                        VerticalAlignment="Center"
                         Style="{StaticResource IdeDestructiveButtonStyle}"
                         AutomationProperties.Name="Discard recovery snapshot"
                         ToolTip="Delete this recovery snapshot and leave the original file untouched."
                         Tag="Discard"
                         Click="RecoveryAction_Click" />
-                <Button Content="Save As..."
-                        Margin="6,0,0,0"
-                        Style="{StaticResource IdeDialogSecondaryButtonStyle}"
-                        AutomationProperties.Name="Save recovered script as"
-                        ToolTip="Restore the content and choose a new file path."
-                        Tag="SaveAs"
-                        Click="RecoveryAction_Click" />
-                <Button Content="Later"
-                        Margin="6,0,0,0"
-                        Style="{StaticResource IdeDialogTertiaryButtonStyle}"
-                        IsCancel="True"
-                        AutomationProperties.Name="Keep recovery snapshot for later"
-                        ToolTip="Keep this recovery snapshot for the next startup."
-                        Tag="KeepForLater"
-                        Click="RecoveryAction_Click" />
-            </StackPanel>
+                <WrapPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button Content="Later"
+                            Margin="8,0,0,0"
+                            Style="{StaticResource IdeDialogTertiaryButtonStyle}"
+                            IsCancel="True"
+                            AutomationProperties.Name="Keep recovery snapshot for later"
+                            ToolTip="Keep this recovery snapshot for the next startup."
+                            Tag="KeepForLater"
+                            Click="RecoveryAction_Click" />
+                    <Button Content="Save As..."
+                            Margin="8,0,0,0"
+                            Style="{StaticResource IdeDialogSecondaryButtonStyle}"
+                            AutomationProperties.Name="Save recovered script as"
+                            ToolTip="Restore the content and choose a new file path."
+                            Tag="SaveAs"
+                            Click="RecoveryAction_Click" />
+                    <Button Content="Restore"
+                            Margin="8,0,0,0"
+                            Style="{StaticResource IdeDialogPrimaryButtonStyle}"
+                            IsDefault="True"
+                            AutomationProperties.Name="Restore recovered script"
+                            ToolTip="Open recovered content in an editor tab."
+                            Tag="Restore"
+                            Click="RecoveryAction_Click" />
+                </WrapPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

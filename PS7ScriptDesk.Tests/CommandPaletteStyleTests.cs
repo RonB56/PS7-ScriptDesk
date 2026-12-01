@@ -5,12 +5,16 @@ public sealed class CommandPaletteStyleTests
     [Fact]
     public void PaletteDefinesExplicitReadableTextForSelectedAndUnselectedRows()
     {
-        var source = File.ReadAllText(Path.Combine(FindRepositoryRoot(), "PS7ScriptDesk.Shell", "Editor", "CommandPaletteWindow.cs"));
+        var source = File.ReadAllText(Path.Combine(FindRepositoryRoot(), "PS7ScriptDesk.Shell", "Editor", "CommandPaletteWindow.xaml"));
         Assert.Contains("ItemContainerStyle", source, StringComparison.Ordinal);
-        Assert.Contains("TextElement.ForegroundProperty", source, StringComparison.Ordinal);
-        Assert.Contains("TextBlock.ForegroundProperty", source, StringComparison.Ordinal);
-        Assert.Contains("ListBoxItem.IsSelectedProperty", source, StringComparison.Ordinal);
-        Assert.Contains("Theme.Text.Primary", source, StringComparison.Ordinal);
+        Assert.Contains("<Path", source, StringComparison.Ordinal);
+        Assert.Contains("Theme.Menu.SelectedBackground", source, StringComparison.Ordinal);
+        Assert.Contains("Theme.Menu.SelectedForeground", source, StringComparison.Ordinal);
+        Assert.Contains("Theme.Menu.HoverBackground", source, StringComparison.Ordinal);
+        Assert.Contains("Theme.Menu.HoverForeground", source, StringComparison.Ordinal);
+        Assert.Contains("DisplayName", source, StringComparison.Ordinal);
+        Assert.Contains("Category", source, StringComparison.Ordinal);
+        Assert.Contains("ShortcutText", source, StringComparison.Ordinal);
     }
 
     private static string FindRepositoryRoot()

@@ -7,8 +7,10 @@
         MinHeight="500"
         MinWidth="620"
         WindowStartupLocation="CenterOwner"
-        Background="{DynamicResource Theme.App.Background}">
-    <Grid Margin="16">
+        Background="{DynamicResource Theme.App.Background}"
+        Foreground="{DynamicResource Theme.Text.Primary}"
+        Style="{StaticResource IdeSecondaryWindowStyle}">
+    <Grid Margin="{StaticResource Padding.Card}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -16,8 +18,12 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <DockPanel Grid.Row="0" Margin="0,0,0,12">
-            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+        <Grid Grid.Row="0" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                 <Button x:Name="HomeButton"
                         Content="Home"
                         Style="{StaticResource IdeDialogSecondaryButtonStyle}"
@@ -30,48 +36,60 @@
                         Click="BackButton_Click"
                         AutomationProperties.Name="Go back in Help navigation" />
             </StackPanel>
-            <TextBox x:Name="HelpSearchBox"
-                     DockPanel.Dock="Right"
-                     Width="280"
-                     Padding="8,5"
-                     VerticalContentAlignment="Center"
-                     TextChanged="HelpSearchBox_TextChanged"
-                     KeyDown="HelpSearchBox_KeyDown"
-                     ToolTip="Search Help topics by title, key, or content"
-                     AutomationProperties.Name="Search Help topics" />
-            <TextBlock DockPanel.Dock="Right"
-                       Margin="0,0,8,0"
-                       VerticalAlignment="Center"
-                       Text="Search" />
-        </DockPanel>
+            <StackPanel Grid.Column="1"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center">
+                <TextBlock Text="Search"
+                           Margin="0,0,8,0"
+                           VerticalAlignment="Center"
+                           Style="{StaticResource IdeDialogFieldLabelStyle}" />
+                <TextBox x:Name="HelpSearchBox"
+                         Width="250"
+                         Padding="8,5"
+                         VerticalContentAlignment="Center"
+                         TextChanged="HelpSearchBox_TextChanged"
+                         KeyDown="HelpSearchBox_KeyDown"
+                         ToolTip="Search Help topics by title, key, or content"
+                         AutomationProperties.Name="Search Help topics" />
+            </StackPanel>
+        </Grid>
 
         <Border Grid.Row="1"
                 Padding="0,0,0,12"
                 Margin="0,0,0,12"
                 BorderBrush="{DynamicResource Theme.Border.Subtle}"
                 BorderThickness="0,0,0,1">
-            <DockPanel LastChildFill="True">
-                <StackPanel DockPanel.Dock="Left" Margin="0,0,16,0">
-                    <TextBlock x:Name="TopicTitleText"
-                               FontSize="{StaticResource Theme.FontSize.Section}"
-                               FontWeight="SemiBold"
-                               Foreground="{DynamicResource Theme.Text.Primary}"
-                               TextWrapping="Wrap" />
-                    <TextBlock x:Name="TopicQuickSummaryText"
-                               Margin="0,8,0,0"
-                               Foreground="{DynamicResource Theme.Text.Secondary}"
-                               TextWrapping="Wrap" />
-                </StackPanel>
-
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="TopicTitleText"
+                           Grid.Column="0"
+                           Margin="0,0,16,0"
+                           FontSize="{StaticResource Theme.FontSize.Section}"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource Theme.Text.Primary}"
+                           TextWrapping="Wrap" />
                 <TextBlock x:Name="ContextHelpLabel"
-                           DockPanel.Dock="Right"
-                           HorizontalAlignment="Right"
+                           Grid.Column="1"
                            VerticalAlignment="Top"
                            Text="Context Help"
                            FontWeight="SemiBold"
                            Foreground="{DynamicResource Theme.Text.Secondary}"
                            AutomationProperties.Name="Context Help" />
-            </DockPanel>
+                <TextBlock x:Name="TopicQuickSummaryText"
+                           Grid.Row="1"
+                           Grid.ColumnSpan="2"
+                           Margin="0,8,0,0"
+                           Foreground="{DynamicResource Theme.Text.Secondary}"
+                           TextWrapping="Wrap" />
+            </Grid>
         </Border>
 
         <ScrollViewer Grid.Row="2"
@@ -80,23 +98,36 @@
             <StackPanel x:Name="BodyPanel" />
         </ScrollViewer>
 
-        <DockPanel Grid.Row="3" Margin="0,12,0,0">
-            <TextBlock x:Name="FooterText"
-                       VerticalAlignment="Center"
-                       Foreground="{DynamicResource Theme.Text.Secondary}"
-                       TextWrapping="Wrap" />
-            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
-                <Button x:Name="RelatedTopicsButton"
-                        Content="Related Topics"
-                        MinWidth="120"
-                        Margin="0,0,8,0"
-                        Style="{StaticResource IdeDialogSecondaryButtonStyle}"
-                        Click="RelatedTopicsButton_Click" />
-                <Button Content="Close"
-                        IsDefault="True"
-                        Style="{StaticResource IdeDialogPrimaryButtonStyle}"
-                        Click="CloseButton_Click" />
-            </StackPanel>
-        </DockPanel>
+        <Border Grid.Row="3"
+                Margin="0,12,0,0"
+                Style="{StaticResource IdeDialogFooterStyle}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="FooterText"
+                           Grid.Column="0"
+                           Margin="0,0,12,0"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource Theme.Text.Secondary}"
+                           TextWrapping="Wrap" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="RelatedTopicsButton"
+                            Content="Related Topics"
+                            MinWidth="120"
+                            Margin="0,0,8,0"
+                            Style="{StaticResource IdeDialogSecondaryButtonStyle}"
+                            Click="RelatedTopicsButton_Click"
+                            AutomationProperties.Name="Show related Help topics" />
+                    <Button Content="Close"
+                            IsCancel="True"
+                            MinWidth="88"
+                            Style="{StaticResource IdeDialogPrimaryButtonStyle}"
+                            Click="CloseButton_Click"
+                            AutomationProperties.Name="Close Help window" />
+                </StackPanel>
+            </Grid>
+        </Border>
     </Grid>
 </Window>

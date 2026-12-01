@@ -56,6 +56,9 @@ public sealed class CompletionContrastThemeResourceTests
         Assert.Contains("Theme.Completion.SelectedForeground", appXaml, StringComparison.Ordinal);
         Assert.Contains("Theme.Completion.DisabledForeground", appXaml, StringComparison.Ordinal);
         Assert.Contains("<Setter Property=\"Opacity\" Value=\"1\" />", appXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Key=\"PowerShellCompletionListBoxStyle\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("CornerRadius=\"7\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("<Setter Property=\"MinHeight\" Value=\"25\" />", appXaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -64,6 +67,9 @@ public sealed class CompletionContrastThemeResourceTests
         var serviceCode = File.ReadAllText(GetRepositoryPath("PS7ScriptDesk.Shell", "Editor", "PowerShellIntelliSenseService.cs"));
 
         Assert.Contains("ApplyCompletionListTheme(window)", serviceCode, StringComparison.Ordinal);
+        Assert.Contains("window.SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, \"Theme.Completion.Background\")", serviceCode, StringComparison.Ordinal);
+        Assert.Contains("window.SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, \"Theme.Completion.Foreground\")", serviceCode, StringComparison.Ordinal);
+        Assert.Contains("window.SetResourceReference(System.Windows.Controls.Control.BorderBrushProperty, \"Theme.Completion.Border\")", serviceCode, StringComparison.Ordinal);
         Assert.Contains("CompletionList?.ListBox", serviceCode, StringComparison.Ordinal);
         Assert.Contains("SetResourceReference(System.Windows.Controls.Control.BackgroundProperty, \"Theme.Completion.Background\")", serviceCode, StringComparison.Ordinal);
         Assert.Contains("SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, \"Theme.Completion.Foreground\")", serviceCode, StringComparison.Ordinal);
@@ -74,10 +80,13 @@ public sealed class CompletionContrastThemeResourceTests
     [Fact]
     public void CompletionDocumentationText_RemainsOnTooltipResources()
     {
+        var appXaml = File.ReadAllText(GetRepositoryPath("PS7ScriptDesk.Shell", "App.xaml"));
         var completionDataCode = File.ReadAllText(GetRepositoryPath("PS7ScriptDesk.Shell", "Editor", "PowerShellCompletionData.cs"));
 
-        Assert.Contains("SetResourceReference(TextBlock.ForegroundProperty, \"Theme.ToolTip.SecondaryForeground\")", completionDataCode, StringComparison.Ordinal);
-        Assert.Contains("SetResourceReference(TextBlock.ForegroundProperty, \"Theme.ToolTip.Foreground\")", completionDataCode, StringComparison.Ordinal);
+        Assert.Contains("DataType=\"{x:Type editor:PowerShellCompletionDescription}\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("TextElement.Foreground=\"{DynamicResource Theme.ToolTip.Foreground}\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("TextWrapping=\"Wrap\"", appXaml, StringComparison.Ordinal);
+        Assert.Contains("MaxHeight=\"360\"", appXaml, StringComparison.Ordinal);
         Assert.DoesNotContain("Foreground = Brushes.Gray", completionDataCode, StringComparison.Ordinal);
     }
 

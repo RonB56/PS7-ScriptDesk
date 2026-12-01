@@ -112,47 +112,63 @@
             </StackPanel>
         </ScrollViewer>
 
-        <WrapPanel Grid.Row="5"
-                   Margin="0,18,0,0"
-                   HorizontalAlignment="Right">
-            <Button Content="Try Automatic Search Again"
-                    Margin="0,0,7,7"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Try automatic runtime search again"
-                    Click="RetryDiscoveryButton_Click"
-                    help:ContextHelp.Key="Runtime.Refresh" />
-            <Button Content="Browse for pwsh.exe"
-                    Margin="0,0,7,7"
-                    IsDefault="True"
-                    Style="{DynamicResource IdeDialogPrimaryButtonStyle}"
-                    AutomationProperties.Name="Browse for PowerShell executable"
-                    Click="BrowseButton_Click"
-                    help:ContextHelp.Key="Runtime.Resolver" />
-            <Button Content="Open Logs Folder"
-                    Margin="0,0,7,7"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Open runtime logs folder"
-                    Click="OpenLogsFolderButton_Click"
-                    help:ContextHelp.Key="Help.Logs" />
-            <Button Content="Copy Logs Path"
-                    Margin="0,0,7,7"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Copy runtime logs path"
-                    Click="CopyLogsPathButton_Click"
-                    help:ContextHelp.Key="Help.Logs" />
-            <Button Content="Exit"
-                    Margin="0,0,7,0"
-                    IsCancel="True"
-                    Style="{DynamicResource IdeDialogTertiaryButtonStyle}"
-                    AutomationProperties.Name="Exit runtime resolver"
-                    Click="ExitButton_Click"
-                    help:ContextHelp.Key="Runtime.Resolver" />
-            <Button Content="Copy Setup Help Text"
-                    Margin="0"
-                    Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
-                    AutomationProperties.Name="Copy setup help text"
-                    Click="CopyHelpTextButton_Click"
-                    help:ContextHelp.Key="Runtime.Resolver" />
-        </WrapPanel>
+        <StackPanel Grid.Row="5" Margin="0,14,0,0">
+            <Border Style="{DynamicResource IdeDialogResultPanelStyle}">
+                <StackPanel>
+                    <TextBlock Text="Resolve PowerShell runtime"
+                               Style="{DynamicResource IdeDialogFieldLabelStyle}"
+                               Margin="0,0,0,8" />
+                    <WrapPanel>
+                        <Button Content="Browse for pwsh.exe"
+                                Margin="0,0,7,7"
+                                IsDefault="True"
+                                Style="{DynamicResource IdeDialogPrimaryButtonStyle}"
+                                AutomationProperties.Name="Browse for PowerShell executable"
+                                Click="BrowseButton_Click"
+                                help:ContextHelp.Key="Runtime.Resolver" />
+                        <Button Content="Try Automatic Search Again"
+                                Margin="0,0,7,7"
+                                Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                                AutomationProperties.Name="Try automatic runtime search again"
+                                Click="RetryDiscoveryButton_Click"
+                                help:ContextHelp.Key="Runtime.Refresh" />
+                        <Button Content="Exit"
+                                Margin="0,0,7,7"
+                                IsCancel="True"
+                                Style="{DynamicResource IdeDialogTertiaryButtonStyle}"
+                                AutomationProperties.Name="Exit runtime resolver"
+                                Click="ExitButton_Click"
+                                help:ContextHelp.Key="Runtime.Resolver" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+            <Border Margin="0,8,0,0" Style="{DynamicResource IdeDialogPanelStyle}">
+                <StackPanel>
+                    <TextBlock Text="Support"
+                               Style="{DynamicResource IdeDialogFieldLabelStyle}"
+                               Margin="0,0,0,8" />
+                    <WrapPanel>
+                        <Button Content="Open Logs Folder"
+                                Margin="0,0,7,7"
+                                Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                                AutomationProperties.Name="Open runtime logs folder"
+                                Click="OpenLogsFolderButton_Click"
+                                help:ContextHelp.Key="Help.Logs" />
+                        <Button Content="Copy Logs Path"
+                                Margin="0,0,7,7"
+                                Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                                AutomationProperties.Name="Copy runtime logs path"
+                                Click="CopyLogsPathButton_Click"
+                                help:ContextHelp.Key="Help.Logs" />
+                        <Button Content="Copy Setup Help Text"
+                                Margin="0,0,7,7"
+                                Style="{DynamicResource IdeDialogSecondaryButtonStyle}"
+                                AutomationProperties.Name="Copy setup help text"
+                                Click="CopyHelpTextButton_Click"
+                                help:ContextHelp.Key="Runtime.Resolver" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+        </StackPanel>
     </Grid>
 </Window>
