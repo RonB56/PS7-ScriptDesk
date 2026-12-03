@@ -12,6 +12,111 @@ namespace PS7ScriptDesk.Tests;
 [Collection(PsesOwnedSessionEnvironmentCollection.Name)]
 public sealed class AzPsesDapProductionIntegrationTests
 {
+    [Fact(Timeout = 90_000)]
+    public async Task DebugStop_RecoversPromptAndPreservesAuthoritativeSession()
+    {
+        var runtime = FindRuntime();
+        var root = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT");
+        if (runtime is null || string.IsNullOrWhiteSpace(root) || !File.Exists(Path.Combine(root, "PowerShellEditorServices", "Start-EditorServices.ps1")))
+            throw Xunit.Sdk.SkipException.ForSkip("AZ production PSES integration requires PS7SCRIPTDESK_PSES_ROOT and PowerShell 7.");
+
+        var fixtureRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_FIXTURE_DIRECTORY");
+        if (string.IsNullOrWhiteSpace(fixtureRoot) || !Path.IsPathFullyQualified(fixtureRoot))
+            throw new InvalidOperationException("AZ production integration requires a repository-local PS7SCRIPTDESK_AZ_FIXTURE_DIRECTORY.");
+        Directory.CreateDirectory(fixtureRoot);
+        var directory = Directory.CreateDirectory(Path.Combine(fixtureRoot, $"debug-stop-{Guid.NewGuid():N}"));
+        var processIdBefore = 0;
+        var generationBefore = 0;
+        var stopAcknowledged = false;
+        var promptRecovered = false;
+        var followupExecuted = false;
+        var promptObservationCount = 0;
+        var output = new ConcurrentQueue<string>();
+        var stateToken = Guid.NewGuid().ToString("N");
+        var preBreakpointPath = Path.Combine(directory.FullName, "pre-breakpoint.txt");
+        var continuationPath = Path.Combine(directory.FullName, "after-breakpoint.txt");
+        var followupPath = Path.Combine(directory.FullName, "followup-state.txt");
+        var scriptPath = Path.Combine(directory.FullName, "debug-stop.ps1");
+
+        using var service = new PsesOwnedInteractiveSessionService();
+        service.PromptReadyObserved += (_, _) => Interlocked.Increment(ref promptObservationCount);
+        try
+        {
+            await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), directory.FullName)
+                .WaitAsync(TimeSpan.FromSeconds(45));
+            processIdBefore = service.ProcessId ?? throw new InvalidOperationException("The authoritative PSES process ID was not available.");
+            generationBefore = service.SessionGeneration;
+            await File.WriteAllLinesAsync(scriptPath, new[]
+            {
+                $"Set-Content -LiteralPath {QuoteForPowerShell(preBreakpointPath)} -Value '{stateToken}'",
+                $"$global:IFAA_R1_StopState = '{stateToken}'",
+                "$global:IFAA_R1_StopContinuation = 'continued'",
+                $"Set-Content -LiteralPath {QuoteForPowerShell(continuationPath)} -Value $global:IFAA_R1_StopContinuation"
+            });
+
+            using var debugger = new PsesDapDebugSession(service);
+            await debugger.StartAsync(runtime, scriptPath, new[] { new DebugBreakpointInfo(scriptPath, 3) });
+            await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused, TimeSpan.FromSeconds(30));
+            Assert.True(File.Exists(preBreakpointPath), "The pre-breakpoint marker must exist before Stop.");
+            Assert.Equal(DebuggerPauseReason.Breakpoint, debugger.CurrentPauseReason);
+            var promptObservationsBeforeStop = Volatile.Read(ref promptObservationCount);
+
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+                stopAcknowledged = await debugger.StopAsync(timeout.Token);
+
+            if (stopAcknowledged)
+            {
+                try
+                {
+                    await WaitForAsync(
+                        () => Volatile.Read(ref promptObservationCount) > promptObservationsBeforeStop && service.IsInputWritable,
+                        TimeSpan.FromSeconds(6));
+                    promptRecovered = true;
+                }
+                catch (Xunit.Sdk.XunitException)
+                {
+                    promptRecovered = false;
+                }
+            }
+            Assert.True(promptRecovered, "Stop must settle at a usable authoritative PSES prompt.");
+            await Task.Delay(300);
+            Assert.False(File.Exists(continuationPath), "Statements after the breakpoint must not execute after Stop.");
+            Assert.True(service.IsSessionRunning, "The authoritative PSES process must survive debugger Stop.");
+            Assert.Equal(processIdBefore, service.ProcessId);
+            Assert.Equal(generationBefore, service.SessionGeneration);
+
+            await service.WriteRawInputAsync($"Set-Content -LiteralPath {QuoteForPowerShell(followupPath)} -Value $global:IFAA_R1_StopState\r")
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitForAsync(() => File.Exists(followupPath), TimeSpan.FromSeconds(10));
+            Assert.Equal(stateToken, (await File.ReadAllTextAsync(followupPath)).Trim());
+            followupExecuted = true;
+        }
+        finally
+        {
+            try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
+            var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_EVIDENCE_PATH");
+            if (!string.IsNullOrWhiteSpace(evidencePath))
+            {
+                File.WriteAllText(evidencePath, JsonSerializer.Serialize(new
+                {
+                    test = nameof(DebugStop_RecoversPromptAndPreservesAuthoritativeSession),
+                    psesRoot = root,
+                    stopAcknowledged,
+                    promptRecovered,
+                    followupExecuted,
+                    processIdBefore,
+                    processIdAfter = service.ProcessId,
+                    generationBefore,
+                    generationAfter = service.SessionGeneration,
+                    continuationExecuted = File.Exists(continuationPath),
+                    stateToken,
+                    shutdownObserved = !service.IsSessionRunning
+                }, new JsonSerializerOptions { WriteIndented = true }));
+            }
+            try { directory.Delete(recursive: true); } catch { }
+        }
+    }
+
     [Fact(Timeout = 240_000)]
     public async Task AuthoritativePsesSession_PreservesMigratedDebuggerBehaviorAcrossDap()
     {
@@ -447,6 +552,9 @@ public sealed class AzPsesDapProductionIntegrationTests
         if (!File.Exists(path)) return null;
         return new PowerShellRuntimeInfo("AZ PowerShell", "Core", "7.x", new Version(7, 0), "x64", path, "Phase2C-AZ", true, false, true, true);
     }
+
+    private static string QuoteForPowerShell(string value)
+        => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
 
     private sealed class EventRecorder(PsesDapDebugSession debugger)
     {

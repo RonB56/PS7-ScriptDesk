@@ -461,6 +461,10 @@
                 <MenuItem Header="Run _Selection" Tag="RunSelectionMenu" InputGestureText="F8" Click="RunSelection_Click" IsEnabled="{Binding IsRunAvailable}" help:ContextHelp.Key="Command.RunSelection" />
                 <MenuItem Header="_Interrupt" Command="{Binding StopCommand}" help:ContextHelp.Key="Command.Interrupt" />
                 <Separator />
+                <MenuItem Header="Refresh Runtimes"
+                          Command="{Binding RefreshRuntimesCommand}"
+                          help:ContextHelp.Key="Runtime.Refresh"
+                          ToolTip="Refresh discovered PowerShell installations.&#x0a;Update the available runtime list." />
                 <MenuItem x:Name="RefreshEditorMetadataMenuItem"
                           Header="Refresh PowerShell Editor Metadata"
                           Click="RefreshEditorMetadata_Click"

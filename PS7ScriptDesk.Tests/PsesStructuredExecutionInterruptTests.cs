@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Reflection;
+using System.Text;
+using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using PS7ScriptDesk.Application.Interfaces;
 using PS7ScriptDesk.Application.Services;
@@ -107,6 +110,86 @@ public sealed class PsesStructuredExecutionInterruptTests
         }
     }
 
+    [Fact(Timeout = 180_000)]
+    public async Task ProductionPsesDirectPromptCancellationStopsOrdinaryAndSecureReadHost()
+    {
+        var runtime = FindRuntime();
+        var psesRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT");
+        if (runtime is null || string.IsNullOrWhiteSpace(psesRoot) ||
+            !File.Exists(Path.Combine(psesRoot, "PowerShellEditorServices", "Start-EditorServices.ps1")))
+            throw Xunit.Sdk.SkipException.ForSkip("Direct prompt cancellation requires the maintained PSES runtime root and PowerShell 7.");
+
+        var evidenceDirectory = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_R3_EXPERIMENT_DIRECTORY")
+            ?? throw new InvalidOperationException("Task-local direct prompt evidence directory must be explicitly configured.");
+        Directory.CreateDirectory(evidenceDirectory);
+        var output = new ConcurrentQueue<string>();
+        using var service = new PsesOwnedInteractiveSessionService();
+        await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), Environment.CurrentDirectory)
+            .WaitAsync(TimeSpan.FromSeconds(45));
+        var processId = service.ProcessId!.Value;
+        var terminalGeneration = service.CurrentSessionGeneration;
+        var cases = new[]
+        {
+            (Name: "ordinary", Prompt: "PS7SD_DIRECT_ORDINARY_PROMPT", Before: "PS7SD_DIRECT_ORDINARY_BEFORE", After: "PS7SD_DIRECT_ORDINARY_AFTER", Secure: false),
+            (Name: "secure", Prompt: "PS7SD_DIRECT_SECURE_PROMPT", Before: "PS7SD_DIRECT_SECURE_BEFORE", After: "PS7SD_DIRECT_SECURE_AFTER", Secure: true)
+        };
+
+        try
+        {
+            foreach (var scenario in cases)
+            {
+                var sentinelPath = Path.Combine(evidenceDirectory, $"direct-{scenario.Name}-{Guid.NewGuid():N}.sentinel");
+                var readHost = scenario.Secure
+                    ? $"Read-Host -AsSecureString '{scenario.Prompt}'"
+                    : $"Read-Host '{scenario.Prompt}'";
+                var script = $"Write-Output '{scenario.Before}'; $null = {readHost}; Write-Output '{scenario.After}'; [IO.File]::WriteAllText('{sentinelPath.Replace("'", "''")}', 'continued')";
+                var command = service.ExecuteConsoleCommandAsync(script, record => output.Enqueue(record.Text));
+                await WaitForAsync(output, scenario.Before, TimeSpan.FromSeconds(10));
+                await WaitForAsync(output, scenario.Prompt, TimeSpan.FromSeconds(10));
+
+                await service.WriteRawInputAsync("\u0003").WaitAsync(TimeSpan.FromSeconds(10));
+                var result = await command.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.True(result.Outcome is LiveConsoleCommandOutcome.Interrupted or LiveConsoleCommandOutcome.PromptObserved,
+                    $"Direct {scenario.Name} Read-Host did not return to a prompt: {result.Outcome}.");
+                Assert.DoesNotContain(output, text => text.Contains(scenario.After, StringComparison.Ordinal));
+                Assert.False(File.Exists(sentinelPath), $"Statements after direct {scenario.Name} Read-Host continued.");
+                Assert.True(service.IsSessionRunning && service.ProcessId == processId && service.CurrentSessionGeneration == terminalGeneration,
+                    $"The authoritative PSES session changed during direct {scenario.Name} Read-Host cancellation.");
+
+                var followupMarker = "PS7SD_DIRECT_FOLLOWUP_" + Guid.NewGuid().ToString("N");
+                var followup = await service.ExecuteConsoleCommandAsync($"Write-Output '{followupMarker}'", record => output.Enqueue(record.Text))
+                    .WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.Equal(LiveConsoleCommandOutcome.PromptObserved, followup.Outcome);
+                await WaitForAsync(output, followupMarker, TimeSpan.FromSeconds(10));
+                Assert.True(service.IsSessionRunning && service.ProcessId == processId && service.CurrentSessionGeneration == terminalGeneration);
+            }
+
+            foreach (var scenario in cases)
+            {
+                var promptMarker = "PS7SD_EMPTY_" + scenario.Name.ToUpperInvariant() + "_PROMPT";
+                var resultMarker = "PS7SD_EMPTY_" + scenario.Name.ToUpperInvariant() + "_LENGTH";
+                var readHost = scenario.Secure
+                    ? $"Read-Host -AsSecureString '{promptMarker}'"
+                    : $"Read-Host '{promptMarker}'";
+                var command = service.ExecuteConsoleCommandAsync(
+                    $"$answer = {readHost}; Write-Output '{resultMarker}=' + $answer.Length",
+                    record => output.Enqueue(record.Text));
+                await WaitForAsync(output, promptMarker, TimeSpan.FromSeconds(10));
+
+                await service.WriteRawInputAsync("\r").WaitAsync(TimeSpan.FromSeconds(10));
+                var result = await command.WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.Equal(LiveConsoleCommandOutcome.PromptObserved, result.Outcome);
+                await WaitForAsync(output, resultMarker + "=0", TimeSpan.FromSeconds(10));
+                Assert.True(service.IsSessionRunning && service.ProcessId == processId && service.CurrentSessionGeneration == terminalGeneration,
+                    $"Intentional empty {scenario.Name} input changed the authoritative PSES session.");
+            }
+        }
+        finally
+        {
+            await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        }
+    }
+
     [Fact]
     public Task ActiveRunFileInterruptFlushesNativeEtxToCapturedTransport() => AssertActiveRequestFlushesEtxAsync();
 
@@ -133,6 +216,93 @@ public sealed class PsesStructuredExecutionInterruptTests
         Assert.Equal(new byte[] { 3 }, await fixture.ReadInputAsync());
     }
 
+    [Fact]
+    public async Task KeyboardCtrlCFlushesCapturedBridgeCancellationBeforeNativeEtx()
+    {
+        using var fixture = new InterruptFixture();
+        var pipeName = "ps7sd-interrupt-test-" + Guid.NewGuid().ToString("N");
+        const string secret = "task-local-test-secret";
+        const string bridgeGeneration = "interrupt-test-generation";
+        var hostInstanceId = Guid.NewGuid();
+        var runspaceInstanceId = Guid.NewGuid();
+        await using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var accept = server.WaitForConnectionAsync();
+        var connect = PsesEditorExecutionBridgeClient.ConnectAsync(
+            pipeName, secret, fixture.ProcessId, bridgeGeneration, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        await accept.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var reader = new StreamReader(server, new UTF8Encoding(false), false, 4096, leaveOpen: true);
+        using var writer = new StreamWriter(server, new UTF8Encoding(false), 4096, leaveOpen: true)
+        { AutoFlush = true, NewLine = "\n" };
+        using (var authentication = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!))
+            Assert.Equal(secret, authentication.RootElement.GetProperty("Token").GetString());
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            Operation = "ready",
+            Status = "Authenticated",
+            ProtocolVersion = 1,
+            ProcessId = fixture.ProcessId,
+            Generation = bridgeGeneration,
+            HostInstanceId = hostInstanceId,
+            RunspaceInstanceId = runspaceInstanceId
+        }));
+
+        await using var bridge = await connect;
+        var execution = bridge.ExecuteAsync(fixture.RequestId, fixture.TerminalGeneration,
+            "Write-Output 'pending'", scriptScope: true, CancellationToken.None);
+        using (var executeRequest = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!))
+            Assert.Equal(fixture.RequestId.ToString("N"), executeRequest.RootElement.GetProperty("RequestId").GetString());
+        fixture.SetBridgeClient(bridge);
+
+        var inputGate = (SemaphoreSlim)fixture.GetField("_terminalInputGate")!;
+        await inputGate.WaitAsync();
+        try
+        {
+            var nativeInterrupt = fixture.WriteNativeCtrlCAsync();
+            using var cancellation = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
+            var cancellationRoot = cancellation.RootElement;
+            Assert.Equal("cancel", cancellationRoot.GetProperty("Operation").GetString());
+            Assert.Equal(fixture.RequestId.ToString("N"), cancellationRoot.GetProperty("RequestId").GetString());
+            Assert.Empty(await fixture.ReadInputAsync());
+
+            inputGate.Release();
+            await nativeInterrupt.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new byte[] { 3 }, await fixture.ReadInputAsync());
+        }
+        finally
+        {
+            if (inputGate.CurrentCount == 0) inputGate.Release();
+        }
+
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            Operation = "cancelAcknowledged",
+            RequestId = fixture.RequestId.ToString("N"),
+            ProcessId = fixture.ProcessId,
+            Generation = bridgeGeneration,
+            HostInstanceId = hostInstanceId,
+            RunspaceInstanceId = runspaceInstanceId,
+            SessionGeneration = (long)fixture.TerminalGeneration,
+            ProtocolVersion = 1,
+            Status = "CancellationRequested"
+        }));
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            Operation = "complete",
+            RequestId = fixture.RequestId.ToString("N"),
+            ProcessId = fixture.ProcessId,
+            Generation = bridgeGeneration,
+            HostInstanceId = hostInstanceId,
+            RunspaceInstanceId = runspaceInstanceId,
+            SessionGeneration = (long)fixture.TerminalGeneration,
+            ProtocolVersion = 1,
+            Status = "Cancelled"
+        }));
+        Assert.Equal(BridgeExecutionStatus.Cancelled, (await execution.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+    }
+
     private static async Task AssertActiveRequestFlushesEtxAsync()
     {
         using var fixture = new InterruptFixture();
@@ -157,6 +327,36 @@ public sealed class PsesStructuredExecutionInterruptTests
 
         Assert.False(sent);
         Assert.Empty(await fixture.ReadInputAsync());
+    }
+
+    [Fact]
+    public async Task CancelledInputGateAcquisitionReleasesInterruptReservationExactlyOnce()
+    {
+        using var fixture = new InterruptFixture();
+        var inputGate = (SemaphoreSlim)fixture.GetField("_terminalInputGate")!;
+        await inputGate.WaitAsync();
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => fixture.WriteNativeCtrlCAsync(cancellation.Token));
+
+            Assert.Null(fixture.GetField("_structuredInterruptReservationRequestId"));
+            Assert.Equal(0, inputGate.CurrentCount);
+        }
+        finally
+        {
+            if (inputGate.CurrentCount == 0)
+                inputGate.Release();
+        }
+
+        await fixture.WriteNativeCtrlCAsync();
+
+        Assert.Equal(new byte[] { 3 }, await fixture.ReadInputAsync());
+        Assert.Null(fixture.GetField("_structuredInterruptReservationRequestId"));
+        Assert.Equal(1, inputGate.CurrentCount);
     }
 
     [Fact]
@@ -374,6 +574,8 @@ public sealed class PsesStructuredExecutionInterruptTests
         public void SetField(string name, object? value) => typeof(PsesOwnedInteractiveSessionService)
             .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(Service, value);
 
+        public void SetBridgeClient(PsesEditorExecutionBridgeClient bridgeClient) => SetField("_editorBridgeClient", bridgeClient);
+
         public async Task<byte[]> ReadInputAsync()
         {
             await Input.FlushAsync();
@@ -383,10 +585,10 @@ public sealed class PsesStructuredExecutionInterruptTests
             return bytes;
         }
 
-        public Task WriteNativeCtrlCAsync()
+        public Task WriteNativeCtrlCAsync(CancellationToken cancellationToken = default)
         {
             var write = typeof(PsesOwnedInteractiveSessionService).GetMethod("WriteInputCoreAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            return (Task)write.Invoke(Service, ["\u0003", CancellationToken.None, _conPty, TerminalGeneration, null, null, null, null])!;
+            return (Task)write.Invoke(Service, ["\u0003", cancellationToken, _conPty, TerminalGeneration, null, null, null])!;
         }
 
         public void Dispose()

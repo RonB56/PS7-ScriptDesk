@@ -9370,6 +9370,14 @@ namespace PS7ScriptDesk.Shell
             var hasSession = _debugSession is not null && sessionState != DebugSessionState.Stopped;
             var isPaused = hasSession && sessionState == DebugSessionState.Paused;
             var canExecuteControl = isPaused && CanExecuteDebugExecutionControl();
+
+            // Keep the ViewModel in sync before evaluating Start Debug because
+            // its RunCommand admission check depends on IsDebugSessionActive.
+            if (ViewModel is not null)
+            {
+                ViewModel.IsDebugSessionActive = hasSession;
+            }
+
             var canStart = !hasSession && CanStartDebugSession();
 
             if (paused != isPaused)
@@ -9388,15 +9396,7 @@ namespace PS7ScriptDesk.Shell
                     });
             }
 
-            DebugToggleButton.IsEnabled   = canStart || hasSession;
-            CommandManager.InvalidateRequerySuggested();
-
-            // Keep the ViewModel in sync so CanRunScript() can block the Run button
-            // while a debug session is active.
-            if (ViewModel is not null)
-            {
-                ViewModel.IsDebugSessionActive = hasSession;
-            }
+            RefreshDebugToolbarAvailability();
 
             UpdateTerminalInteractionRoutingContext();
 
@@ -9423,6 +9423,33 @@ namespace PS7ScriptDesk.Shell
                         ["stopCanExecute"] = hasSession
                     });
             }
+        }
+
+        private void RefreshDebugToolbarAvailability()
+        {
+            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished ||
+                _windowCloseRequested || _allowWindowClose || DebugToggleButton is null)
+            {
+                return;
+            }
+
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.BeginInvoke(
+                    new Action(RefreshDebugToolbarAvailability));
+                return;
+            }
+
+            var debugSession = _debugSession;
+
+            var canStop = debugSession is not null &&
+                debugSession.CurrentState != DebugSessionState.Stopped;
+
+            var canStart = !canStop && CanStartDebugSession();
+
+            DebugToggleButton.IsEnabled = canStart || canStop;
+
+            CommandManager.InvalidateRequerySuggested();
         }
 
         private void SetDebugControlsEnabled(bool paused)
@@ -9825,6 +9852,7 @@ namespace PS7ScriptDesk.Shell
                 {
                     debugSession.Dispose();
                 }
+
             }
 
             var runtimeExecutionLease = Interlocked.Exchange(ref _debugRuntimeExecutionLease, null);
@@ -9867,6 +9895,8 @@ namespace PS7ScriptDesk.Shell
                     ["contentOmitted"] = true
                 });
             }
+
+            RefreshDebugToolbarAvailability();
 
             var debugLaunchEchoRegistration = Interlocked.Exchange(ref _debugLaunchEchoRegistration, null);
             if (debugLaunchEchoRegistration is not null)
@@ -10547,6 +10577,13 @@ namespace PS7ScriptDesk.Shell
 
         private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName ==
+                nameof(MainWindowViewModel.IsRunAvailable))
+            {
+                RefreshDebugToolbarAvailability();
+                return;
+            }
+
             if (e.PropertyName == nameof(MainWindowViewModel.EffectiveRuntimeItem))
                 UpdateDistinctCommandBuilderAvailability();
             if (e.PropertyName == nameof(MainWindowViewModel.IsConsoleInputActive))

@@ -26,7 +26,7 @@
     <Content Include="Dependencies\PSScriptAnalyzer\1.25.0\**\*"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\..\PS7ScriptDesk-PSES-Bridge\runtime\**\*"
+    <Content Include="Dependencies\PSES\4.7.0\**\*"
              Link="PSES\%(RecursiveDir)%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />

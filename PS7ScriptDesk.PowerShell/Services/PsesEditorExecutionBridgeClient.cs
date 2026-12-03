@@ -223,6 +223,19 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
         return Task.FromResult(false);
     }
 
+    public Task<bool> FlushCancellationDispatchAsync(Guid requestId)
+    {
+        var identity = Volatile.Read(ref _activeRequest);
+        if (identity is not null &&
+            identity.RequestId == requestId.ToString("N") &&
+            ReferenceEquals(identity, Volatile.Read(ref _activeRequest)))
+        {
+            return StartCancellationDispatch(identity);
+        }
+
+        return Task.FromResult(false);
+    }
+
     private async Task WriteMessageAsync(BridgeMessage message, CancellationToken cancellationToken)
     {
         var json = JsonSerializer.Serialize(message);
@@ -267,7 +280,7 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
         if (requestSettled)
         {
             _reader.Dispose();
-            _writer.Dispose();
+            try { _writer.Dispose(); } catch (IOException) { } catch (ObjectDisposedException) { }
             _lifetime.Dispose();
         }
     }

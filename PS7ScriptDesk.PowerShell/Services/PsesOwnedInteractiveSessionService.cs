@@ -1971,7 +1971,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             }
             if (bridgeClient is not null)
             {
-                var cancellationDispatched = await bridgeClient.FlushActiveCancellationDispatchAsync().ConfigureAwait(false);
+                var cancellationDispatched = await bridgeClient.FlushCancellationDispatchAsync(requestId).ConfigureAwait(false);
                 DeveloperDiagnostics.LogInfo("PSESBridge", "Request-correlated broker cancellation dispatch completed before native ETX.",
                     new Dictionary<string, object?>
                     {
@@ -3140,8 +3140,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     }
 
     private async Task WriteInputCoreAsync(string data, CancellationToken cancellationToken, ConPtyProcess? expectedConPty = null, int? expectedGeneration = null,
-        Guid? expectedStructuredRequestId = null, Guid? expectedRuntimeSessionId = null, long? expectedRuntimeGeneration = null,
-        Action? onInterruptWriteAccepted = null)
+        Guid? expectedStructuredRequestId = null, Guid? expectedRuntimeSessionId = null, long? expectedRuntimeGeneration = null)
     {
         // Capture the transport boundary for an actual ETX write. This is diagnostic
         // only; neither admission nor the ConPTY write waits on the trace channel.
@@ -3204,20 +3203,48 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             });
             return;
         }
-        var bytes = Encoding.UTF8.GetBytes(data);
-        await _terminalInputGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        var interruptGateAcquiredAt = traceInterrupt ? Stopwatch.GetTimestamp() : 0;
+
+        var terminalInputGateAcquired = false;
         InputOutputProbe? inputProbe = null;
+        byte[] bytes = Array.Empty<byte>();
         try
         {
+            if (correlatedInterruptRequestId is { } capturedRequestId)
+            {
+                PsesEditorExecutionBridgeClient? bridgeClient;
+                lock (_syncRoot)
+                    bridgeClient = _editorBridgeClient;
+
+                var cancellationDispatched = bridgeClient is not null &&
+                    await bridgeClient.FlushCancellationDispatchAsync(capturedRequestId).ConfigureAwait(false);
+                DeveloperDiagnostics.LogInfo("PSESBridge", "Keyboard Ctrl+C cancellation dispatch was flushed for its captured structured request before native ETX.",
+                    new Dictionary<string, object?>
+                    {
+                        ["requestId"] = capturedRequestId,
+                        ["runtimeSessionId"] = runtimeSessionIdentity,
+                        ["runtimeGeneration"] = runtimeGeneration,
+                        ["terminalGeneration"] = generation,
+                        ["processId"] = conPty.ProcessId,
+                        ["brokerCancellationFlushed"] = cancellationDispatched,
+                        ["contentOmitted"] = true
+                    });
+            }
+
+            bytes = Encoding.UTF8.GetBytes(data);
+            await _terminalInputGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            terminalInputGateAcquired = true;
+            var interruptGateAcquiredAt = traceInterrupt ? Stopwatch.GetTimestamp() : 0;
             lock (_syncRoot)
             {
                 if (!ReferenceEquals(_conPty, conPty) || generation != _generation || _shutdownRequested || _sessionFaulted || conPty.HasExited)
                     throw new InvalidOperationException("The authoritative PSES session changed while the input write was waiting for admission.");
                 if (correlatedInterruptRequestId is { } requestId &&
-                    (_activeStructuredRequestId != requestId || !_activeStructuredRequestDispatched ||
+                    (_activeStructuredRequestId != requestId ||
+                     _structuredInterruptReservationRequestId != requestId ||
+                     !_activeStructuredRequestDispatched ||
                      _activeStructuredRequestCompletionObserved || _runtimeSessionIdentity != runtimeSessionIdentity ||
-                     _runtimeGeneration != runtimeGeneration || HasActiveDebuggerOwnershipLocked()))
+                     _runtimeGeneration != runtimeGeneration || _generation != generation ||
+                     conPty.ProcessId != ProcessId || HasActiveDebuggerOwnershipLocked()))
                     throw new InvalidOperationException("The structured request changed while native Ctrl+C was waiting for input admission.");
                 if (expectedStructuredRequestId is { } expectedRequestId &&
                     (_activeStructuredRequestId != expectedRequestId ||
@@ -3255,16 +3282,6 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 });
             var interruptWriteStartedAt = traceInterrupt ? Stopwatch.GetTimestamp() : 0;
             await conPty.Input.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
-            if (isInterruptSignal && expectedStructuredRequestId.HasValue)
-            {
-                try { onInterruptWriteAccepted?.Invoke(); }
-                catch (Exception cancellationException)
-                {
-                    DeveloperDiagnostics.LogException("PSESBridge", cancellationException,
-                        "Request-correlated broker cancellation callback failed after native ETX write acceptance.",
-                        new Dictionary<string, object?> { ["requestId"] = expectedStructuredRequestId, ["nativeSignalWriteAccepted"] = true, ["contentOmitted"] = true });
-                }
-            }
             await conPty.Input.FlushAsync(cancellationToken).ConfigureAwait(false);
             if (traceInterrupt)
             {
@@ -3306,7 +3323,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             DeveloperDiagnostics.LogException(
                 "Phase2CProof",
                 ex,
-                "PSES-owned ConPTY write or flush failed.",
+                "PSES-owned input dispatch, admission, write or flush failed.",
                 new Dictionary<string, object?>
                 {
                     ["characterCount"] = data.Length,
@@ -3319,18 +3336,25 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         }
         finally
         {
-            _terminalInputGate.Release();
-            if (correlatedInterruptRequestId is { } requestId && correlatedInterruptSettled is not null)
+            try
             {
-                lock (_syncRoot)
+                if (terminalInputGateAcquired)
+                    _terminalInputGate.Release();
+            }
+            finally
+            {
+                if (correlatedInterruptRequestId is { } requestId && correlatedInterruptSettled is not null)
                 {
-                    if (_structuredInterruptReservationRequestId == requestId)
+                    lock (_syncRoot)
                     {
-                        _structuredInterruptReservationRequestId = null;
-                        _structuredInterruptReservationSettled = null;
+                        if (_structuredInterruptReservationRequestId == requestId)
+                        {
+                            _structuredInterruptReservationRequestId = null;
+                            _structuredInterruptReservationSettled = null;
+                        }
                     }
+                    correlatedInterruptSettled.TrySetResult();
                 }
-                correlatedInterruptSettled.TrySetResult();
             }
         }
     }
@@ -3658,7 +3682,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     private static void ValidateEditorBridgeRuntime(string root)
     {
         if (!PsesEditorBridgeRuntimeContract.TryValidate(root, out var identity))
-            throw new InvalidOperationException("The selected PSES runtime does not match the private PSES 4.4.0 bridge protocol and assembly hash contract.");
+            throw new InvalidOperationException("The selected PSES runtime does not match the private PSES bridge runtime contract and assembly hash contract.");
         DeveloperDiagnostics.LogInfo("PSESBridge", "PRIVATE_RUNTIME_IDENTITY_VERIFIED.", new Dictionary<string, object?>
         {
             ["identity"] = identity

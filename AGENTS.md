@@ -1,10 +1,45 @@
 # PS7 ScriptDesk — Codex Repository Instructions
 
+## 0. Mandatory assignment control — read first
+
+**No substitution. No assumed completion. No alternate workspace.** These gates apply to every assignment, including resumed sessions. They supplement, not relax, the filesystem, approval, safety, architecture and verification rules below. The current explicit owner-approved assignment governs scope; historical reports, prior prompts and session defaults do not authorize new work. If instructions conflict, stop the affected work and report the conflict.
+
+### Gate A — prove the workspace before work
+
+For tracked assignments, execute the preflight in Section 2 and record the observed results in the task-local `PROGRESS.md` before any investigation beyond preflight, production edit, build or test. For a preflight-only assignment, stop after this gate and return evidence; do not start the underlying engineering task.
+
+- Use an explicit command working directory under `C:\Users\rbarn\source\repos\PowerShellStudio` on **every** development command. Resolve the physical root and inspect reparse-point targets for the relevant paths. Confirm the actual command working directory, not merely a proposed path or a session label.
+- Verify the root `AGENTS.md` actually read, the solution, the applicable authoritative SOW and the required DevelopmentTools files using their resolved paths. Record SHA-256 of the instructions, solution and applicable SOW; record actual SOW header/ledger revision and required checkpoint. If the task specifies source anchors, verify those files and symbols in this root, not in a review archive or a historical copy.
+- Verify authorized evidence-directory creation and write access using a small task-local file. Never probe write access outside the authorized boundary. Record actual evidence path. A failed prerequisite is BLOCKED; do not proceed against a different tree or create replacement documentation.
+- Revalidate identity after changing execution context, resuming a session or encountering inconsistent source/runtime evidence. If preflight cannot run, report the exact failed command, path and error in the response rather than inventing a local report.
+
+### Gate B — establish the assignment contract
+
+Before executing a tracked assignment, record its ID, mode, objective, explicit authorized modifications, mandatory procedure, required runtime/source identity, mandatory deliverables, acceptance criteria and stop conditions in `PROGRESS.md`. Keep this concise. Identify which checks depend on earlier gates. For ordinary small tasks, apply the same checks proportionately without mandatory report creation.
+
+- ChatGPT owns independent root-cause analysis, architectural decisions and approved correction design; the owner authorizes scope and acceptance. Codex executes authorized implementation, bounded verification and explicitly assigned evidence collection. Do not reinterpret an approved correction as a different issue, or declare it already implemented unless every specified source condition is demonstrated in the authoritative tree.
+- Never substitute a different runtime, source tree, harness, procedure, test, implementation or deliverable for an explicitly required one without owner authorization. Existing reusable tools are preferred only when they actually satisfy the requested observation and execution path. A surrogate may be reported as supplemental evidence, never as fulfillment of the mandatory check.
+- Diagnostic-only authorization permits only the explicitly specified isolated diagnostic work and evidence/SOW updates. No permanent production changes, patch updates, runtime replacement or unrelated repairs. If a required observation cannot be obtained, report the exact missing observation and blocker rather than replacing it with another convenient test.
+
+### Gate C — prove identity before dependent verification
+
+When an assignment depends on a specific runtime or build, verify the identity at the actual execution boundary before interpreting test results. Record the relevant resolved paths, version, hashes, build configuration and runtime selection evidence. Distinguish maintained source, reconstructed source, retained candidate, staged dependencies, build output, package contents and loaded runtime; none automatically establishes another. A version label alone is not source-to-binary provenance.
+
+If the required runtime/source identity differs or cannot be verified, stop dependent tests and report BLOCKED. Continue only independent, explicitly authorized work that cannot conceal or alter the discrepancy. Do not repair staging, regenerate candidates or overwrite runtime files unless expressly authorized. Do not claim installed-application or GUI verification from a service harness.
+
+### Gate D — evidence-based completion
+
+Before final delivery, reconcile every mandatory criterion against actual evidence. Use a concise matrix with criterion, status (PASS / FAIL / BLOCKED / NOT RUN / explicitly WAIVED by owner), and exact evidence path or reason. Distinguish observed behavior from inference and report the actual procedure performed. A build, report, acknowledgment, successful surrogate test or version string does not prove an unrelated acceptance criterion.
+
+An assignment is COMPLETE only when all mandatory criteria are satisfied or explicitly waived by the owner. Otherwise report FAIL, BLOCKED or PARTIAL as appropriate, identify the outstanding requirements, and stop at the authorized boundary. Do not advance a dependent stage, mark a defect resolved, or update the SOW to accepted based on incomplete evidence. Owner UAT is accepted only on actual owner confirmation.
+
+For required archives, finish all content first, verify contents and resolved destinations, then calculate archive hashes into the separate external `ARCHIVE_SHA256.txt`. Never embed an archive's own final hash in that archive or alter it after hashing. Verify SOW header and ledger agree after authorized updates. No new governance framework, helper project or repeated report set is required; use the existing task evidence and runners.
+
 ## 1. Product and scope
 
 This repository builds **PS7 ScriptDesk** (`PS7ScriptDesk` internally), a Windows 11 WPF application for editing, running, and debugging PowerShell 7.x scripts. It uses .NET 10; inspect the relevant `.csproj` for the exact target framework. Preserve the current layered architecture, packaging model, public contracts, and major dependencies unless the owner explicitly authorizes a change.
 
-**Operating principle:** inspect the current source and relevant call paths, then make the smallest *complete* change that meets the requested outcome. Current source and verified task evidence take precedence over historical reports or assumptions. Missing documentation is not a blocker: do not repeatedly search for it or invent replacements.
+**Operating principle:** inspect the current source and relevant call paths, then make the smallest *complete* change that meets the requested outcome. Current source and verified task evidence take precedence over historical reports or assumptions. Missing optional documentation is not a blocker: do not repeatedly search for it or invent replacements. Missing mandatory instructions, required source, authoritative checkpoints, or verification prerequisites are blockers.
 
 ## 2. Ownership, safety, and repository boundaries
 
@@ -15,7 +50,7 @@ This repository builds **PS7 ScriptDesk** (`PS7ScriptDesk` internally), a Window
 - Do not modify generated outputs, caches, third-party code, or package artifacts unless explicitly required and justified.
 - Before editing a file, inspect its current contents and the directly affected entry points. Report material uncertainty instead of guessing.
 - Never expose secrets or user script contents in reports, diagnostics, test artifacts, or public exports.
-- If an unrelated pre-existing failure is encountered, record it accurately and continue only where safe.
+- If an unrelated pre-existing failure is encountered, record it accurately and continue only independent, authorized work where safe; never bypass a mandatory gate.
 
 ### Mandatory filesystem containment
 
@@ -27,6 +62,16 @@ This repository builds **PS7 ScriptDesk** (`PS7ScriptDesk` internally), a Window
 - Distinguish agent-directed writes from automatically provisioned Codex application/session infrastructure. Use supported workspace settings to keep task work inside the repository. If the application requires external writable session storage that cannot be controlled through supported settings, report that limitation and any resulting access-denied events; do not retry blocked writes or attempt to circumvent the restriction.
 - Do not change Microsoft Defender, Controlled Folder Access, antivirus exclusions, filesystem permissions, ownership or Windows security settings to obtain access. Report any required exception for the owner's decision.
 - These restrictions apply equally to normal sandboxed commands and approved outside-sandbox execution. Approval to execute outside the sandbox is not authorization to write outside the repository. Stop the affected operation if the required filesystem boundary cannot be respected.
+
+#### Mandatory workspace preflight and output routing
+
+- Before any assignment work, read the applicable repository instructions, resolve the repository root `C:\Users\rbarn\source\repos\PowerShellStudio`, and validate the task authorization and applicable authoritative SOW revision. Subordinate instructions and session defaults must not weaken these containment requirements; report conflicts before proceeding.
+- The **exclusive assignment evidence and deliverable root** is `C:\Users\rbarn\source\repos\PowerShellStudio\docs\LocalOnly_NotForGitHub\Codex_Work`. Verify that it exists and is writable; create one unique task directory named `<TASK-ID>_<yyyyMMdd_HHmmss>` beneath it (or resume the explicitly identified existing directory for the same assignment). Resolve its physical absolute path and verify that it remains beneath the authorized root, including any reparse points.
+- Every PS7 ScriptDesk Codex assignment prompt must explicitly state the absolute authorized evidence root `C:\Users\rbarn\source\repos\PowerShellStudio\docs\LocalOnly_NotForGitHub\Codex_Work`; keep every assignment artifact inside a dedicated task subdirectory there.
+- Use that absolute task directory for every agent-directed scratch file, experimental fixture, report, log, backup, review archive, and final deliverable. Set supported output and task-local temporary storage options accordingly. Create `PROGRESS.md` there for tracked engineering assignments. Do not use a session-provided `outputs` directory as an alternative or create convenience copies there.
+- In particular, `C:\Users\rbarn\Documents\Codex` and all its descendants are prohibited destinations for assignment work products, even if the Codex application advertises them as its default artifact/output location. Automatically provisioned session infrastructure is not authorization to write deliverables there.
+- If repository access or the authorized evidence location is unavailable, stop the affected work and report the exact path, error and required owner action. Never silently redirect, bypass the sandbox, or request broader permissions merely to use an alternate output location.
+- These rules preserve the existing explicit authorization requirements for external writes, including tool-managed caches and runtime storage, and the normal authorized locations for production source and ordinary build outputs. They do not grant new external write permissions.
 
 ## 3. Task modes and authority
 
@@ -94,12 +139,15 @@ Keep verification bounded and forward-only: do not automatically retry a failed 
 
 For the verified production integration filter `FullyQualifiedName~AzPsesDapProductionIntegrationTests`, Codex should directly request its supported `functions.exec_command` approval path with `sandbox_permissions="require_escalated"` whenever the test is required; do not first reproduce the known sandbox named-pipe access failure. Additional production integration test filters may be added to this approved procedure only after explicit task-specific authorization and successful verification in the approved execution context; document each verified addition in this section and the DevelopmentTools README. Until then, do not assume this exception applies to other filters. The required execution context is the same signed-in standard user outside the Codex sandbox at the normal Medium mandatory integrity level; do not request administrator elevation or switch accounts. Supply a task-specific justification, use the existing DevelopmentTools test runner and Release x64 production PSES bundle, and stop if approval is denied or the single approved run fails. Preserve the test result, counters, TRX, runner logs and production-integration JSON in the task evidence folder. This exception does not change the ordinary sandboxed procedure for builds, unit tests or metrics. See `docs\LocalOnly_NotForGitHub\DevelopmentTools\README.md` for the invocation and acceptance details.
 
+**IFAA-PSES-01B verified addition (2026-12-02):** `FullyQualifiedName~B2PsesCanonicalDebuggerTests` passed 1/1 against the isolated customized 4.7.0 candidate through the installed DevelopmentTools runner at normal signed-in user integrity with task-local temporary storage. Its named-pipe run may use the same approval path for explicitly authorized PSES integration work, with `PS7SD_B1_PSES_ROOT` set to the intended module root and evidence retained in the task directory. This verification does not extend the exception to other filters or claim production staging/package acceptance.
+
 For the DEV-ENV-BUILD-03 result schema, inspect `result.json` and its `Classification`, `ExitCode`, and `CallerExitCode` alongside the captured logs. `Prepared`, `Running`, and `Terminating` are interim states, not PASS or FAIL. If the command interface yields before completion, wait on that invocation and inspect the same evidence directory; do not infer a failed build from an initially empty binary log. See `DevelopmentTools\README.md` for failure and timeout interpretation.
 
 1. Review changed files for accidental edits; build the smallest appropriate affected target. Use a solution-wide build only when warranted.
 2. Run focused tests relevant to the change. Prefer existing **bounded production-service acceptance runners** for console/session behavior; avoid unnecessary new harnesses and duplicate suites.
 3. For VSTest/testhost or MSBuild infrastructure stalls, record the exact failure, perform **at most one** targeted diagnostic if justified, then stop that route and report the blocker. Do not repeatedly retry, weaken tests, or present a workaround as a platform repair.
 4. Re-run only the failing or directly affected checks after a concrete fix; reserve broad regression for requested or high-risk changes.
+A focused rerun is permitted after an explicitly authorized correction to a demonstrated implementation or test-environment failure, limited to the affected check. Repeated unchanged execution, unrestricted retries, and speculative diagnostic loops remain prohibited. This standing clarification does not grant assignment-specific approval for any verification run.
 5. State precise coverage: source inspection, compilation, synthetic/unit test, live production-service test, and **owner-operated WPF GUI UAT are different levels**. Do not claim GUI acceptance from service-level results or use GUI automation.
 6. Check newly introduced warnings and state which acceptance criteria passed, failed, or remain unverified. A successful build alone does not prove runtime behavior.
 
@@ -120,10 +168,18 @@ For interactive terminal changes, check Run/Interrupt restoration **without an e
 - Update documentation only when the change affects documented architecture, build/release, diagnostics, workflows, or developer instructions. Do not create missing historical documents as placeholders.
 - **Never place task reports, logs, temporary test sessions, captures, or evidence in the repository root.** Put task-local artifacts in one unique subfolder under:
 
-  `C:\Users\rbarn\source\repos\PowerShellStudio\docs\LocalOnly_NotForGitHub\Codex_Work\<TASK-ID>`
+  `C:\Users\rbarn\source\repos\PowerShellStudio\docs\LocalOnly_NotForGitHub\Codex_Work\<TASK-ID>_<yyyyMMdd_HHmmss>`
 
 - Keep production changes and checked-in tests within their normal project directories. Keep user data, private logs, secrets, and large evidence out of public source exports.
 - Generate only evidence needed to substantiate the task. A brief ordinary fix requires a concise final response, **not** a mandatory report file. For architecture migrations, investigations, regressions, or tasks requesting evidence, prefer one consolidated `FINAL_REPORT.md` in the private task folder, plus only indispensable raw outputs.
+
+### Mandatory SOW snapshots and deliverable validation
+
+- The authoritative IFAA SOW is `C:\Users\rbarn\source\repos\PowerShellStudio\docs\LocalOnly_NotForGitHub\PS7ScriptDesk_IFAA_SOW.md`. Use the separately designated authoritative EXPORT SOW for export assignments; do not overwrite or merge the two workstreams.
+- For every assignment authorized to modify a SOW, preserve the exact original bytes as `SOW_BEFORE.md` before the first edit and the final bytes as `SOW_AFTER.md` after the last edit, in the assignment evidence directory. Record both SHA-256 hashes, starting and ending revision numbers, and the reason for the revision. Include both snapshots in `FINAL_REPORT.zip`; never overwrite historical snapshots. If an assignment has already begun and the original snapshot is missing, report that limitation rather than fabricate it.
+- Before reporting completion, verify that every required deliverable exists at its resolved absolute path within the authorized assignment directory, that archives contain the intended current assignment evidence, and that file and archive hashes match the reported values. Correct internal report references to the authoritative paths.
+- When review archives are required, place `FINAL_REPORT.zip`, `SOURCE_REVIEW.zip` and `ARCHIVE_SHA256.txt` in the same authorized assignment directory. Provide their exact absolute paths in the final response. Never export them to session-default output folders for presentation.
+- Report any unauthorized writes or routing deviations, including the actual affected paths. Recover misplaced deliverables into the authorized directory and verify integrity when authorized; do not delete external originals without explicit owner approval. Do not report administrative completion until required evidence is correctly located and verified. This does not require unnecessary archives for ordinary fixes that do not request them.
 
 ## 9. Efficient execution and final response
 
@@ -181,7 +237,7 @@ For every substantial feature assignment, report central-file physical and nonbl
 
 Before implementing a substantial feature:
 
-1. Codex performs bounded, read-only source and dependency investigation.
+1. Codex performs bounded, read-only source and dependency investigation only as explicitly assigned, supplying evidence ChatGPT cannot directly obtain.
 2. Codex supplies existing contracts, integration points, and relevant evidence.
 3. ChatGPT determines the implementation design and approved boundaries.
 4. Codex implements only the authorized design and completes focused verification and complexity comparison.
@@ -194,7 +250,7 @@ If the proposed implementation cannot satisfy these modularity requirements, sto
 ## 11. Repository hygiene and local-only development material
 
 - Keep temporary development folders, generated compiler/build outputs, and unnecessary historical source copies out of repository-root and public production-source locations. Do not add unauthorized root files or directories.
-- Keep all Codex task evidence under `docs\LocalOnly_NotForGitHub\Codex_Work\<TASK-ID>`. Use approved ignored locations for temporary engineering work; preserve useful historical evidence under `docs\LocalOnly_NotForGitHub\RepositoryArchive\` with original relative paths when relocation is needed.
+- Keep all Codex task evidence under `docs\LocalOnly_NotForGitHub\Codex_Work\<TASK-ID>_<yyyyMMdd_HHmmss>`. Use approved ignored locations for temporary engineering work; preserve useful historical evidence under `docs\LocalOnly_NotForGitHub\RepositoryArchive\` with original relative paths when relocation is needed.
 - Before relocating or removing any path, verify current build, runtime, packaging, test, documentation, and tool dependencies. Preserve legitimate source, required runtime staging, private packages, application resources, licenses, and accepted feature content.
 - Do not alter `.gitignore` without owner authorization. Codex performs no Git operations; the owner controls Git and index cleanup.
 - Keep development components cohesive, avoid unnecessary architectural bloat, and do not introduce a repository-management framework for hygiene work.
