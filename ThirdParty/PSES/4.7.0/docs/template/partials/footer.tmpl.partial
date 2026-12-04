@@ -1,0 +1,7 @@
+{{!Copyright (c) Microsoft Corporation. Licensed under the MIT License.}}
+
+<footer>
+  <div class="inner-footer">
+    <p>© Microsoft &nbsp;//&nbsp; Generated with <a href="https://github.com/dotnet/docfx">DocFX</a></p>
+    </div>
+</footer>

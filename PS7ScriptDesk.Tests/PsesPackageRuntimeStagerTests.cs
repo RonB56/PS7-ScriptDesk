@@ -88,7 +88,7 @@ public sealed class PsesPackageRuntimeStagerTests
     }
 
     [Fact]
-    public void Stage_RejectsSuperseded440RuntimeEvenWhenItsManifestMatches()
+    public void Stage_RejectsUnsupportedRuntimeVersionEvenWhenItsManifestMatches()
     {
         var fixture = Path.Combine(Path.GetTempPath(), "PsesPackageRuntimeStagerTests", Guid.NewGuid().ToString("N"));
         try
@@ -100,13 +100,13 @@ public sealed class PsesPackageRuntimeStagerTests
             var assemblyRelativePath = "PowerShellEditorServices/bin/Core/Microsoft.PowerShell.EditorServices.dll";
             var assembly = Path.Combine(core, "Microsoft.PowerShell.EditorServices.dll");
             File.WriteAllText(assembly, "superseded runtime fixture");
-            File.WriteAllText(Path.Combine(module, "PowerShellEditorServices.psd1"), "ModuleVersion = '4.4.0'");
+            File.WriteAllText(Path.Combine(module, "PowerShellEditorServices.psd1"), "ModuleVersion = '99.0.0'");
             File.WriteAllText(Path.Combine(module, "Start-EditorServices.ps1"), "# legacy startup fixture");
-            File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.protocol"), ["PSES=4.4.0", "Protocol=1"]);
+            File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.protocol"), ["PSES=99.0.0", "Protocol=1"]);
             var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(assembly)));
             File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.manifest"),
             [
-                "PSES=4.4.0", "Protocol=1", $"Assembly={assemblyRelativePath}", $"SHA256={hash}"
+                "PSES=99.0.0", "Protocol=1", $"Assembly={assemblyRelativePath}", $"SHA256={hash}"
             ]);
 
             Assert.False(PsesEditorBridgeRuntimeContract.TryValidate(source, out _));

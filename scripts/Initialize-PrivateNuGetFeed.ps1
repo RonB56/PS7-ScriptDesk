@@ -5,13 +5,21 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # USER SETTINGS
-# Keep the private workspace beside the PowerShellStudio repository. Update the
-# package identity and hash together only when staging a separately accepted version.
+# Keep the private workspace beside the PowerShellStudio repository. The Shell
+# project owns the accepted package version; update the integrity hash only when
+# the owner accepts a different package.
 $expectedPackageId = 'PS7ScriptDesk.PrivateAvalonEdit'
-$expectedVersion = '6.3.2-g3.4b2.20261109'
-$expectedSha256 = 'e99fdcbce4bf942d4d499059178987e744e2fa10712c324292b123063cc8f299'
-$expectedFileName = "$expectedPackageId.$expectedVersion.nupkg"
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$shellProjectPath = Join-Path $repositoryRoot 'PS7ScriptDesk.Shell\PS7ScriptDesk.Shell.csproj'
+[xml] $shellProject = Get-Content -Raw -LiteralPath $shellProjectPath
+$packageReferences = @($shellProject.SelectNodes("//*[local-name()='PackageReference' and @Include='$expectedPackageId']"))
+$declaredVersion = if ($packageReferences.Count -eq 1) { $packageReferences[0].GetAttribute('Version') } else { $null }
+if ($packageReferences.Count -ne 1 -or [string]::IsNullOrWhiteSpace($declaredVersion)) {
+    throw "Expected exactly one versioned $expectedPackageId PackageReference in '$shellProjectPath'."
+}
+$expectedVersion = [string] $declaredVersion
+$expectedSha256 = '87e0d97ec9c6773ee603264c187cbb4c9e10348b9d1756050b06e1db401330ca'
+$expectedFileName = "$expectedPackageId.$expectedVersion.nupkg"
 $privateWorkspaceRoot = Join-Path (Split-Path $repositoryRoot -Parent) 'PrivateAvalonEdit'
 $packagePath = Join-Path $privateWorkspaceRoot "packaging\artifacts\$expectedFileName"
 $feedPath = Join-Path $repositoryRoot '.private-nuget-feed'

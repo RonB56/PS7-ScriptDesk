@@ -63,6 +63,13 @@ This repository builds **PS7 ScriptDesk** (`PS7ScriptDesk` internally), a Window
 - Do not change Microsoft Defender, Controlled Folder Access, antivirus exclusions, filesystem permissions, ownership or Windows security settings to obtain access. Report any required exception for the owner's decision.
 - These restrictions apply equally to normal sandboxed commands and approved outside-sandbox execution. Approval to execute outside the sandbox is not authorization to write outside the repository. Stop the affected operation if the required filesystem boundary cannot be respected.
 
+### Maintained source containment and retirement
+
+- All maintained ScriptDesk and customized PSES source belongs inside this repository. The explicitly authorized external source exception is the customized private AvalonEdit repository at `C:\Users\rbarn\source\repos\PrivateAvalonEdit`; do not add another external maintained source repository without explicit owner approval.
+- After a replacement implementation is accepted and complete retirement is authorized, remove the retired implementation from project-owned maintained storage, including its source, binaries, exclusive tests and tools, compatibility paths, restoration mechanisms, and implementation recovery archives. Historical engineering records may describe completed retirements but must not preserve the retired implementation. Do not create new retired-code storage conventions.
+- ChatGPT performs architectural assessments, dependency analysis, design, and implementation planning. Codex performs authorized coding, targeted evidence collection, bounded verification, and authoritative SOW maintenance. The owner controls final GUI acceptance and GitHub baselines.
+- Preserve the existing workspace restrictions and the installed DevelopmentTools runner evidence exception. These policies do not authorize Git operations, external writes, dependency modernization, or changes to the AvalonEdit exception.
+
 #### Mandatory workspace preflight and output routing
 
 - Before any assignment work, read the applicable repository instructions, resolve the repository root `C:\Users\rbarn\source\repos\PowerShellStudio`, and validate the task authorization and applicable authoritative SOW revision. Subordinate instructions and session defaults must not weaken these containment requirements; report conflicts before proceeding.
