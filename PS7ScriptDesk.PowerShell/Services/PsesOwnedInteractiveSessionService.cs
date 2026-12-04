@@ -474,8 +474,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         await ShutdownCoreAsync(cancellationToken).ConfigureAwait(false);
 
         var root = await Task.Run(ResolvePsesRoot, cancellationToken).ConfigureAwait(false);
-        if (_editorBridgeFeatureGate.IsEnabled)
-            ValidateEditorBridgeRuntime(root);
+        ValidateEditorBridgeRuntime(root);
         var startScript = Path.Combine(root, "PowerShellEditorServices", "Start-EditorServices.ps1");
         if (!File.Exists(startScript))
             throw new FileNotFoundException("PSES Start-EditorServices.ps1 was not found.", startScript);
@@ -598,6 +597,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 throw new InvalidOperationException("PSES did not publish a language-service pipe for the console session.");
 
             languageServiceClient = new PsesLanguageServiceClient();
+            languageServiceClient.SetVerifiedPsesRuntimeContract(root);
             var languageServiceFaultHandler = new Action<Exception>(exception =>
             {
                 if (ExecutionCorrelationTelemetry.Shared.IsEnabled)
@@ -3652,7 +3652,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     private static string ResolvePsesRoot()
     {
         var configured = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT");
-        if (!string.IsNullOrWhiteSpace(configured)) return configured;
+        if (!string.IsNullOrWhiteSpace(configured)) return Path.GetFullPath(configured);
         var packagedRoot = Path.Combine(AppContext.BaseDirectory, "PSES");
         if (File.Exists(Path.Combine(packagedRoot, "PowerShellEditorServices", "Start-EditorServices.ps1")))
         {
@@ -3666,17 +3666,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 : PsesPackageRuntimeStager.Stage(packagedRoot, packageFullName,
                     PsesPackageRuntimeStager.ResolveExternalProcessDataRoot());
         }
-        var extensions = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".vscode", "extensions");
-        var candidates = Directory.Exists(extensions)
-            ? Directory.GetDirectories(extensions, "ms-vscode.powershell-*")
-                .OrderByDescending(path => path, StringComparer.OrdinalIgnoreCase)
-            : Enumerable.Empty<string>();
-        foreach (var candidate in candidates)
-        {
-            var root = Path.Combine(candidate, "modules");
-            if (File.Exists(Path.Combine(root, "PowerShellEditorServices", "Start-EditorServices.ps1"))) return root;
-        }
-        throw new DirectoryNotFoundException("No installed PSES bundle was found. Set PS7SCRIPTDESK_PSES_ROOT to its modules directory.");
+        throw new DirectoryNotFoundException("The supported PSES 4.7.0 bundle is missing from the application directory. Repair or reinstall PS7 ScriptDesk.");
     }
 
     private static void ValidateEditorBridgeRuntime(string root)

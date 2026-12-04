@@ -2251,7 +2251,7 @@ internal static class Program
     };
     private static string ShortException(Exception ex) => ex.GetType().Name + ": " + ex.Message;
     private static string? ResolvePwshPath() => Environment.GetEnvironmentVariable("PS7SCRIPT_DESK_TEST_PWSH") is { Length: > 0 } configured ? configured : (File.Exists(@"C:\Program Files\PowerShell\7\pwsh.exe") ? @"C:\Program Files\PowerShell\7\pwsh.exe" : null);
-    private static string? ResolvePsesRoot() => Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT") is { Length: > 0 } configured ? configured : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".vscode", "extensions", "ms-vscode.powershell-2025.4.0", "modules");
+    private static string? ResolvePsesRoot() => Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT") is { Length: > 0 } configured ? configured : Path.Combine(AppContext.BaseDirectory, "PSES");
     private static Version ParseMajorMinor(string? value) => Version.TryParse(value, out var version) ? new Version(version.Major, Math.Max(0, version.Minor)) : new Version(7, 0);
 
     private static async Task<string?> ReadPwshVersionAsync(string path, TimeSpan timeout)

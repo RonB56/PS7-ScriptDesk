@@ -4,7 +4,6 @@ namespace PS7ScriptDesk.PowerShell.Services;
 
 internal static class PsesEditorBridgeRuntimeContract
 {
-    private const string Pses440AssemblyRelativePath = "PowerShellEditorServices/bin/Core/Microsoft.PowerShell.EditorServices.dll";
     private const string Pses470AssemblyRelativePath = "PowerShellEditorServices/bin/Common/Microsoft.PowerShell.EditorServices.dll";
 
     public static bool TryValidate(string modulesRoot, out string identity)
@@ -18,14 +17,9 @@ internal static class PsesEditorBridgeRuntimeContract
 
             var marker = File.ReadAllLines(markerPath);
             if (marker.Length != 2 || marker[1] != "Protocol=1") return false;
-            var version = marker[0] switch
-            {
-                "PSES=4.4.0" => "4.4.0",
-                "PSES=4.7.0" => "4.7.0",
-                _ => null
-            };
-            if (version is null) return false;
-            var assemblyRelativePath = version == "4.4.0" ? Pses440AssemblyRelativePath : Pses470AssemblyRelativePath;
+            const string version = "4.7.0";
+            if (marker[0] != "PSES=4.7.0") return false;
+            var assemblyRelativePath = Pses470AssemblyRelativePath;
             var assemblyPath = Path.Combine(modulesRoot, assemblyRelativePath.Replace('/', Path.DirectorySeparatorChar));
             if (!File.Exists(assemblyPath)) return false;
 

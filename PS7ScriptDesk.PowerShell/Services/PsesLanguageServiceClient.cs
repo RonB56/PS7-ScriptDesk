@@ -185,7 +185,6 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         _processId = processId;
         _runtimeSessionIdentity = Guid.NewGuid();
         _processStartUtcTicks = TryGetProcessStartUtcTicks(processId);
-        (PsesLifecycleContractVerified, PsesLifecycleVersion) = DetectPinnedPsesContract();
         _pipe = transport;
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _readerTask = Task.Run(() => ReadLoopAsync(_lifetime.Token), CancellationToken.None);
@@ -463,43 +462,13 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         catch { return null; }
     }
 
-    private static (bool Verified, string Version) DetectPinnedPsesContract()
+    internal void SetVerifiedPsesRuntimeContract(string runtimeRoot)
     {
-        try
-        {
-            var configured = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT");
-            string? extensionDirectory = null;
-            if (!string.IsNullOrWhiteSpace(configured))
-            {
-                var path = Path.GetFullPath(configured);
-                var bridgeMarkerPath = Path.Combine(path, "ScriptDeskEditorBridge.protocol");
-                if (File.Exists(bridgeMarkerPath))
-                {
-                    var bridgeVerified = PsesEditorBridgeRuntimeContract.TryValidate(path, out var bridgeIdentity);
-                    return (bridgeVerified, bridgeIdentity);
-                }
-                extensionDirectory = new DirectoryInfo(path).Parent?.FullName;
-            }
-            else
-            {
-                var extensions = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".vscode", "extensions");
-                extensionDirectory = Directory.Exists(extensions)
-                    ? Directory.GetDirectories(extensions, "ms-vscode.powershell-*")
-                        .OrderByDescending(path => path, StringComparer.OrdinalIgnoreCase)
-                        .FirstOrDefault(path => File.Exists(Path.Combine(path, "modules", "PowerShellEditorServices", "Start-EditorServices.ps1")))
-                    : null;
-            }
-
-            var manifestPath = extensionDirectory is null
-                ? null
-                : Path.Combine(extensionDirectory, "modules", "PowerShellEditorServices", "PowerShellEditorServices.psd1");
-            var manifest = manifestPath is not null && File.Exists(manifestPath) ? File.ReadAllText(manifestPath) : string.Empty;
-            var moduleVersion = System.Text.RegularExpressions.Regex.Match(manifest, "(?m)^\\s*ModuleVersion\\s*=\\s*['\"](?<v>[^'\"]+)['\"]").Groups["v"].Value;
-            var extensionVersion = extensionDirectory is null ? "unknown" : Path.GetFileName(extensionDirectory);
-            var version = $"{extensionVersion};PSES-{(string.IsNullOrWhiteSpace(moduleVersion) ? "unknown" : moduleVersion)}";
-            return (string.Equals(extensionVersion, "ms-vscode.powershell-2025.4.0", StringComparison.OrdinalIgnoreCase) && moduleVersion == "4.4.0", version);
-        }
-        catch { return (false, "unverified"); }
+        ArgumentException.ThrowIfNullOrWhiteSpace(runtimeRoot);
+        if (!PsesEditorBridgeRuntimeContract.TryValidate(runtimeRoot, out var identity))
+            throw new InvalidOperationException("The PSES language-service session is not backed by the supported PSES 4.7.0 bridge runtime.");
+        PsesLifecycleContractVerified = true;
+        PsesLifecycleVersion = identity;
     }
 
     private async Task<JsonElement> SendRequestAsync(string method, object parameters, CancellationToken cancellationToken, Guid? requestId = null, bool waitForForegroundCompletion = false, Action<int>? protocolIdAssigned = null, Action<int, long?, long?>? responseObserved = null)

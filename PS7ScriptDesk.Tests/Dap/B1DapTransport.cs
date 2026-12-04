@@ -275,30 +275,34 @@ internal static class PsesBundleResolver
 {
     public static PsesBundleInfo Resolve(string? configuredRoot = null)
     {
-        var candidates = new List<(string Path, string Kind)>();
-        if (!string.IsNullOrWhiteSpace(configuredRoot)) candidates.Add((configuredRoot, "TestFixtureOrConfigured"));
-        var environmentRoot = Environment.GetEnvironmentVariable("PS7SD_B1_PSES_ROOT");
-        if (!string.IsNullOrWhiteSpace(environmentRoot)) candidates.Add((environmentRoot, "TestFixtureEnvironment"));
-        var extensionsRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".vscode", "extensions");
-        if (Directory.Exists(extensionsRoot))
+        var root = configuredRoot;
+        var sourceKind = "ExplicitTestBundle";
+        if (string.IsNullOrWhiteSpace(root))
         {
-            foreach (var directory in Directory.EnumerateDirectories(extensionsRoot, "ms-vscode.powershell-*").OrderByDescending(Path.GetFileName, StringComparer.OrdinalIgnoreCase)) candidates.Add((Path.Combine(directory, "modules", "PowerShellEditorServices"), "EvidenceInstalledVSCode"));
+            root = Environment.GetEnvironmentVariable("PS7SD_B1_PSES_ROOT");
+            sourceKind = "TestBundleEnvironment";
+        }
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            root = Path.Combine(AppContext.BaseDirectory, "PSES", "PowerShellEditorServices");
+            sourceKind = "ApplicationOutputBundle";
         }
 
-        foreach (var candidate in candidates.OrderByDescending(value => value.Kind.Contains("TestFixture", StringComparison.Ordinal)))
-        {
-            var root = Path.GetFullPath(candidate.Path);
-            var startup = Path.Combine(root, "Start-EditorServices.ps1");
-            var manifest = Path.Combine(root, "PowerShellEditorServices.psd1");
-            var hosting = Path.Combine(root, "bin", "Core", "Microsoft.PowerShell.EditorServices.Hosting.dll");
-            if (!File.Exists(startup) || !File.Exists(manifest) || !File.Exists(hosting)) continue;
-            var manifestText = File.ReadAllText(manifest);
-            var moduleVersion = System.Text.RegularExpressions.Regex.Match(manifestText, "ModuleVersion\\s*=\\s*'(?<v>[^']+)'").Groups["v"].Value;
-            var extensionVersion = Directory.GetParent(Directory.GetParent(root)?.FullName ?? root)?.Name.Replace("ms-vscode.powershell-", string.Empty, StringComparison.OrdinalIgnoreCase);
-            return new PsesBundleInfo(root, startup, manifest, hosting, candidate.Kind, extensionVersion, moduleVersion);
-        }
+        root = Path.GetFullPath(root);
+        var startup = Path.Combine(root, "Start-EditorServices.ps1");
+        var manifest = Path.Combine(root, "PowerShellEditorServices.psd1");
+        var hosting = Path.Combine(root, "bin", "Core", "Microsoft.PowerShell.EditorServices.Hosting.dll");
+        if (!File.Exists(startup) || !File.Exists(manifest) || !File.Exists(hosting))
+            throw new FileNotFoundException($"The selected PSES 4.7.0 bundle is incomplete: {root}");
 
-        throw new FileNotFoundException("No valid PSES bundle was found. Set PS7SD_B1_PSES_ROOT to an application-owned test bundle.");
+        var manifestText = File.ReadAllText(manifest);
+        var moduleVersion = System.Text.RegularExpressions.Regex.Match(manifestText, "ModuleVersion\\s*=\\s*'(?<v>[^']+)'").Groups["v"].Value;
+        if (!string.Equals(moduleVersion, "4.7.0", StringComparison.Ordinal))
+            throw new InvalidDataException($"The selected PSES bundle must be 4.7.0; found {moduleVersion}.");
+        var modulesRoot = Directory.GetParent(root)?.FullName;
+        if (modulesRoot is null || !PS7ScriptDesk.PowerShell.Services.PsesEditorBridgeRuntimeContract.TryValidate(modulesRoot, out _))
+            throw new InvalidDataException("The selected PSES 4.7.0 bundle failed the maintained bridge assembly integrity contract.");
+        return new PsesBundleInfo(root, startup, manifest, hosting, sourceKind, null, moduleVersion);
     }
 }
 
