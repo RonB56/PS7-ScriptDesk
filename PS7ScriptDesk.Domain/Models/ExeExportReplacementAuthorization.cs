@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 
 namespace PS7ScriptDesk.Domain.Models;
@@ -33,7 +34,7 @@ public sealed class ExeExportReplacementAuthorization
     }
 
     /// <summary>Captures a destination only when the captured state positively establishes absence.</summary>
-    public static bool TryCaptureAbsentDestination(string destinationPath, out ExeExportReplacementAuthorization? authorization)
+    public static bool TryCaptureAbsentDestination(string destinationPath, [NotNullWhen(true)] out ExeExportReplacementAuthorization? authorization)
     {
         var captured = Capture(destinationPath);
         if (captured.Existed)

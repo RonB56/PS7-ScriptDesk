@@ -573,7 +573,11 @@ public sealed class UiScaleWpfBehaviorTests
 
     private sealed class FakeApiLocalTestHostService : IApiLocalTestHostService
     {
-        public event EventHandler<ApiLocalTestHostStatus>? StatusChanged;
+        public event EventHandler<ApiLocalTestHostStatus>? StatusChanged
+        {
+            add { }
+            remove { }
+        }
 
         public ApiLocalTestHostStatus CurrentStatus { get; } = new();
 
@@ -588,7 +592,6 @@ public sealed class UiScaleWpfBehaviorTests
 
         public ValueTask DisposeAsync()
         {
-            StatusChanged = null;
             return ValueTask.CompletedTask;
         }
     }

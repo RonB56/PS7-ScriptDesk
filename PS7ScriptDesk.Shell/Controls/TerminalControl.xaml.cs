@@ -2959,7 +2959,8 @@ namespace PS7ScriptDesk.Shell.Controls
                                 });
                             if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
                             {
-                                Dispatcher.BeginInvoke(
+                                // Cancellation is intentionally queued after the timeout path yields to the dispatcher.
+                                _ = Dispatcher.BeginInvoke(
                                     new Action(() => CancelResizeTransaction("awaitable-admission-timeout")),
                                     DispatcherPriority.Send);
                             }

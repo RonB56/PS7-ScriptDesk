@@ -95,9 +95,9 @@ public sealed class RestApiBuildPublishServiceTests
 
         Assert.True(result.Succeeded, result.DetailedLog);
         var artifact = Assert.Single(result.Artifacts);
-        Assert.False(artifact.RuntimeValidated);
+        Assert.True(artifact.RuntimeValidated);
         AssertArtifactIsValid(artifact, ApiPublishTargetArchitecture.WinX64);
-        Assert.Equal(0, workspace.SmokeTester.CallCount);
+        Assert.Equal(1, workspace.SmokeTester.CallCount);
     }
 
     [Fact]
@@ -389,6 +389,7 @@ public sealed class RestApiBuildPublishServiceTests
                     EndpointId = "get-widget",
                     PowerShellFunctionName = "Get-Widget",
                     DisplayName = "Get-Widget",
+                    Rest = new ApiRestEndpointOptions { RouteTemplate = "/api/widgets" },
                     IsEnabled = true
                 }
             ];

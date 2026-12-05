@@ -389,11 +389,11 @@ public sealed class AzPsesDapProductionIntegrationTests
                 ownership.State is DebuggerLifecycleObservation.None or DebuggerLifecycleObservation.Terminated;
             Check(secondSessionAllowed,
                 "production debugger ownership contract establishes that a second DAP session may start after teardown");
-            if (secondSessionAllowed)
+            if (nextEndpoint is not null && secondSessionAllowed)
             {
                 var secondPath = Path.Combine(directory.FullName, "second-session.ps1");
                 await File.WriteAllTextAsync(secondPath, "Write-Output 'AZ_SECOND_DAP_SESSION'" + Environment.NewLine);
-                using var second = new PsesDapDebugSession(nextEndpoint!);
+                using var second = new PsesDapDebugSession(nextEndpoint);
                 secondDebuggerSessionId = second.SessionId;
                 var secondRecorder = new EventRecorder(second).Attach();
                 await second.StartAsync(runtime, secondPath, Array.Empty<DebugBreakpointInfo>());

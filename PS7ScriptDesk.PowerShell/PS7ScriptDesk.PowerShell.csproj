@@ -25,11 +25,13 @@
   <ItemGroup>
     <Content Include="Dependencies\PSScriptAnalyzer\1.25.0\**\*"
              CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
+             CopyToPublishDirectory="PreserveNewest"
+             Condition="'$(ScriptDeskExcludeEditorDependencies)' != 'true'" />
     <Content Include="Dependencies\PSES\4.7.0\**\*"
              Link="PSES\%(RecursiveDir)%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
+             CopyToPublishDirectory="PreserveNewest"
+             Condition="'$(ScriptDeskExcludeEditorDependencies)' != 'true'" />
   </ItemGroup>
 
   <ItemGroup>

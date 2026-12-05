@@ -7613,7 +7613,8 @@ namespace PS7ScriptDesk.Shell
             {
                 // Toolbar and context-menu invocation leave keyboard focus outside xterm.
                 // Read-Host receives input only after xterm owns that focus again.
-                Dispatcher.BeginInvoke(new Action(() => TerminalConsole.FocusTerminal()));
+                // Keep focus transfer deferred so the Run Selection execution ordering remains unchanged.
+                _ = Dispatcher.BeginInvoke(new Action(() => TerminalConsole.FocusTerminal()));
                 DeveloperDiagnostics.LogInfo("Execution", "Interactive Run Selection requested terminal keyboard focus.",
                     new Dictionary<string, object?> { ["commandSource"] = commandSource, ["contentOmitted"] = true });
             }

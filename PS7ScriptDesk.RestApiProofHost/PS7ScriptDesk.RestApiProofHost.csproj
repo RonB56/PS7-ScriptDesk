@@ -32,4 +32,12 @@
     <Content Include="..\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <Target Name="RemoveEditorDependenciesFromProofHostPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <ProofHostEditorDependencyFiles Include="$(PublishDir)PSES\**\*" />
+      <ProofHostEditorDependencyFiles Include="$(PublishDir)Dependencies\PSScriptAnalyzer\**\*" />
+    </ItemGroup>
+    <Delete Files="@(ProofHostEditorDependencyFiles)" />
+  </Target>
+
 </Project>

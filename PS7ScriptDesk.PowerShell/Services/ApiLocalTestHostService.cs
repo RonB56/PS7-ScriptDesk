@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using PS7ScriptDesk.Application.Diagnostics;
 using PS7ScriptDesk.Application.Interfaces;
 using PS7ScriptDesk.Application.Utilities;
@@ -447,65 +448,24 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
             throw new FileNotFoundException("The local API host executable was not found.", Path.GetFileName(explicitPath));
         }
 
-        var candidates = new[]
+        var runtimeIdentifier = RuntimeInformation.ProcessArchitecture switch
         {
-            Path.Combine(AppContext.BaseDirectory, "PS7ScriptDesk.RestApiProofHost.exe"),
-            Path.Combine(AppContext.BaseDirectory, "RestApi", "PS7ScriptDesk.RestApiProofHost.exe")
+            Architecture.X64 => "win-x64",
+            Architecture.Arm64 => "win-arm64",
+            _ => string.Empty
         };
-
-        foreach (var candidate in candidates)
+        var runtimeDirectory = string.IsNullOrEmpty(runtimeIdentifier)
+            ? null
+            : new RestApiHostRuntimeLocator().Resolve(runtimeIdentifier);
+        var executablePath = runtimeDirectory is null
+            ? null
+            : Path.Combine(runtimeDirectory, "PS7ScriptDesk.RestApiProofHost.exe");
+        if (!string.IsNullOrWhiteSpace(executablePath) && File.Exists(executablePath))
         {
-            if (IsRunnableHostExecutable(candidate))
-            {
-                return candidate;
-            }
+            return executablePath;
         }
 
-        var developmentCandidate = ResolveDevelopmentHostExecutablePath();
-        if (!string.IsNullOrWhiteSpace(developmentCandidate))
-        {
-            return developmentCandidate;
-        }
-
-        throw new FileNotFoundException("The local API host executable was not found.");
-    }
-
-    private static string? ResolveDevelopmentHostExecutablePath()
-    {
-        var current = new DirectoryInfo(AppContext.BaseDirectory);
-        while (current is not null)
-        {
-            foreach (var configurationName in new[] { "Debug", "Release" })
-            {
-                foreach (var targetFramework in new[] { "net10.0", Path.Combine("net10.0", "win-x64") })
-                {
-                    var candidate = Path.Combine(
-                        current.FullName,
-                        "PS7ScriptDesk.RestApiProofHost",
-                        "bin",
-                        configurationName,
-                        targetFramework,
-                        "PS7ScriptDesk.RestApiProofHost.exe");
-                    if (IsRunnableHostExecutable(candidate))
-                    {
-                        return candidate;
-                    }
-                }
-            }
-
-            current = current.Parent;
-        }
-
-        return null;
-    }
-
-    private static bool IsRunnableHostExecutable(string executablePath)
-    {
-        var directory = Path.GetDirectoryName(executablePath);
-        return File.Exists(executablePath) &&
-               directory is not null &&
-               File.Exists(Path.Combine(directory, "PS7ScriptDesk.RestApiProofHost.deps.json")) &&
-               File.Exists(Path.Combine(directory, "System.DirectoryServices.dll"));
+        throw new FileNotFoundException("The local API host executable was not found in the current runtime catalog.");
     }
 
     private static int GetFreeLoopbackPort()

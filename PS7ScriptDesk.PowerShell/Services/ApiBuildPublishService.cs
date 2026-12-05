@@ -629,61 +629,30 @@ internal interface IRestApiHostRuntimeLocator
 internal sealed class RestApiHostRuntimeLocator : IRestApiHostRuntimeLocator
 {
     private const string HostExecutableName = "PS7ScriptDesk.RestApiProofHost.exe";
+    private readonly string _applicationBaseDirectory;
+
+    public RestApiHostRuntimeLocator()
+        : this(AppContext.BaseDirectory)
+    {
+    }
+
+    internal RestApiHostRuntimeLocator(string applicationBaseDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(applicationBaseDirectory);
+        _applicationBaseDirectory = Path.GetFullPath(applicationBaseDirectory);
+    }
 
     public string? Resolve(string runtimeIdentifier)
     {
-        foreach (var candidate in EnumerateCandidates(runtimeIdentifier))
+        if (!string.Equals(runtimeIdentifier, "win-x64", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(runtimeIdentifier, "win-arm64", StringComparison.OrdinalIgnoreCase))
         {
-            if (IsRunnableHostLayout(candidate))
-            {
-                return candidate;
-            }
+            return null;
         }
 
-        return null;
+        var bundledRuntime = Path.Combine(_applicationBaseDirectory, "RestApi", runtimeIdentifier);
+        return IsRunnableHostLayout(bundledRuntime) ? bundledRuntime : null;
     }
-
-    private static IEnumerable<string> EnumerateCandidates(string runtimeIdentifier)
-    {
-        var baseDirectory = AppContext.BaseDirectory;
-        yield return Path.Combine(baseDirectory, "RestApi", runtimeIdentifier);
-        if (IsCurrentRuntimeIdentifier(runtimeIdentifier))
-        {
-            yield return Path.Combine(baseDirectory, "RestApi");
-            yield return baseDirectory;
-        }
-
-        var current = new DirectoryInfo(baseDirectory);
-        while (current is not null)
-        {
-            foreach (var configuration in new[] { "Release", "Debug" })
-            {
-                yield return Path.Combine(
-                    current.FullName,
-                    "PS7ScriptDesk.RestApiProofHost",
-                    "obj",
-                    "restapi-proofhost",
-                    configuration,
-                    runtimeIdentifier,
-                    "publish");
-                yield return Path.Combine(
-                    current.FullName,
-                    "PS7ScriptDesk.RestApiProofHost",
-                    "bin",
-                    configuration,
-                    "net10.0",
-                    runtimeIdentifier,
-                    "publish");
-            }
-
-            current = current.Parent;
-        }
-    }
-
-    private static bool IsCurrentRuntimeIdentifier(string runtimeIdentifier)
-        => RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-            ? string.Equals(runtimeIdentifier, "win-arm64", StringComparison.OrdinalIgnoreCase)
-            : string.Equals(runtimeIdentifier, "win-x64", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsRunnableHostLayout(string directory)
         => Directory.Exists(directory) &&
