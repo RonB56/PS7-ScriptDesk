@@ -248,8 +248,12 @@ public sealed class PowerShellFunctionInvoker : IPowerShellFunctionInvoker
         {
             if (Interlocked.Increment(ref recordCount) > maximumStreamRecords)
             {
-                onResourceLimitExceeded();
-                invocationCancellation.Cancel();
+                if (streamSink is not null)
+                {
+                    onResourceLimitExceeded();
+                    invocationCancellation.Cancel();
+                }
+
                 return;
             }
 

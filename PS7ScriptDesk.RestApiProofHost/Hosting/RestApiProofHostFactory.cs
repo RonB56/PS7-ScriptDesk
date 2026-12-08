@@ -25,8 +25,9 @@ public static class RestApiProofHostFactory
         ArgumentNullException.ThrowIfNull(options);
         var contentRoot = ResolveContentRoot(options.ContentRootPath);
         var configuration = LoadConfiguration(contentRoot, options.ConfigurationRelativePath);
-        var scriptPath = Path.Combine(contentRoot, "Scripts", configuration.SourceScript);
-        var metadata = LoadStaticMetadata(scriptPath);
+        var scriptPath = ResolveScriptPath(contentRoot, configuration.SourceScript);
+        var scriptContent = await File.ReadAllTextAsync(scriptPath, cancellationToken).ConfigureAwait(false);
+        var metadata = LoadStaticMetadata(scriptContent);
         var validation = new ApiPublishConfigurationValidator().Validate(configuration, metadata);
         if (!validation.IsValid)
         {
@@ -59,7 +60,9 @@ public static class RestApiProofHostFactory
 
         var app = builder.Build();
         app.UseWebSockets();
-        app.MapGet("/healthz", () => Results.Json(new { status = "Ready" }, ApiJsonOptions.Shared));
+        app.MapGet("/healthz", () => options.ReadinessToken is null
+            ? Results.Json(new { status = "Ready" }, ApiJsonOptions.Shared)
+            : Results.Json(new { status = "Ready", token = options.ReadinessToken }, ApiJsonOptions.Shared));
         ApiEndpointDiscoveryMapper.MapEndpointDiscovery(app);
         OpenApiEndpointMapper.MapOpenApiEndpoints(app);
         RestEndpointMapper.MapConfiguredEndpoints(app);
@@ -71,6 +74,7 @@ public static class RestApiProofHostFactory
         {
             await coordinator.InitializeAsync(
                 scriptPath,
+                scriptContent,
                 configuration.Endpoints.Select(endpoint => endpoint.PowerShellFunctionName),
                 configuration.Runtime,
                 cancellationToken);
@@ -87,10 +91,33 @@ public static class RestApiProofHostFactory
         }
     }
 
-    private static ApiMetadataResult LoadStaticMetadata(string scriptPath)
+    private static ApiMetadataResult LoadStaticMetadata(string source)
     {
-        var source = File.ReadAllText(scriptPath);
         return new PowerShellApiMetadataService().Analyze(source);
+    }
+
+    private static string ResolveScriptPath(string contentRoot, string? relativeScriptPath)
+    {
+        if (string.IsNullOrWhiteSpace(relativeScriptPath) || Path.IsPathRooted(relativeScriptPath))
+        {
+            throw new InvalidOperationException("The REST API source script path must be relative to the Scripts directory.");
+        }
+
+        var scriptsRoot = Path.GetFullPath(Path.Combine(contentRoot, "Scripts"));
+        var scriptPath = Path.GetFullPath(Path.Combine(scriptsRoot, relativeScriptPath));
+        var relative = Path.GetRelativePath(scriptsRoot, scriptPath);
+        if (relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) || Path.IsPathRooted(relative))
+        {
+            throw new InvalidOperationException("The REST API source script path escapes the Scripts directory.");
+        }
+
+        EnsureNoReparsePoints(scriptPath);
+        if (!File.Exists(scriptPath))
+        {
+            throw new FileNotFoundException("The REST API source script was not found beneath the content root.", Path.GetFileName(scriptPath));
+        }
+
+        return scriptPath;
     }
 
     private static ApiPublishConfiguration LoadConfiguration(string contentRoot, string? relativeConfigurationPath)
@@ -119,7 +146,36 @@ public static class RestApiProofHostFactory
             throw new InvalidOperationException("The REST API configuration path escapes the content root.");
         }
 
+        EnsureNoReparsePoints(path);
         return path;
+    }
+
+    private static void EnsureNoReparsePoints(string path)
+    {
+        var current = Path.GetFullPath(path);
+        while (!string.IsNullOrEmpty(current))
+        {
+            try
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidOperationException("REST API content paths cannot pass through reparse points.");
+                }
+            }
+            catch (FileNotFoundException)
+            {
+            }
+            catch (DirectoryNotFoundException)
+            {
+            }
+
+            var parent = Path.GetDirectoryName(current);
+            if (string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+            current = parent ?? string.Empty;
+        }
     }
 
     private static Uri ResolveStartedAddress(WebApplication app)
@@ -181,13 +237,16 @@ public sealed class RestApiProofHostOptions
     public string Url { get; init; } = "http://127.0.0.1:5087";
     public string? ContentRootPath { get; init; }
     public string? ConfigurationRelativePath { get; init; }
+    public string? ReadinessToken { get; init; }
 }
 
 public sealed class RunningRestApiProofHost : IAsyncDisposable
 {
+    private readonly object _disposeGate = new();
     private readonly WebApplication _app;
     private readonly PowerShellInvocationCoordinator _coordinator;
-    private bool _disposed;
+    private Task? _disposeTask;
+    private int _disposed;
 
     public RunningRestApiProofHost(
         WebApplication app,
@@ -205,7 +264,7 @@ public sealed class RunningRestApiProofHost : IAsyncDisposable
     public ApiPublishConfiguration Configuration { get; }
     public bool RequiredFunctionsVerified => _coordinator.RequiredFunctionsVerified;
     public bool IsPowerShellDisposed => _coordinator.IsDisposed;
-    public bool IsDisposed => _disposed;
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
     public PowerShellInvocationMetricsSnapshot Metrics => _coordinator.CreateMetricsSnapshot();
 
     public HttpClient CreateClient() => new() { BaseAddress = BaseAddress };
@@ -213,16 +272,32 @@ public sealed class RunningRestApiProofHost : IAsyncDisposable
     public Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
         => _app.WaitForShutdownAsync(cancellationToken);
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_disposed)
+        lock (_disposeGate)
         {
-            return;
+            _disposeTask ??= DisposeCoreAsync();
+            return new ValueTask(_disposeTask);
         }
+    }
 
-        await _app.StopAsync(TimeSpan.FromSeconds(5));
-        await _coordinator.DisposeAsync();
-        await _app.DisposeAsync();
-        _disposed = true;
+    private async Task DisposeCoreAsync()
+    {
+        try
+        {
+            await _app.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await _coordinator.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await _app.DisposeAsync().ConfigureAwait(false);
+                Volatile.Write(ref _disposed, 1);
+            }
+        }
     }
 }

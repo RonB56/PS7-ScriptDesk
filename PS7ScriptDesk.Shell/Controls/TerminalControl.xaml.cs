@@ -33,7 +33,7 @@ namespace PS7ScriptDesk.Shell.Controls
     {
         private const string ClipboardCopyOperation = "ClipboardCopy";
         private const string ClipboardPasteReadOperation = "ClipboardPasteRead";
-        private const string XtermVersion = "5.3.0";
+        private const string XtermVersion = "6.0.0";
         private const string XtermWindowsPtyBackend = "conpty";
         private const string Bug006VtCaptureModeEnvironmentVariable = "PS7SCRIPTDESK_BUG006_VT_CAPTURE";
         private const string Bug006VtCaptureDirectoryEnvironmentVariable = "PS7SCRIPTDESK_BUG006_VT_CAPTURE_DIR";
@@ -63,10 +63,10 @@ namespace PS7ScriptDesk.Shell.Controls
         // and null-origin CSP issues from NavigateToString.
         //
         // Files required in <output>/terminal/:
-        //   xterm.min.js                 (xterm@5.3.0)
-        //   xterm.css                    (xterm@5.3.0)
-        //   xterm-addon-fit.min.js       (xterm-addon-fit@0.8.0)
-        //   xterm-addon-web-links.min.js (xterm-addon-web-links@0.9.0)
+        //   xterm.min.js                 (@xterm/xterm@6.0.0)
+        //   xterm.css                    (@xterm/xterm@6.0.0)
+        //   xterm-addon-fit.min.js       (@xterm/addon-fit@0.11.0)
+        //   xterm-addon-web-links.min.js (@xterm/addon-web-links@0.12.0)
         // No Unicode-width addon is packaged; xterm's built-in Unicode v6 provider is used.
         private static string TerminalHtml => TerminalHtmlTemplate.Replace(
             "__PS7_XTERM_VERSION__",

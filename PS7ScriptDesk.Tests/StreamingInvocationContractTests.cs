@@ -67,6 +67,31 @@ public sealed class StreamingInvocationContractTests
     }
 
     [Fact]
+    public async Task CoordinatorDisposalCancelsAndDrainsStreamingProducerBeforeCompletion()
+    {
+        var invoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var invoker = new StubInvoker(async (_, cancellationToken) =>
+        {
+            invoked.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return ApiInvocationResult.Failure(ApiInvocationStatus.InternalFailure, "Unexpected completion.");
+        });
+        var coordinator = await CreateCoordinatorAsync(invoker);
+        await using var session = await coordinator.StartStreamingInvocationAsync(CreateRequest("shutdown-stream"));
+        await invoked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var firstDisposal = coordinator.DisposeAsync().AsTask();
+        var concurrentDisposal = coordinator.DisposeAsync().AsTask();
+        await Task.WhenAll(firstDisposal, concurrentDisposal).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(session.Completion.IsCompleted);
+        var events = await ReadEventsAsync(session);
+        Assert.Equal(ApiStreamingInvocationEventKind.InvocationCanceled, events[^1].Kind);
+        Assert.Single(events, item => item.IsTerminal);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => coordinator.StartStreamingInvocationAsync(CreateRequest("after-dispose")));
+    }
+
+    [Fact]
     public async Task StreamingInvocation_MapsTimeoutAndNeverPublishesExceptionText()
     {
         var invoker = new StubInvoker((_, _) => Task.FromResult(

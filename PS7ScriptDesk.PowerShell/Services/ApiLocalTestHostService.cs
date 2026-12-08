@@ -16,16 +16,21 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
     private const int MaximumRetainedLogLines = 200;
     private const int MaximumRetainedLogCharacters = 64 * 1024;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _processOwnershipSync = new();
     private readonly IApiProjectGenerator _projectGenerator;
     private readonly HttpClient _httpClient;
     private readonly ApiLocalTestLogBuffer _logs = new(MaximumRetainedLogLines, MaximumRetainedLogCharacters);
+    private readonly object _disposeSync = new();
     private Process? _process;
+    private string? _localTestWorkspaceDirectory;
+    private Task? _disposeTask;
     private bool _stopRequested;
-    private bool _disposed;
+    private bool _processStarted;
+    private volatile bool _disposed;
     private ApiLocalTestHostStatus _status = new();
 
     public ApiLocalTestHostService()
-        : this(new ApiProjectGenerator(), new HttpClient())
+        : this(new ApiProjectGenerator(), new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
     {
     }
 
@@ -49,7 +54,8 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_process is { HasExited: false })
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_process is not null && IsOwnedProcessRunning(_process))
             {
                 var duplicateStatus = Snapshot(
                     ApiLocalTestHostState.Running,
@@ -84,7 +90,14 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
             try
             {
                 SetStatus(ApiLocalTestHostState.Generating, "Generating local API project.");
-                var projectDirectory = ResolveProjectDirectory(request);
+                var projectDirectory = ResolveProjectDirectory();
+                _localTestWorkspaceDirectory = projectDirectory;
+                var readinessToken = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                var startupTimeout = request.ReadinessTimeout is { } configuredTimeout && configuredTimeout > TimeSpan.Zero
+                    ? configuredTimeout
+                    : TimeSpan.FromSeconds(DefaultReadinessTimeoutSeconds);
+                using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                startupCancellation.CancelAfter(startupTimeout);
                 var projectName = string.IsNullOrWhiteSpace(request.ProjectName) ? "LocalPowerShellApi" : request.ProjectName!;
                 var generation = await _projectGenerator.GenerateAsync(
                     new ApiProjectGenerationRequest(
@@ -93,10 +106,11 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                         projectDirectory,
                         projectName,
                         request.OverwriteExistingGeneratedProject),
-                    cancellationToken).ConfigureAwait(false);
+                    startupCancellation.Token).ConfigureAwait(false);
 
                 if (!generation.Succeeded)
                 {
+                    CleanupOwnedLocalTestWorkspace();
                     var failed = Snapshot(ApiLocalTestHostState.Failed, generation.SummaryMessage, projectDirectory: projectDirectory);
                     DeveloperDiagnostics.LogWarning(
                         "ApiLocalTestHost",
@@ -127,14 +141,18 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                     swaggerUrl,
                     generation.DestinationDirectory);
 
-                var process = CreateProcess(hostExecutablePath, generation.DestinationDirectory, port);
-                _stopRequested = false;
-                _process = process;
+                var process = CreateProcess(hostExecutablePath, generation.DestinationDirectory, port, readinessToken);
+                lock (_processOwnershipSync)
+                {
+                    _stopRequested = false;
+                    _process = process;
+                }
                 AttachProcessHandlers(process, operationId);
                 if (!process.Start())
                 {
                     throw new InvalidOperationException("The local API host process could not be started.");
                 }
+                _processStarted = true;
 
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
@@ -150,8 +168,8 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                 var ready = await WaitForReadinessAsync(
                     process,
                     new Uri(baseUrl, "/healthz"),
-                    request.ReadinessTimeout ?? TimeSpan.FromSeconds(DefaultReadinessTimeoutSeconds),
-                    cancellationToken).ConfigureAwait(false);
+                    readinessToken,
+                    startupCancellation.Token).ConfigureAwait(false);
                 if (!ready)
                 {
                     var failed = Snapshot(
@@ -161,14 +179,45 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                         openApiUrl,
                         swaggerUrl,
                         generation.DestinationDirectory,
-                        process.HasExited ? null : process.Id,
-                        process.HasExited ? process.ExitCode : null);
+                        IsOwnedProcessRunning(process) ? SafeProcessId(process) : null,
+                        SafeExitCode(process));
                     SetStatus(failed);
-                    await StopProcessUnderGateAsync(process, CancellationToken.None).ConfigureAwait(false);
+                    var stopped = await StopProcessUnderGateAsync(process, CancellationToken.None).ConfigureAwait(false);
+                    if (!stopped)
+                    {
+                        failed = Snapshot(
+                            ApiLocalTestHostState.Stopping,
+                            "The local API failed readiness and its process is still owned by ScriptDesk.",
+                            baseUrl,
+                            openApiUrl,
+                            swaggerUrl,
+                            generation.DestinationDirectory,
+                            SafeProcessId(process));
+                        SetStatus(failed);
+                    }
                     return ApiLocalTestHostStartResult.Failure(
                         "The local API did not become ready before the timeout.",
                         string.Join(Environment.NewLine, _logs.Snapshot()),
                         failed);
+                }
+
+                if (!TryGetHasExited(process, out var processExited) || processExited)
+                {
+                    var failedAfterReadiness = Snapshot(
+                        ApiLocalTestHostState.Exited,
+                        "The local API host exited while readiness was being verified.",
+                        baseUrl,
+                        openApiUrl,
+                        swaggerUrl,
+                        generation.DestinationDirectory,
+                        null,
+                        SafeExitCode(process));
+                    SetStatus(failedAfterReadiness);
+                    await StopProcessUnderGateAsync(process, CancellationToken.None).ConfigureAwait(false);
+                    return ApiLocalTestHostStartResult.Failure(
+                        failedAfterReadiness.StatusMessage,
+                        string.Join(Environment.NewLine, _logs.Snapshot()),
+                        failedAfterReadiness);
                 }
 
                 var running = Snapshot(
@@ -201,10 +250,31 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                     "ApiLocalTestHost",
                     "Local API test host startup was canceled.",
                     new Dictionary<string, object?> { ["operationId"] = operationId });
-                await StopProcessUnderGateAsync(_process, CancellationToken.None).ConfigureAwait(false);
-                var canceled = Snapshot(ApiLocalTestHostState.NotRunning, "Local API test host startup was canceled.");
+                var process = _process;
+                var workspace = _localTestWorkspaceDirectory;
+                var stopped = await StopProcessUnderGateAsync(process, CancellationToken.None).ConfigureAwait(false);
+                var canceled = Snapshot(
+                    stopped ? ApiLocalTestHostState.NotRunning : ApiLocalTestHostState.Stopping,
+                    stopped ? "Local API test host startup was canceled." : "Startup was canceled; the child process is still owned and stopping.",
+                    projectDirectory: workspace,
+                    processId: stopped ? null : SafeProcessId(process),
+                    exitCode: SafeExitCode(process));
                 SetStatus(canceled);
                 throw;
+            }
+            catch (OperationCanceledException)
+            {
+                var process = _process;
+                var workspace = _localTestWorkspaceDirectory;
+                var stopped = await StopProcessUnderGateAsync(process, CancellationToken.None).ConfigureAwait(false);
+                var timedOut = Snapshot(
+                    stopped ? ApiLocalTestHostState.Failed : ApiLocalTestHostState.Stopping,
+                    stopped ? "The local API host exceeded its startup deadline." : "The startup deadline expired and the child process is still owned and stopping.",
+                    projectDirectory: workspace,
+                    processId: stopped ? null : SafeProcessId(process),
+                    exitCode: SafeExitCode(process));
+                SetStatus(timedOut);
+                return ApiLocalTestHostStartResult.Failure(timedOut.StatusMessage, string.Join(Environment.NewLine, _logs.Snapshot()), timedOut);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -213,9 +283,16 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                     exception,
                     "Local API test host startup failed.",
                     new Dictionary<string, object?> { ["operationId"] = operationId });
-                var failed = Snapshot(ApiLocalTestHostState.Failed, exception.Message);
+                var process = _process;
+                var workspace = _localTestWorkspaceDirectory;
+                var stopped = await StopProcessUnderGateAsync(process, CancellationToken.None).ConfigureAwait(false);
+                var failed = Snapshot(
+                    stopped ? ApiLocalTestHostState.Failed : ApiLocalTestHostState.Stopping,
+                    stopped ? exception.Message : "Startup failed and the child process is still owned and stopping.",
+                    projectDirectory: workspace,
+                    processId: stopped ? null : SafeProcessId(process),
+                    exitCode: SafeExitCode(process));
                 SetStatus(failed);
-                await StopProcessUnderGateAsync(_process, CancellationToken.None).ConfigureAwait(false);
                 return ApiLocalTestHostStartResult.Failure(
                     "Local API test host startup failed.",
                     exception.Message,
@@ -232,7 +309,14 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
         ApiLocalTestHostRequest request,
         CancellationToken cancellationToken = default)
     {
-        await StopAsync(cancellationToken).ConfigureAwait(false);
+        var stopped = await StopAsync(cancellationToken).ConfigureAwait(false);
+        if (stopped.State != ApiLocalTestHostState.NotRunning)
+        {
+            return ApiLocalTestHostStartResult.Failure(
+                "The existing local API host still owns a process.",
+                "The host cannot restart until shutdown is verified.",
+                stopped);
+        }
         return await StartAsync(request, cancellationToken).ConfigureAwait(false);
     }
 
@@ -243,11 +327,23 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             SetStatus(ApiLocalTestHostState.Stopping, "Stopping local API test host.");
-            await StopProcessUnderGateAsync(_process, cancellationToken).ConfigureAwait(false);
-            var stopped = Snapshot(ApiLocalTestHostState.NotRunning, "Local API test host is not running.");
+            var process = _process;
+            var verifiedStopped = await StopProcessUnderGateAsync(process, cancellationToken).ConfigureAwait(false);
+            var stopped = Snapshot(
+                verifiedStopped ? ApiLocalTestHostState.NotRunning : ApiLocalTestHostState.Stopping,
+                verifiedStopped ? "Local API test host is not running." : "The child process is still owned; another host cannot start yet.",
+                processId: verifiedStopped ? null : SafeProcessId(process));
             SetStatus(stopped);
-            DeveloperDiagnostics.LogInfo("ApiLocalTestHost", "Local API test host stopped.");
+            if (verifiedStopped)
+            {
+                DeveloperDiagnostics.LogInfo("ApiLocalTestHost", "Local API test host stopped.");
+            }
+            else
+            {
+                DeveloperDiagnostics.LogWarning("ApiLocalTestHost", "Local API test host remains owned because process termination was not verified.");
+            }
             return stopped;
         }
         finally
@@ -256,19 +352,60 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_disposed)
+        lock (_disposeSync)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return ValueTask.CompletedTask;
+            }
 
+            if (_disposeTask is { IsCompleted: false } existing)
+            {
+                return new ValueTask(existing);
+            }
+
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeTask = completion.Task;
+            _ = CompleteDisposalAsync(completion);
+            return new ValueTask(completion.Task);
+        }
+    }
+
+    private async Task CompleteDisposalAsync(TaskCompletionSource completion)
+    {
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            _disposed = true;
-            await StopProcessUnderGateAsync(_process, CancellationToken.None).ConfigureAwait(false);
+            if (_disposed)
+            {
+                completion.TrySetResult();
+                return;
+            }
+
+            var process = _process;
+            if (!await StopProcessUnderGateAsync(process, CancellationToken.None).ConfigureAwait(false))
+            {
+                SetStatus(Snapshot(
+                    ApiLocalTestHostState.Stopping,
+                    "Local API host disposal is incomplete because the child process is still owned.",
+                    _status.BaseUrl,
+                    _status.OpenApiUrl,
+                    _status.SwaggerUrl,
+                    _status.ProjectDirectory,
+                    SafeProcessId(process),
+                    SafeExitCode(process)));
+                throw new InvalidOperationException("Local API host disposal could not verify child-process termination. The process remains owned and may be stopped or disposal retried.");
+            }
+
             _httpClient.Dispose();
+            _disposed = true;
+            completion.TrySetResult();
+        }
+        catch (Exception exception)
+        {
+            completion.TrySetException(exception);
         }
         finally
         {
@@ -279,25 +416,35 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
     private async Task<bool> WaitForReadinessAsync(
         Process process,
         Uri readinessUri,
-        TimeSpan timeout,
+        string readinessToken,
         CancellationToken cancellationToken)
     {
-        var boundedTimeout = timeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(DefaultReadinessTimeoutSeconds) : timeout;
-        var deadline = DateTimeOffset.UtcNow + boundedTimeout;
-        while (DateTimeOffset.UtcNow < deadline)
+        while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (process.HasExited)
+            if (!TryGetHasExited(process, out var hasExited) || hasExited)
             {
                 return false;
             }
 
             try
             {
-                using var response = await _httpClient.GetAsync(readinessUri, cancellationToken).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode)
+                using var response = await _httpClient.GetAsync(readinessUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                var responseUri = response.RequestMessage?.RequestUri;
+                if (response.IsSuccessStatusCode && responseUri is not null &&
+                    responseUri.Scheme == readinessUri.Scheme &&
+                    string.Equals(responseUri.Host, readinessUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                    responseUri.Port == readinessUri.Port &&
+                    response.Content.Headers.ContentLength is not > 4096)
                 {
-                    return true;
+                    var body = await ReadBoundedReadinessBodyAsync(response.Content, cancellationToken).ConfigureAwait(false);
+                    using var document = System.Text.Json.JsonDocument.Parse(body);
+                    if (document.RootElement.TryGetProperty("token", out var token) &&
+                        string.Equals(token.GetString(), readinessToken, StringComparison.Ordinal) &&
+                        TryGetHasExited(process, out hasExited) && !hasExited)
+                    {
+                        return true;
+                    }
                 }
             }
             catch (HttpRequestException)
@@ -310,10 +457,11 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
             await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken).ConfigureAwait(false);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         return false;
     }
 
-    private static Process CreateProcess(string executablePath, string projectDirectory, int port)
+    private static Process CreateProcess(string executablePath, string projectDirectory, int port, string readinessToken)
     {
         var process = new Process
         {
@@ -332,55 +480,101 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
         process.StartInfo.ArgumentList.Add(projectDirectory);
         process.StartInfo.ArgumentList.Add("--config");
         process.StartInfo.ArgumentList.Add(Path.Combine("Config", "api.ps7api.json"));
-        process.StartInfo.ArgumentList.Add("--port");
-        process.StartInfo.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        process.StartInfo.ArgumentList.Add("--url");
+        process.StartInfo.ArgumentList.Add($"http://127.0.0.1:{port}");
+        process.StartInfo.ArgumentList.Add("--health-token");
+        process.StartInfo.ArgumentList.Add(readinessToken);
         return process;
     }
 
     private void AttachProcessHandlers(Process process, string operationId)
     {
-        process.OutputDataReceived += (_, eventArgs) => AddLog("stdout", eventArgs.Data);
-        process.ErrorDataReceived += (_, eventArgs) => AddLog("stderr", eventArgs.Data);
+        process.OutputDataReceived += (_, eventArgs) => AddLog(process, "stdout", eventArgs.Data);
+        process.ErrorDataReceived += (_, eventArgs) => AddLog(process, "stderr", eventArgs.Data);
         process.Exited += (_, _) =>
         {
-            if (_stopRequested)
+            ApiLocalTestHostStatus status;
+            bool stopping;
+            int? exitCode;
+            lock (_processOwnershipSync)
             {
-                return;
+                if (!ReferenceEquals(_process, process))
+                {
+                    return;
+                }
+
+                stopping = _stopRequested;
+                exitCode = SafeExitCode(process);
+                status = Snapshot(
+                    stopping ? ApiLocalTestHostState.NotRunning : ApiLocalTestHostState.Exited,
+                    stopping ? "Local API test host termination was observed." : "The local API test host exited unexpectedly.",
+                    _status.BaseUrl,
+                    _status.OpenApiUrl,
+                    _status.SwaggerUrl,
+                    _status.ProjectDirectory,
+                    null,
+                    exitCode);
+                _status = status;
             }
 
-            var exitCode = SafeExitCode(process);
-            DeveloperDiagnostics.LogWarning(
-                "ApiLocalTestHost",
-                "Local API test host exited unexpectedly.",
-                new Dictionary<string, object?>
-                {
-                    ["operationId"] = operationId,
-                    ["exitCode"] = exitCode
-                });
-            SetStatus(Snapshot(
-                ApiLocalTestHostState.Exited,
-                "The local API test host exited unexpectedly.",
-                _status.BaseUrl,
-                _status.OpenApiUrl,
-                _status.SwaggerUrl,
-                _status.ProjectDirectory,
-                null,
-                exitCode));
+            if (!stopping)
+            {
+                DeveloperDiagnostics.LogWarning(
+                    "ApiLocalTestHost",
+                    "Local API test host exited unexpectedly.",
+                    new Dictionary<string, object?>
+                    {
+                        ["operationId"] = operationId,
+                        ["exitCode"] = exitCode
+                    });
+            }
+            StatusChanged?.Invoke(this, status);
         };
     }
 
-    private async Task StopProcessUnderGateAsync(Process? process, CancellationToken cancellationToken)
+    private async Task<bool> StopProcessUnderGateAsync(Process? process, CancellationToken cancellationToken)
     {
-        _stopRequested = true;
+        lock (_processOwnershipSync)
+        {
+            _stopRequested = true;
+        }
         if (process is null)
         {
-            _process = null;
-            return;
+            lock (_processOwnershipSync)
+            {
+                _process = null;
+            }
+            _processStarted = false;
+            CleanupOwnedLocalTestWorkspace();
+            return true;
+        }
+
+        if (!ReferenceEquals(_process, process) || !_processStarted)
+        {
+            process.Dispose();
+            if (ReferenceEquals(_process, process))
+            {
+                lock (_processOwnershipSync)
+                {
+                    if (ReferenceEquals(_process, process))
+                    {
+                        _process = null;
+                    }
+                }
+                _processStarted = false;
+            }
+            CleanupOwnedLocalTestWorkspace();
+            return true;
         }
 
         try
         {
-            if (!process.HasExited)
+            if (!TryGetHasExited(process, out var hasExited))
+            {
+                return false;
+            }
+
+            if (!hasExited)
             {
                 process.Kill(entireProcessTree: true);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -390,7 +584,7 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            throw;
+            DeveloperDiagnostics.LogWarning("ApiLocalTestHost", "Local API process shutdown was canceled before exit could be verified.");
         }
         catch (Exception exception)
         {
@@ -399,40 +593,98 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                 exception,
                 "Local API test host process cleanup failed.");
         }
-        finally
+        if (TryGetHasExited(process, out var exited) && exited)
         {
             process.Dispose();
-            if (ReferenceEquals(_process, process))
+            lock (_processOwnershipSync)
             {
-                _process = null;
+                if (ReferenceEquals(_process, process))
+                {
+                    _process = null;
+                    _processStarted = false;
+                }
             }
+            CleanupOwnedLocalTestWorkspace();
+            return true;
         }
+
+        return false;
     }
 
     private void CleanupExitedProcessUnderGate()
     {
-        if (_process is null || !_process.HasExited)
+        if (_process is null)
+        {
+            return;
+        }
+
+        if (_processStarted && (!TryGetHasExited(_process, out var exited) || !exited))
         {
             return;
         }
 
         _process.Dispose();
-        _process = null;
+        lock (_processOwnershipSync)
+        {
+            _process = null;
+            _processStarted = false;
+        }
+        CleanupOwnedLocalTestWorkspace();
     }
 
-    private static string ResolveProjectDirectory(ApiLocalTestHostRequest request)
-    {
-        if (!string.IsNullOrWhiteSpace(request.ProjectDirectory))
-        {
-            return Path.GetFullPath(request.ProjectDirectory);
-        }
-
-        return Path.Combine(
+    private static string ResolveProjectDirectory()
+        => Path.Combine(
             ExternalProcessPathContract.ApplicationDataRoot,
             "Temp",
             "ApiLocalTest",
             Guid.NewGuid().ToString("N"),
             "project");
+
+    private void CleanupOwnedLocalTestWorkspace()
+    {
+        if (string.IsNullOrWhiteSpace(_localTestWorkspaceDirectory))
+        {
+            return;
+        }
+
+        var workspace = Path.GetFullPath(_localTestWorkspaceDirectory);
+        var root = Path.GetFullPath(Path.Combine(ExternalProcessPathContract.ApplicationDataRoot, "Temp", "ApiLocalTest"));
+        var relative = Path.GetRelativePath(root, workspace);
+        var segments = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (segments.Length != 2 || !Guid.TryParseExact(segments[0], "N", out _) ||
+            !string.Equals(segments[1], "project", StringComparison.OrdinalIgnoreCase))
+        {
+            DeveloperDiagnostics.LogWarning("ApiLocalTestHost", "Local test workspace cleanup was skipped because the path was outside its owned instance folder.");
+            return;
+        }
+
+        var instanceDirectory = Path.GetDirectoryName(workspace)!;
+        if (Directory.Exists(instanceDirectory))
+        {
+            if (!RecoverableArtifactTransaction.IsSafeDirectoryTree(instanceDirectory))
+            {
+                DeveloperDiagnostics.LogWarning("ApiLocalTestHost", "Local test workspace cleanup was skipped because the owned instance directory contains an unsafe path.");
+                return;
+            }
+
+            try
+            {
+                Directory.Delete(instanceDirectory, recursive: true);
+            }
+            catch (Exception exception)
+            {
+                DeveloperDiagnostics.LogException("ApiLocalTestHost", exception, "Owned local test workspace cleanup failed.");
+                return;
+            }
+        }
+
+        _localTestWorkspaceDirectory = null;
+    }
+
+    private static int? SafeProcessId(Process? process)
+    {
+        try { return process is { HasExited: false } ? process.Id : null; }
+        catch { return null; }
     }
 
     private static string ResolveHostExecutablePath(string? explicitPath)
@@ -489,23 +741,35 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
                ? configuration.OpenApi.EnableSwaggerUiForLocalTest
                : configuration.OpenApi.EnableSwaggerUiForPublishedApi);
 
-    private void AddLog(string streamName, string? line)
+    private void AddLog(Process process, string streamName, string? line)
     {
         if (line is null)
         {
             return;
         }
 
-        _logs.Add($"{streamName}: {line}");
-        SetStatus(Snapshot(
-            _status.State,
-            _status.StatusMessage,
-            _status.BaseUrl,
-            _status.OpenApiUrl,
-            _status.SwaggerUrl,
-            _status.ProjectDirectory,
-            _status.ProcessId,
-            _status.ExitCode));
+        ApiLocalTestHostStatus status;
+        lock (_processOwnershipSync)
+        {
+            if (!ReferenceEquals(_process, process))
+            {
+                return;
+            }
+
+            _logs.Add($"{streamName}: {line}");
+            status = Snapshot(
+                _status.State,
+                _status.StatusMessage,
+                _status.BaseUrl,
+                _status.OpenApiUrl,
+                _status.SwaggerUrl,
+                _status.ProjectDirectory,
+                _status.ProcessId,
+                _status.ExitCode);
+            _status = status;
+        }
+
+        StatusChanged?.Invoke(this, status);
     }
 
     private void SetStatus(
@@ -521,7 +785,10 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
 
     private void SetStatus(ApiLocalTestHostStatus status)
     {
-        _status = status;
+        lock (_processOwnershipSync)
+        {
+            _status = status;
+        }
         StatusChanged?.Invoke(this, status);
     }
 
@@ -547,15 +814,68 @@ public sealed class ApiLocalTestHostService : IApiLocalTestHostService
             Logs = _logs.Snapshot()
         };
 
-    private static int? SafeExitCode(Process process)
+    private static int? SafeExitCode(Process? process)
     {
+        if (process is null)
+        {
+            return null;
+        }
+
         try
         {
-            return process.HasExited ? process.ExitCode : null;
+            return TryGetHasExited(process, out var exited) && exited ? process.ExitCode : null;
         }
         catch
         {
             return null;
+        }
+    }
+
+    private static bool IsOwnedProcessRunning(Process process)
+        => TryGetHasExited(process, out var hasExited) && !hasExited;
+
+    private static bool TryGetHasExited(Process process, out bool hasExited)
+    {
+        try
+        {
+            hasExited = process.HasExited;
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            hasExited = false;
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            hasExited = true;
+            return true;
+        }
+    }
+
+    private static async Task<string> ReadBoundedReadinessBodyAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        const int maximumBytes = 4096;
+        await using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var body = new MemoryStream(capacity: maximumBytes);
+        var buffer = new byte[1024];
+        while (true)
+        {
+            var remainingWithOverflowProbe = checked(maximumBytes - (int)body.Length + 1);
+            var read = await source.ReadAsync(
+                buffer.AsMemory(0, Math.Min(buffer.Length, remainingWithOverflowProbe)),
+                cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return System.Text.Encoding.UTF8.GetString(body.GetBuffer(), 0, checked((int)body.Length));
+            }
+
+            if (body.Length + read > maximumBytes)
+            {
+                throw new InvalidDataException("The local API readiness response exceeded the 4096-byte limit.");
+            }
+
+            body.Write(buffer, 0, read);
         }
     }
 

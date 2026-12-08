@@ -39,9 +39,9 @@
     <Using Remove="System.Windows.Forms" />
     <PackageReference Include="PS7ScriptDesk.PrivateAvalonEdit" Version="6.3.2-g3.4d.p2.3.20261119.2" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
-    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.3.12" />
-    <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="2.1.9" />
-    <PackageReference Include="System.Management.Automation" Version="7.6.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="2.7.0" />
+    <PackageReference Include="System.Management.Automation" Version="7.6.10" />
   </ItemGroup>
 
   <ItemGroup>
@@ -70,8 +70,8 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
-    <Content Include="..\PS7ScriptDesk.PowerShell\Dependencies\PSScriptAnalyzer\1.25.0\**\*" Link="Dependencies\PSScriptAnalyzer\1.25.0\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\PS7ScriptDesk.PowerShell\Dependencies\PSES\4.7.0\**\*" Link="PSES\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\PS7ScriptDesk.PowerShell\Dependencies\PSScriptAnalyzer\1.25.0\**\*" Link="Dependencies\PSScriptAnalyzer\1.25.0\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\PS7ScriptDesk.PowerShell\Dependencies\PSES\4.7.0\**\*" Link="PSES\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="terminal\xterm.min.js">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>
@@ -242,6 +242,23 @@
              Targets="PublishRestApiProofHostRuntimeCatalogs;StageRestApiProofHostCatalogForShell"
              Properties="Configuration=$(Configuration);Platform=$(Platform);RuntimeIdentifier=$(RuntimeIdentifier);PlatformTarget=$(PlatformTarget);TargetFramework=$(TargetFramework);_ShellRestApiHostCatalogDestinationRoot=$(PublishDir)"
              BuildInParallel="false" />
+  </Target>
+
+  <Target Name="RegisterRestApiProofHostRuntimeCatalogsForDesktopBridge"
+          AfterTargets="PublishItemsOutputGroup"
+          Condition="'$(RuntimeIdentifier)' != '' and '$(PublishDir)' != ''">
+    <Error Condition="!Exists('$(PublishDir)RestApi\win-x64\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(PublishDir)RestApi\win-arm64\PS7ScriptDesk.RestApiProofHost.exe')"
+           Text="Both REST API runtime catalogs must be staged before Desktop Bridge collects the Shell publish output." />
+    <ItemGroup>
+      <PublishItemsOutputGroupOutputs Include="$(PublishDir)RestApi\win-x64\**\*">
+        <OutputPath>%(FullPath)</OutputPath>
+        <RelativePath>RestApi\win-x64\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
+      </PublishItemsOutputGroupOutputs>
+      <PublishItemsOutputGroupOutputs Include="$(PublishDir)RestApi\win-arm64\**\*">
+        <OutputPath>%(FullPath)</OutputPath>
+        <RelativePath>RestApi\win-arm64\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
+      </PublishItemsOutputGroupOutputs>
+    </ItemGroup>
   </Target>
 
   <Target Name="StageRestApiProofHostForShellDevelopment"

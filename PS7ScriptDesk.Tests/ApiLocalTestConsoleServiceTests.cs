@@ -1,4 +1,7 @@
 using System.Net.Http;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using PS7ScriptDesk.Domain.Models;
 using PS7ScriptDesk.Shell.Services;
 
@@ -183,6 +186,105 @@ public sealed class ApiLocalTestConsoleServiceTests
         Assert.EndsWith("...", large, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(ApiStreamingInvocationEventKind.InvocationCompleted, true, false)]
+    [InlineData(ApiStreamingInvocationEventKind.InvocationCanceled, false, true)]
+    [InlineData(ApiStreamingInvocationEventKind.InvocationFailed, false, false)]
+    public void StreamingTerminalClassification_PreservesDistinctOutcomes(ApiStreamingInvocationEventKind kind, bool succeeded, bool canceled)
+    {
+        Assert.True(ApiLocalTestTransportClient.IsTerminalEvent(kind));
+        Assert.Equal(succeeded, ApiLocalTestTransportClient.IsSuccessfulTerminalEvent(kind));
+        Assert.Equal(canceled, ApiLocalTestTransportClient.IsCanceledTerminalEvent(kind));
+    }
+
+    [Fact]
+    public async Task LocalTransport_DisablesRedirectsBeforeForwardingSyntheticCredential()
+    {
+        var originPort = GetFreePort();
+        var targetPort = GetFreePort();
+        using var origin = new HttpListener();
+        using var target = new HttpListener();
+        origin.Prefixes.Add($"http://127.0.0.1:{originPort}/");
+        target.Prefixes.Add($"http://127.0.0.1:{targetPort}/");
+        origin.Start();
+        target.Start();
+        var targetRequest = Task.Run(async () =>
+        {
+            try
+            {
+                var context = await target.GetContextAsync();
+                var credential = context.Request.Headers["X-API-Key"];
+                context.Response.Close();
+                return credential;
+            }
+            catch (HttpListenerException)
+            {
+                return null;
+            }
+        });
+        var originResponse = Task.Run(async () =>
+        {
+            var context = await origin.GetContextAsync();
+            context.Response.StatusCode = (int)HttpStatusCode.Redirect;
+            context.Response.RedirectLocation = $"http://127.0.0.1:{targetPort}/capture";
+            context.Response.Close();
+        });
+
+        var request = new ApiLocalTestRequest(
+            ApiTransport.Rest,
+            new Uri($"http://127.0.0.1:{originPort}/redirect"),
+            HttpMethod.Get,
+            null,
+            new Dictionary<string, string> { ["X-API-Key"] = "SYNTHETIC_REST_KEY_47" },
+            TimeSpan.FromSeconds(5));
+        var response = await new ApiLocalTestTransportClient().ExecuteAsync(request, _ => { }, _ => { }, CancellationToken.None);
+
+        Assert.False(response.Succeeded);
+        Assert.Equal((int)HttpStatusCode.Redirect, response.StatusCode);
+        var targetCompletion = await Task.WhenAny(targetRequest, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        Assert.NotSame(targetRequest, targetCompletion);
+        target.Stop();
+        Assert.Null(await targetRequest);
+        await originResponse;
+    }
+
+    [Fact]
+    public async Task LocalTransport_RejectsOversizedHttpResponse()
+    {
+        var port = GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        var responseTask = Task.Run(async () =>
+        {
+            var context = await listener.GetContextAsync();
+            context.Response.ContentLength64 = 1024 * 1024 + 1;
+            try
+            {
+                await context.Response.OutputStream.WriteAsync(new byte[1024 * 1024 + 1]);
+                await context.Response.OutputStream.FlushAsync();
+            }
+            catch (Exception exception) when (exception is IOException or HttpListenerException)
+            {
+                // The bounded client may close the response as soon as it rejects the declared size.
+            }
+            finally
+            {
+                context.Response.Abort();
+            }
+        });
+        var request = new ApiLocalTestRequest(
+            ApiTransport.Rest,
+            new Uri($"http://127.0.0.1:{port}/large"),
+            HttpMethod.Get,
+            null,
+            new Dictionary<string, string>(),
+            TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => new ApiLocalTestTransportClient().ExecuteAsync(request, _ => { }, _ => { }, CancellationToken.None));
+        await responseTask;
+    }
+
     [Fact]
     public void ErrorPresentation_UsesUserSafeMessagesForConnectionFailures()
     {
@@ -219,6 +321,13 @@ public sealed class ApiLocalTestConsoleServiceTests
 
     private static ApiLocalTestEventRow CreateRow(long sequence)
         => ApiLocalTestEventRow.FromEvent(CreateEvent(sequence, ApiStreamingInvocationEventKind.Output, sequence.ToString()));
+
+    private static int GetFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
 
     private sealed class FakeTransport : IApiLocalTestTransportClient
     {

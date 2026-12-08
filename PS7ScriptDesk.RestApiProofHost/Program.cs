@@ -10,7 +10,8 @@ try
     {
         Url = url,
         ContentRootPath = options.ContentRootPath,
-        ConfigurationRelativePath = options.ConfigurationRelativePath
+        ConfigurationRelativePath = options.ConfigurationRelativePath,
+        ReadinessToken = options.ReadinessToken
     });
     Console.WriteLine($"PS7 ScriptDesk REST API proof host listening on {host.BaseAddress}");
     await host.WaitForShutdownAsync();
@@ -21,7 +22,12 @@ catch (Exception ex) when (ex is not OperationCanceledException)
     Environment.ExitCode = 1;
 }
 
-internal sealed record RestApiProofHostCommandLine(int? Port, string? Url, string? ContentRootPath, string? ConfigurationRelativePath)
+internal sealed record RestApiProofHostCommandLine(
+    int? Port,
+    string? Url,
+    string? ContentRootPath,
+    string? ConfigurationRelativePath,
+    string? ReadinessToken)
 {
     public static RestApiProofHostCommandLine Parse(string[] args)
     {
@@ -29,6 +35,7 @@ internal sealed record RestApiProofHostCommandLine(int? Port, string? Url, strin
         string? url = null;
         string? contentRoot = null;
         string? configuration = null;
+        string? readinessToken = null;
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -58,9 +65,12 @@ internal sealed record RestApiProofHostCommandLine(int? Port, string? Url, strin
                 case "--config":
                     configuration = ReadValue();
                     break;
+                case "--health-token":
+                    readinessToken = ReadValue();
+                    break;
             }
         }
 
-        return new RestApiProofHostCommandLine(port, url, contentRoot, configuration);
+        return new RestApiProofHostCommandLine(port, url, contentRoot, configuration, readinessToken);
     }
 }

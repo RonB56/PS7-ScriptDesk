@@ -30,6 +30,24 @@ public sealed class RestApiProofHostTests
     }
 
     [Fact]
+    public async Task HealthEndpoint_IdentifiesTheLaunchedProcessWhenTokenIsConfigured()
+    {
+        const string token = "synthetic-readiness-token";
+        await using var host = await RestApiProofHostFactory.StartAsync(new RestApiProofHostOptions
+        {
+            Url = "http://127.0.0.1:0",
+            ReadinessToken = token
+        });
+        using var client = host.CreateClient();
+
+        using var response = await client.GetAsync("/healthz");
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(token, json.RootElement.GetProperty("token").GetString());
+    }
+
+    [Fact]
     public void ApiEndpointResolver_ResolvesEnabledEndpointIdsOnlyWithoutFunctionNameFallback()
     {
         var configuration = ApiPublishConfiguration.CreateDefaultForScriptPath("TestApi.ps1");
@@ -1140,6 +1158,69 @@ public sealed class RestApiProofHostTests
     }
 
     [Fact]
+    public async Task QueueMetrics_StopCountingInvocationWhenExecutionIsAdmitted()
+    {
+        await using var coordinator = await CreateCoordinatorAsync(
+            CreateRuntime(maxConcurrency: 1, queueLimit: 1, queueWaitTimeout: TimeSpan.FromSeconds(3)),
+            ["Invoke-Phase4Delay"]);
+        var first = coordinator.InvokeAsync(CreateDelayRequest("queue-metrics-first", 250), CancellationToken.None);
+        await WaitForActiveInvocationAsync(coordinator);
+        var second = coordinator.InvokeAsync(CreateDelayRequest("queue-metrics-second", 750), CancellationToken.None);
+
+        await WaitForInvocationMetricsAsync(coordinator, activeCount: 1, queuedCount: 1);
+        Assert.Equal(1, coordinator.CreateMetricsSnapshot().QueuedInvocationCount);
+
+        Assert.Equal(ApiInvocationStatus.Success, (await first).Status);
+        await WaitForInvocationMetricsAsync(coordinator, activeCount: 1, queuedCount: 0);
+        Assert.False(second.IsCompleted);
+        Assert.Equal(0, coordinator.CreateMetricsSnapshot().QueuedInvocationCount);
+
+        Assert.Equal(ApiInvocationStatus.Success, (await second).Status);
+        Assert.Equal(0, coordinator.CreateMetricsSnapshot().ActiveInvocationCount);
+        Assert.Equal(0, coordinator.CreateMetricsSnapshot().QueuedInvocationCount);
+    }
+
+    [Fact]
+    public async Task RepeatedQueueTimeouts_ReleaseAdmissionCapacityForLaterRequests()
+    {
+        await using var coordinator = await CreateCoordinatorAsync(
+            CreateRuntime(maxConcurrency: 1, queueLimit: 1, queueWaitTimeout: TimeSpan.FromMilliseconds(60)),
+            ["Invoke-Phase4Delay"]);
+        var active = coordinator.InvokeAsync(CreateDelayRequest("active-for-queue-timeouts", 500), CancellationToken.None);
+        await WaitForActiveInvocationAsync(coordinator);
+
+        var firstTimeout = await coordinator.InvokeAsync(CreateDelayRequest("first-queue-timeout", 10), CancellationToken.None);
+        var secondTimeout = await coordinator.InvokeAsync(CreateDelayRequest("second-queue-timeout", 10), CancellationToken.None);
+        var activeResult = await active;
+        var recovery = await coordinator.InvokeAsync(CreateDelayRequest("queue-recovery", 10), CancellationToken.None);
+
+        Assert.Equal(ApiInvocationStatus.QueueWaitTimedOut, firstTimeout.Status);
+        Assert.Equal(ApiInvocationStatus.QueueWaitTimedOut, secondTimeout.Status);
+        Assert.Equal(ApiInvocationStatus.Success, activeResult.Status);
+        Assert.Equal(ApiInvocationStatus.Success, recovery.Status);
+        Assert.Equal(2, coordinator.CreateMetricsSnapshot().QueueTimeoutCount);
+    }
+
+    [Fact]
+    public async Task QueuedCancellation_ReleasesAdmissionCapacityForLaterRequests()
+    {
+        await using var coordinator = await CreateCoordinatorAsync(
+            CreateRuntime(maxConcurrency: 1, queueLimit: 1, queueWaitTimeout: TimeSpan.FromSeconds(2)),
+            ["Invoke-Phase4Delay"]);
+        var active = coordinator.InvokeAsync(CreateDelayRequest("active-for-queued-cancel", 500), CancellationToken.None);
+        await WaitForActiveInvocationAsync(coordinator);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(60));
+
+        var canceled = await coordinator.InvokeAsync(CreateDelayRequest("queued-cancel", 10), cancellation.Token);
+        var activeResult = await active;
+        var recovery = await coordinator.InvokeAsync(CreateDelayRequest("queued-cancel-recovery", 10), CancellationToken.None);
+
+        Assert.Equal(ApiInvocationStatus.CallerCanceled, canceled.Status);
+        Assert.Equal(ApiInvocationStatus.Success, activeResult.Status);
+        Assert.Equal(ApiInvocationStatus.Success, recovery.Status);
+    }
+
+    [Fact]
     public async Task InvocationTimeout_StopsPowerShellRebuildsPoolAndAllowsRecovery()
     {
         await using var coordinator = await CreateCoordinatorAsync(
@@ -1222,9 +1303,10 @@ public sealed class RestApiProofHostTests
         await WaitForActiveInvocationAsync(coordinator);
 
         var shutdown = coordinator.DisposeAsync().AsTask();
+        var concurrentShutdown = coordinator.DisposeAsync().AsTask();
         var allInvocations = Task.WhenAll(tasks);
         var completed = await Task.WhenAny(allInvocations, Task.Delay(TimeSpan.FromSeconds(7)));
-        await shutdown;
+        await Task.WhenAll(shutdown, concurrentShutdown);
 
         Assert.Same(allInvocations, completed);
         Assert.True(tasks.All(task => task.IsCompleted));
@@ -1394,6 +1476,26 @@ public sealed class RestApiProofHostTests
         }
 
         throw new TimeoutException("Timed out waiting for an active invocation.");
+    }
+
+    private static async Task WaitForInvocationMetricsAsync(
+        PowerShellInvocationCoordinator coordinator,
+        int activeCount,
+        int queuedCount)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var metrics = coordinator.CreateMetricsSnapshot();
+            if (metrics.ActiveInvocationCount == activeCount && metrics.QueuedInvocationCount == queuedCount)
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        throw new TimeoutException($"Timed out waiting for active={activeCount}, queued={queuedCount}.");
     }
 
     private static string ResolveProofScriptPath()

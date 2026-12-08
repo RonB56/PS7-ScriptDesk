@@ -117,6 +117,107 @@ public sealed class RestApiLocalTestHostServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task DisposeAsync_ConcurrentCallersObserveOwnedProcessTeardown()
+    {
+        var service = new ApiLocalTestHostService();
+        var started = await service.StartAsync(CreateRequest("ConcurrentDispose"));
+        Assert.True(started.Succeeded, started.DetailedLog);
+        var processId = started.Status.ProcessId!.Value;
+
+        var first = Task.Run(async () => await service.DisposeAsync());
+        var second = Task.Run(async () => await service.DisposeAsync());
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitForProcessExitAsync(processId);
+    }
+
+    [Fact]
+    public async Task StartAsync_InvalidExecutableCleansUnstartedProcessAndCanRetry()
+    {
+        await using var service = new ApiLocalTestHostService();
+        var invalidExecutable = Path.Combine(_testDirectory, "invalid-host.exe");
+        await File.WriteAllTextAsync(invalidExecutable, "not a Windows executable");
+
+        var failed = await service.StartAsync(CreateRequest("InvalidExecutable", hostExecutablePath: invalidExecutable));
+
+        Assert.False(failed.Succeeded);
+        Assert.Equal(ApiLocalTestHostState.Failed, failed.Status.State);
+        Assert.Null(failed.Status.ProcessId);
+        Assert.False(string.IsNullOrWhiteSpace(failed.Status.ProjectDirectory));
+        Assert.False(Directory.Exists(failed.Status.ProjectDirectory));
+
+        var retry = await service.StartAsync(CreateRequest("InvalidExecutableRetry"));
+        Assert.True(retry.Succeeded, retry.DetailedLog);
+        await service.StopAsync();
+    }
+
+    [Fact]
+    public async Task StartAsync_FailedGenerationDoesNotLeaveScratchWorkspace()
+    {
+        await using var service = new ApiLocalTestHostService();
+        var request = CreateRequest("FailedGeneration");
+        await File.WriteAllTextAsync(request.SourceScriptPath, "function {");
+
+        var result = await service.StartAsync(request);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ApiLocalTestHostState.Failed, result.Status.State);
+        Assert.False(string.IsNullOrWhiteSpace(result.Status.ProjectDirectory));
+        Assert.False(Directory.Exists(result.Status.ProjectDirectory));
+    }
+
+    [Fact]
+    public async Task StartAsync_CancellationAfterChildLaunchStopsOwnedProcess()
+    {
+        await using var service = new ApiLocalTestHostService();
+        using var cancellation = new CancellationTokenSource();
+        int? processId = null;
+        service.StatusChanged += (_, status) =>
+        {
+            if (status.State == ApiLocalTestHostState.Starting &&
+                status.StatusMessage == "Waiting for local API readiness.")
+            {
+                processId = status.ProcessId;
+                cancellation.Cancel();
+            }
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => service.StartAsync(CreateRequest("CancelAfterLaunch"), cancellation.Token));
+
+        Assert.NotNull(processId);
+        await WaitForProcessExitAsync(processId.Value);
+        Assert.Equal(ApiLocalTestHostState.NotRunning, service.CurrentStatus.State);
+    }
+
+    [Fact]
+    public async Task StartAsync_RejectsChunkedOversizedHealthResponseAtByteLimit()
+    {
+        var stream = new MeteredNonSeekableStream(Enumerable.Repeat((byte)'x', 20_000).ToArray());
+        using var httpClient = new HttpClient(new FixedResponseHandler(stream)) { Timeout = Timeout.InfiniteTimeSpan };
+        await using var service = new ApiLocalTestHostService(new ApiProjectGenerator(), httpClient);
+
+        var result = await service.StartAsync(CreateRequest("OversizedChunkedHealth"));
+
+        Assert.False(result.Succeeded);
+        Assert.NotEqual(ApiLocalTestHostState.Running, result.Status.State);
+        Assert.Equal(4097, stream.BytesRead);
+    }
+
+    [Fact]
+    public async Task StartAsync_RejectsMalformedHealthResponsePredictably()
+    {
+        var stream = new MeteredNonSeekableStream(Encoding.UTF8.GetBytes("{malformed"));
+        using var httpClient = new HttpClient(new FixedResponseHandler(stream)) { Timeout = Timeout.InfiniteTimeSpan };
+        await using var service = new ApiLocalTestHostService(new ApiProjectGenerator(), httpClient);
+
+        var result = await service.StartAsync(CreateRequest("MalformedHealth"));
+
+        Assert.False(result.Succeeded);
+        Assert.NotEqual(ApiLocalTestHostState.Running, result.Status.State);
+        Assert.True(stream.BytesRead <= 4096);
+    }
+
+    [Fact]
     public async Task ChildExit_UpdatesStatusWithoutKillingUnrelatedProcesses()
     {
         await using var service = new ApiLocalTestHostService();
@@ -166,6 +267,62 @@ public sealed class RestApiLocalTestHostServiceTests : IDisposable
         {
             await WaitForProcessExitAsync(processId);
         }
+    }
+
+    [Fact]
+    public async Task StartAsync_RejectsHealthResponseFromAnotherLocalProcess()
+    {
+        await using var service = new ApiLocalTestHostService();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+
+        using var unrelatedListener = new HttpListener();
+        unrelatedListener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        unrelatedListener.Start();
+        var responseTask = Task.Run(async () =>
+        {
+            var context = await unrelatedListener.GetContextAsync();
+            context.Response.ContentType = "application/json";
+            var body = Encoding.UTF8.GetBytes("{\"status\":\"Ready\"}");
+            await context.Response.OutputStream.WriteAsync(body);
+            context.Response.Close();
+        });
+
+        var result = await service.StartAsync(CreateRequest("UnrelatedHealth", port: port, readinessTimeout: TimeSpan.FromSeconds(5)));
+
+        Assert.False(result.Succeeded);
+        Assert.NotEqual(ApiLocalTestHostState.Running, result.Status.State);
+        await Task.WhenAny(responseTask, Task.Delay(TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
+    public async Task ConcurrentInstances_UseIsolatedWorkspacesAndPreservePermanentExportDirectory()
+    {
+        var permanentExportDirectory = Path.Combine(_testDirectory, "PermanentExport");
+        Directory.CreateDirectory(permanentExportDirectory);
+        var sentinelPath = Path.Combine(permanentExportDirectory, "owner-file.txt");
+        await File.WriteAllTextAsync(sentinelPath, "preserve this export");
+
+        await using var firstService = new ApiLocalTestHostService();
+        await using var secondService = new ApiLocalTestHostService();
+        var first = await firstService.StartAsync(CreateRequest("ConcurrentOne", projectDirectory: permanentExportDirectory));
+        Assert.True(first.Succeeded, first.DetailedLog);
+        var second = await secondService.StartAsync(CreateRequest("ConcurrentTwo", projectDirectory: permanentExportDirectory));
+        Assert.True(second.Succeeded, second.DetailedLog);
+
+        Assert.NotEqual(Path.GetFullPath(permanentExportDirectory), Path.GetFullPath(first.Status.ProjectDirectory));
+        Assert.NotEqual(Path.GetFullPath(permanentExportDirectory), Path.GetFullPath(second.Status.ProjectDirectory));
+        Assert.NotEqual(Path.GetFullPath(first.Status.ProjectDirectory), Path.GetFullPath(second.Status.ProjectDirectory));
+        Assert.Equal("preserve this export", await File.ReadAllTextAsync(sentinelPath));
+
+        await firstService.StopAsync();
+        await secondService.StopAsync();
+
+        Assert.False(Directory.Exists(first.Status.ProjectDirectory));
+        Assert.False(Directory.Exists(second.Status.ProjectDirectory));
+        Assert.Equal("preserve this export", await File.ReadAllTextAsync(sentinelPath));
     }
 
     [Fact]
@@ -246,13 +403,14 @@ public sealed class RestApiLocalTestHostServiceTests : IDisposable
         string scenarioName,
         int? port = null,
         TimeSpan? readinessTimeout = null,
-        string? hostExecutablePath = null)
+        string? hostExecutablePath = null,
+        string? projectDirectory = null)
     {
         var scriptPath = WritePhase8Script($"{scenarioName}.ps1");
         return new ApiLocalTestHostRequest(
             scriptPath,
             CreatePhase8Configuration(scriptPath),
-            Path.Combine(_testDirectory, scenarioName, "Generated"),
+            projectDirectory ?? Path.Combine(_testDirectory, scenarioName, "Generated"),
             "Phase8LocalApi",
             port,
             readinessTimeout,
@@ -323,13 +481,26 @@ public sealed class RestApiLocalTestHostServiceTests : IDisposable
 
     private static string ResolveProofHostExecutable()
     {
+        var currentRuntimeCandidate = Path.Combine(AppContext.BaseDirectory, "PS7ScriptDesk.RestApiProofHost.exe");
+        if (IsRunnableHostCandidate(currentRuntimeCandidate))
+        {
+            return currentRuntimeCandidate;
+        }
+
+        var isReleaseRuntime = AppContext.BaseDirectory.IndexOf(
+            Path.DirectorySeparatorChar + "Release" + Path.DirectorySeparatorChar,
+            StringComparison.OrdinalIgnoreCase) >= 0;
+        var configurations = isReleaseRuntime ? new[] { "Release", "Debug" } : new[] { "Debug", "Release" };
         var current = new DirectoryInfo(AppContext.BaseDirectory);
         while (current is not null)
         {
+            foreach (var configuration in configurations)
             foreach (var candidate in new[]
             {
-                Path.Combine(current.FullName, "PS7ScriptDesk.RestApiProofHost", "bin", "Debug", "net10.0", "PS7ScriptDesk.RestApiProofHost.exe"),
-                Path.Combine(current.FullName, "PS7ScriptDesk.RestApiProofHost", "bin", "Debug", "net10.0", "win-x64", "PS7ScriptDesk.RestApiProofHost.exe")
+                Path.Combine(current.FullName, "PS7ScriptDesk.RestApiProofHost", "bin", "x64", configuration, "net10.0", "win-x64", "PS7ScriptDesk.RestApiProofHost.exe"),
+                Path.Combine(current.FullName, "PS7ScriptDesk.RestApiProofHost", "bin", "x64", configuration, "net10.0", "PS7ScriptDesk.RestApiProofHost.exe"),
+                Path.Combine(current.FullName, "PS7ScriptDesk.RestApiProofHost", "bin", configuration, "net10.0", "win-x64", "PS7ScriptDesk.RestApiProofHost.exe"),
+                Path.Combine(current.FullName, "PS7ScriptDesk.RestApiProofHost", "bin", configuration, "net10.0", "PS7ScriptDesk.RestApiProofHost.exe")
             })
             {
                 if (IsRunnableHostCandidate(candidate))
@@ -339,12 +510,6 @@ public sealed class RestApiLocalTestHostServiceTests : IDisposable
             }
 
             current = current.Parent;
-        }
-
-        var baseCandidate = Path.Combine(AppContext.BaseDirectory, "PS7ScriptDesk.RestApiProofHost.exe");
-        if (IsRunnableHostCandidate(baseCandidate))
-        {
-            return baseCandidate;
         }
 
         throw new FileNotFoundException("Could not locate the REST API proof host executable.");
@@ -419,6 +584,56 @@ public sealed class RestApiLocalTestHostServiceTests : IDisposable
         }
 
         throw new TimeoutException("The expected local API test host status was not observed.");
+    }
+
+    private sealed class FixedResponseHandler(Stream body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new StreamContent(body)
+            };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class MeteredNonSeekableStream(byte[] content) : Stream
+    {
+        private int _offset;
+
+        public int BytesRead { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = Math.Min(count, content.Length - _offset);
+            Array.Copy(content, _offset, buffer, offset, read);
+            _offset += read;
+            BytesRead += read;
+            return read;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var read = Math.Min(buffer.Length, content.Length - _offset);
+            content.AsMemory(_offset, read).CopyTo(buffer);
+            _offset += read;
+            BytesRead += read;
+            return ValueTask.FromResult(read);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private const string Phase8ScriptSource = """

@@ -23,17 +23,78 @@ The MIT License permits use, copying, modification, distribution, sublicensing, 
 xterm.js
 ============================================================
 
-Project:
-xterm.js
+Upstream project: https://github.com/xtermjs/xterm.js
+Official packages and maintained runtime assets:
+- @xterm/xterm@6.0.0: PS7ScriptDesk.Shell/terminal/xterm.min.js and xterm.css
+- @xterm/addon-fit@0.11.0: PS7ScriptDesk.Shell/terminal/xterm-addon-fit.min.js
+- @xterm/addon-web-links@0.12.0: PS7ScriptDesk.Shell/terminal/xterm-addon-web-links.min.js
 
-License:
-MIT License
+Each component is distributed under the MIT License. The complete upstream license texts and copyright notices follow.
 
-Notice:
-xterm.js and related add-ons are used for terminal display/functionality in PS7 ScriptDesk.
+--- @xterm/xterm@6.0.0 ---
+Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
+Copyright (c) 2012-2013, Christopher Jeffrey (https://github.com/chjj/)
 
-The MIT License permits use, copying, modification, distribution, sublicensing, and sale of the software, provided the copyright and permission notice are included with copies or substantial portions of the software.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--- @xterm/addon-fit@0.11.0 ---
+Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--- @xterm/addon-web-links@0.12.0 ---
+Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ============================================================
 Microsoft Edge WebView2
 ============================================================
@@ -42,13 +103,38 @@ Project:
 Microsoft Edge WebView2 / Microsoft.Web.WebView2
 
 License:
-Microsoft software license terms / redistributable component license terms
+BSD-3-Clause-style license (Microsoft Corporation copyright and redistribution conditions; version 1.0.4370.26 package `LICENSE.txt`).
 
 Notice:
-Microsoft Edge WebView2 components are used to host web-based UI content inside PS7 ScriptDesk.
+Microsoft.Web.WebView2 is used to host web-based UI content inside PS7 ScriptDesk. The following license notice is reproduced from the versioned package license file:
 
-WebView2 is provided by Microsoft and is used under Microsoft’s applicable license terms.
+Copyright (C) Microsoft Corporation. All rights reserved.
 
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ============================================================
 Microsoft PowerShell / System.Management.Automation
 ============================================================
@@ -106,7 +192,6 @@ Microsoft.CodeAnalysis.CSharp
 Microsoft.Management.Infrastructure
 Microsoft.Management.Infrastructure.CimCmdlets
 Microsoft.Management.Infrastructure.Runtime.Unix
-Microsoft.Management.Infrastructure.Runtime.Win
 Microsoft.PowerShell.CoreCLR.Eventing
 Microsoft.PowerShell.Native
 Microsoft.Security.Extensions
@@ -158,6 +243,19 @@ These packages are brought in by the PowerShell automation and REST API local te
 The MIT License permits use, copying, modification, distribution, sublicensing, and sale of the software, provided the copyright and permission notice are included with copies or substantial portions of the software.
 
 ============================================================
+Microsoft.Management.Infrastructure.Runtime.Win 3.0.0
+============================================================
+
+Project:
+Microsoft.Management.Infrastructure.Runtime.Win 3.0.0
+
+License:
+Microsoft software license terms (package contains LICENSE.txt)
+
+Notice:
+This package is included as a Windows PowerShell SDK runtime dependency. The applicable license terms are provided in the package's LICENSE.txt file.
+
+============================================================
 Microsoft .NET / ASP.NET Core / WPF / Windows desktop runtime components
 ============================================================
 
@@ -169,6 +267,21 @@ Microsoft software license terms
 
 Notice:
 PS7 ScriptDesk is built using Microsoft .NET, ASP.NET Core, and Windows desktop technologies. Runtime components included with the application or REST API local test host, when present, are provided under Microsoft’s applicable license terms.
+
+============================================================
+Windows App SDK 2.7.0
+============================================================
+
+Projects:
+Microsoft.WindowsAppSDK.Base 2.7.0
+Microsoft.WindowsAppSDK.Foundation 2.7.0
+Microsoft.WindowsAppSDK.InteractiveExperiences 2.7.0
+
+License:
+Microsoft Windows App SDK software license terms (versioned package license.txt files)
+
+Notice:
+These packages provide Windows App SDK runtime components. Their package license terms permit redistribution of the binplaced runtime files as described by the applicable Windows App SDK package license.
 
 ============================================================
 PSScriptAnalyzer 1.25.0

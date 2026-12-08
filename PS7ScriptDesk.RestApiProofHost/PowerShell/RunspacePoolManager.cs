@@ -11,13 +11,16 @@ public sealed class RunspacePoolManager : IAsyncDisposable
     private const string UtilityModuleName = "Microsoft.PowerShell.Utility";
 
     private readonly SemaphoreSlim _stateGate = new(1, 1);
+    private readonly object _disposeSync = new();
     private readonly ILogger<RunspacePoolManager>? _logger;
     private readonly HashSet<string> _allowedFunctionNames = new(StringComparer.OrdinalIgnoreCase);
     private PoolState? _state;
     private string _scriptPath = string.Empty;
+    private string _scriptContent = string.Empty;
     private int _minimumRunspaces = 1;
     private int _maximumRunspaces = Math.Max(1, Math.Min(Environment.ProcessorCount, 4));
     private bool _disposed;
+    private Task? _disposeTask;
 
     public RunspacePoolManager(ILogger<RunspacePoolManager>? logger = null)
     {
@@ -34,8 +37,22 @@ public sealed class RunspacePoolManager : IAsyncDisposable
         IEnumerable<string> requiredFunctionNames,
         ApiRuntimeOptions runtimeOptions,
         CancellationToken cancellationToken)
+        => await InitializeAsync(
+            scriptPath,
+            await File.ReadAllTextAsync(scriptPath, cancellationToken).ConfigureAwait(false),
+            requiredFunctionNames,
+            runtimeOptions,
+            cancellationToken).ConfigureAwait(false);
+
+    public async Task InitializeAsync(
+        string scriptPath,
+        string scriptContent,
+        IEnumerable<string> requiredFunctionNames,
+        ApiRuntimeOptions runtimeOptions,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scriptPath);
+        ArgumentNullException.ThrowIfNull(scriptContent);
         ArgumentNullException.ThrowIfNull(requiredFunctionNames);
         ArgumentNullException.ThrowIfNull(runtimeOptions);
 
@@ -49,6 +66,7 @@ public sealed class RunspacePoolManager : IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _scriptPath = Path.GetFullPath(scriptPath);
+            _scriptContent = scriptContent;
             _minimumRunspaces = Math.Max(1, runtimeOptions.RunspacePoolMinimum);
             var defaultMaximum = Math.Max(1, Math.Min(Environment.ProcessorCount, 4));
             _maximumRunspaces = runtimeOptions.RunspacePoolMaximum > 0
@@ -60,6 +78,11 @@ public sealed class RunspacePoolManager : IAsyncDisposable
             foreach (var functionName in requiredFunctionNames.Where(name => !string.IsNullOrWhiteSpace(name)).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 _allowedFunctionNames.Add(functionName.Trim());
+            }
+
+            if (_state is { ActiveLeases: > 0 })
+            {
+                throw new InvalidOperationException("The existing runspace pool still has active leases.");
             }
 
             _state?.Pool.Dispose();
@@ -154,43 +177,75 @@ public sealed class RunspacePoolManager : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        PoolState? stateToDispose = null;
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-        while (true)
+        lock (_disposeSync)
         {
-            await _stateGate.WaitAsync();
-            try
+            if (_disposeTask is { IsCompleted: false } pending ||
+                _disposeTask is { IsCompletedSuccessfully: true })
             {
-                if (_disposed && _state is null)
-                {
-                    return;
-                }
-
-                _disposed = true;
-                if (_state is null)
-                {
-                    return;
-                }
-
-                _state.RetireWhenIdle = true;
-                if (_state.ActiveLeases == 0 || DateTimeOffset.UtcNow >= deadline)
-                {
-                    stateToDispose = _state;
-                    _state = null;
-                    break;
-                }
-            }
-            finally
-            {
-                _stateGate.Release();
+                return new ValueTask(_disposeTask);
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(25));
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeTask = completion.Task;
+            _ = CompleteDisposalAsync(completion);
+            return new ValueTask(completion.Task);
         }
+    }
 
-        DisposePool(stateToDispose);
+    private async Task CompleteDisposalAsync(TaskCompletionSource completion)
+    {
+        try
+        {
+            while (true)
+            {
+                await _stateGate.WaitAsync().ConfigureAwait(false);
+                var complete = false;
+                try
+                {
+                    _disposed = true;
+                    if (_state is null)
+                    {
+                        complete = true;
+                    }
+                    else
+                    {
+                        _state.RetireWhenIdle = true;
+                        if (_state.ActiveLeases == 0)
+                        {
+                            var stateToDispose = _state;
+                            DisposePool(stateToDispose);
+                            _state = null;
+                            complete = true;
+                        }
+                    }
+                }
+                finally
+                {
+                    _stateGate.Release();
+                }
+
+                if (complete)
+                {
+                    completion.TrySetResult();
+                    return;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(25)).ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception)
+        {
+            completion.TrySetException(exception);
+            lock (_disposeSync)
+            {
+                if (ReferenceEquals(_disposeTask, completion.Task))
+                {
+                    _disposeTask = null;
+                }
+            }
+        }
     }
 
     private void RebuildCurrentPoolUnderGate()
@@ -269,7 +324,7 @@ public sealed class RunspacePoolManager : IAsyncDisposable
 
     private void AddScriptFunctions(InitialSessionState initialSessionState)
     {
-        var ast = Parser.ParseFile(_scriptPath, out _, out var errors);
+        var ast = Parser.ParseInput(_scriptContent, _scriptPath, out _, out var errors);
         if (errors.Length > 0)
         {
             throw new InvalidOperationException("The proof host sample script contains parse errors.");
@@ -380,7 +435,7 @@ public sealed class RunspacePoolLease : IAsyncDisposable
 {
     private readonly RunspacePoolManager _owner;
     private readonly RunspacePoolManager.PoolState _state;
-    private bool _disposed;
+    private int _disposed;
 
     internal RunspacePoolLease(RunspacePoolManager owner, RunspacePoolManager.PoolState state)
     {
@@ -394,12 +449,11 @@ public sealed class RunspacePoolLease : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         await _owner.ReleaseLeaseAsync(_state, RequestPoolRebuild);
     }
 }

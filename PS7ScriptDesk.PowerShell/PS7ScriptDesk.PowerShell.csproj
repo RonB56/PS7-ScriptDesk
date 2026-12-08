@@ -15,7 +15,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.Management.Automation" Version="7.6.2" />
+    <PackageReference Include="System.Management.Automation" Version="7.6.10" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.15" />
+    <PackageReference Include="System.Security.Cryptography.Xml" Version="10.0.15" />
   </ItemGroup>
 
   <ItemGroup>
@@ -40,6 +42,8 @@
     <EmbeddedResource Include="..\PS7ScriptDesk.Domain\Models\ApiMetadataResult.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.Domain.Models.ApiMetadataResult.cs" />
     <EmbeddedResource Include="..\PS7ScriptDesk.Application\Interfaces\IApiMetadataService.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.Application.Interfaces.IApiMetadataService.cs" />
     <EmbeddedResource Include="..\PS7ScriptDesk.Application\Interfaces\IApiPublishConfigurationValidator.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.Application.Interfaces.IApiPublishConfigurationValidator.cs" />
+    <EmbeddedResource Include="..\PS7ScriptDesk.Application\Services\ApiAuthenticationIntentPolicy.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiAuthenticationIntentPolicy.cs" />
+    <EmbeddedResource Include="..\PS7ScriptDesk.Application\Services\ApiPublishConfigurationReconciler.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiPublishConfigurationReconciler.cs" />
     <EmbeddedResource Include="..\PS7ScriptDesk.Application\Services\ApiPublishConfigurationValidator.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiPublishConfigurationValidator.cs" />
     <EmbeddedResource Include="..\PS7ScriptDesk.Application\Services\ApiParameterValueConverter.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiParameterValueConverter.cs" />
     <EmbeddedResource Include="Services\PowerShellApiMetadataService.cs" LogicalName="PS7ScriptDesk.ApiProjectRuntime.PowerShell.Services.PowerShellApiMetadataService.cs" />

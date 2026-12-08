@@ -15,8 +15,8 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
 {
     private const string MarkerFileName = ".ps7scriptdesk-generated-api";
     private const string OwnershipManifestFileName = ".ps7scriptdesk-owned-files.json";
-    private const string PowerShellSdkVersion = "7.6.2";
-    private const string PowerShellHostedRuntimeVersion = "7.6.1";
+    private const string SystemManagementAutomationPackageVersion = "7.6.10";
+    private const string MicrosoftPowerShellSdkPackageVersion = "7.6.10";
     private static readonly TimeSpan[] FileSystemRetryDelays =
     [
         TimeSpan.FromMilliseconds(50),
@@ -34,6 +34,8 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
         new("PS7ScriptDesk.ApiProjectRuntime.Domain.Models.ApiMetadataResult.cs", "Runtime/PS7ScriptDesk.Domain/Models/ApiMetadataResult.cs"),
         new("PS7ScriptDesk.ApiProjectRuntime.Application.Interfaces.IApiMetadataService.cs", "Runtime/PS7ScriptDesk.Application/Interfaces/IApiMetadataService.cs"),
         new("PS7ScriptDesk.ApiProjectRuntime.Application.Interfaces.IApiPublishConfigurationValidator.cs", "Runtime/PS7ScriptDesk.Application/Interfaces/IApiPublishConfigurationValidator.cs"),
+        new("PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiAuthenticationIntentPolicy.cs", "Runtime/PS7ScriptDesk.Application/Services/ApiAuthenticationIntentPolicy.cs"),
+        new("PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiPublishConfigurationReconciler.cs", "Runtime/PS7ScriptDesk.Application/Services/ApiPublishConfigurationReconciler.cs"),
         new("PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiPublishConfigurationValidator.cs", "Runtime/PS7ScriptDesk.Application/Services/ApiPublishConfigurationValidator.cs"),
         new("PS7ScriptDesk.ApiProjectRuntime.Application.Services.ApiParameterValueConverter.cs", "Runtime/PS7ScriptDesk.Application/Services/ApiParameterValueConverter.cs"),
         new("PS7ScriptDesk.ApiProjectRuntime.PowerShell.Services.PowerShellApiMetadataService.cs", "Runtime/PS7ScriptDesk.PowerShell/Services/PowerShellApiMetadataService.cs"),
@@ -97,7 +99,8 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
                 : null;
             var projectName = MakeProjectName(request.ProjectName);
             var scriptFileName = MakeScriptFileName(request.SourceScriptPath);
-            var scriptContent = await ReadScriptForMetadataAsync(request.SourceScriptPath, cancellationToken).ConfigureAwait(false);
+            var scriptSnapshot = await ReadScriptSnapshotAsync(request.SourceScriptPath, cancellationToken).ConfigureAwait(false);
+            var scriptContent = DecodeScriptSnapshot(scriptSnapshot);
             var metadata = new PowerShellApiMetadataService().Analyze(scriptContent);
             var validation = new ApiPublishConfigurationValidator().Validate(request.Configuration, metadata);
 
@@ -157,7 +160,7 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
                     stagingDirectory,
                     projectName,
                     scriptFileName,
-                    request.SourceScriptPath,
+                    scriptSnapshot,
                     request.Configuration,
                     runtimeSources,
                     cancellationToken).ConfigureAwait(false);
@@ -245,7 +248,7 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
         string projectDirectory,
         string projectName,
         string scriptFileName,
-        string sourceScriptPath,
+        byte[] scriptSnapshot,
         ApiPublishConfiguration configuration,
         IReadOnlyDictionary<string, string> runtimeSources,
         CancellationToken cancellationToken)
@@ -256,7 +259,7 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
         WriteUtf8(Path.Combine(projectDirectory, "appsettings.json"), BuildAppSettings());
         WriteUtf8(Path.Combine(projectDirectory, "Properties", "launchSettings.json"), BuildLaunchSettings(projectName));
         WriteConfiguration(Path.Combine(projectDirectory, "Config", "api.ps7api.json"), configuration, scriptFileName);
-        CopyScriptExact(sourceScriptPath, Path.Combine(projectDirectory, "Scripts", scriptFileName));
+        WriteScriptSnapshot(scriptSnapshot, Path.Combine(projectDirectory, "Scripts", scriptFileName));
 
         foreach (var sourceFile in RuntimeSourceFiles.OrderBy(file => file.OutputPath, StringComparer.Ordinal))
         {
@@ -357,6 +360,9 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
                Directory.EnumerateFiles(Path.Combine(directory, "Scripts"), "*.ps1", SearchOption.TopDirectoryOnly).Any() &&
                IsUnmodifiedGeneratedProject(directory, overwriteRequested: true);
     }
+
+    internal static bool IsSafeOwnedLocalTestProject(string directory)
+        => RecoverableArtifactTransaction.IsSafeDirectoryTree(directory) && ValidateGeneratedProject(directory);
 
     private static void WriteOwnershipManifest(string directory)
     {
@@ -481,17 +487,23 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
                ?? throw new InvalidOperationException("The API publish configuration could not be cloned.");
     }
 
-    private static async Task<string> ReadScriptForMetadataAsync(string path, CancellationToken cancellationToken)
+    private static async Task<byte[]> ReadScriptSnapshotAsync(string path, CancellationToken cancellationToken)
     {
-        using var stream = File.OpenRead(path);
-        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
     }
 
-    private static void CopyScriptExact(string sourcePath, string destinationPath)
+    private static string DecodeScriptSnapshot(byte[] snapshot)
+    {
+        using var stream = new MemoryStream(snapshot, writable: false);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
+    private static void WriteScriptSnapshot(byte[] snapshot, string destinationPath)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? throw new InvalidOperationException("The script destination directory could not be resolved."));
-        File.Copy(sourcePath, destinationPath, overwrite: false);
+        using var stream = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        stream.Write(snapshot);
     }
 
     private static string ReadEmbeddedRuntimeSource(string resourceName)
@@ -623,18 +635,22 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <WarningsAsErrors>$(WarningsAsErrors);NU1900;NU1905</WarningsAsErrors>
     <AssemblyName>{Xml(projectName)}</AssemblyName>
     <RootNamespace>{Xml(projectName)}</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.Management.Automation" Version="{PowerShellSdkVersion}" />
-    <PackageReference Include="Microsoft.PowerShell.SDK" Version="{PowerShellHostedRuntimeVersion}" />
+    <PackageReference Include="System.Management.Automation" Version="{SystemManagementAutomationPackageVersion}" />
+    <PackageReference Include="Microsoft.PowerShell.SDK" Version="{MicrosoftPowerShellSdkPackageVersion}" />
   </ItemGroup>
 
   <ItemGroup>
     <Content Update="Config\api.ps7api.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Update="Scripts\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Scripts\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
 """;
@@ -644,11 +660,17 @@ public sealed class ApiProjectGenerator : IApiProjectGenerator
 using PS7ScriptDesk.RestApiProofHost.Hosting;
 
 var url = "http://127.0.0.1:5274";
+string? readinessToken = null;
 for (var index = 0; index < args.Length; index++)
 {
-    if (string.Equals(args[index], "--url", StringComparison.Ordinal) && index + 1 < args.Length)
+    if ((string.Equals(args[index], "--url", StringComparison.Ordinal) ||
+         string.Equals(args[index], "--urls", StringComparison.Ordinal)) && index + 1 < args.Length)
     {
         url = args[++index];
+    }
+    else if (string.Equals(args[index], "--health-token", StringComparison.Ordinal) && index + 1 < args.Length)
+    {
+        readinessToken = args[++index];
     }
 }
 
@@ -656,7 +678,8 @@ await using var host = await RestApiProofHostFactory.StartAsync(new RestApiProof
 {
     Url = url,
     ContentRootPath = AppContext.BaseDirectory,
-    ConfigurationRelativePath = Path.Combine("Config", "api.ps7api.json")
+    ConfigurationRelativePath = Path.Combine("Config", "api.ps7api.json"),
+    ReadinessToken = readinessToken
 });
 Console.WriteLine($"PS7 ScriptDesk API listening on {host.BaseAddress}");
 await host.WaitForShutdownAsync();

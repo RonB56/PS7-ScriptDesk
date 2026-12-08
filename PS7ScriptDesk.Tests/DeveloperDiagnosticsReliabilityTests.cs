@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.IO.Compression;
 using PS7ScriptDesk.Application.Diagnostics;
 using PS7ScriptDesk.Domain.Models;
 using Xunit;
@@ -193,6 +194,62 @@ public sealed class DeveloperDiagnosticsReliabilityTests
 
         Assert.Equal(600, persistedCount);
         Assert.Contains("Dropped Diagnostic Events: 0", DeveloperDiagnostics.BuildSummaryText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PersistedAndExportedDiagnostics_RedactCredentialPropertiesAndHeaderValues()
+    {
+        const string authorizationSecret = "SYNTHETIC_AUTH_CREDENTIAL_71";
+        const string apiKeySecret = "SYNTHETIC_API_KEY_82";
+        const string tokenSecret = "SYNTHETIC_BEARER_TOKEN_93";
+        StartDiagnostics("Synthetic REST credential redaction test");
+        var sessionDirectory = DeveloperDiagnostics.CurrentSessionDirectory!;
+
+        try
+        {
+            DeveloperDiagnostics.LogInfo(
+                "RestApiSecurity",
+                "Synthetic local request metadata.",
+                new Dictionary<string, object?>
+                {
+                    ["requestId"] = "synthetic-request-101",
+                    ["Authorization"] = $"Basic {authorizationSecret}",
+                    ["Headers"] = new Dictionary<string, object?>
+                    {
+                        ["X-API-Key"] = apiKeySecret,
+                        ["authorization"] = $"Bearer {tokenSecret}",
+                        ["Accept"] = "application/json"
+                    },
+                    ["headerSummary"] = $"Authorization: Token {tokenSecret}"
+                });
+        }
+        finally
+        {
+            StopDiagnostics();
+        }
+
+        var persisted = string.Join(Environment.NewLine,
+            Directory.EnumerateFiles(sessionDirectory, "*", SearchOption.TopDirectoryOnly)
+                .Select(File.ReadAllText));
+        Assert.Contains("synthetic-request-101", persisted, StringComparison.Ordinal);
+        Assert.Contains("application/json", persisted, StringComparison.Ordinal);
+        Assert.DoesNotContain(authorizationSecret, persisted, StringComparison.Ordinal);
+        Assert.DoesNotContain(apiKeySecret, persisted, StringComparison.Ordinal);
+        Assert.DoesNotContain(tokenSecret, persisted, StringComparison.Ordinal);
+
+        var archivePath = DeveloperDiagnostics.CreateSupportPackage();
+        using var archive = ZipFile.OpenRead(archivePath);
+        var exported = string.Join(Environment.NewLine, archive.Entries
+            .Where(entry => entry.Length > 0)
+            .Select(entry =>
+            {
+                using var reader = new StreamReader(entry.Open());
+                return reader.ReadToEnd();
+            }));
+        Assert.Contains("synthetic-request-101", exported, StringComparison.Ordinal);
+        Assert.DoesNotContain(authorizationSecret, exported, StringComparison.Ordinal);
+        Assert.DoesNotContain(apiKeySecret, exported, StringComparison.Ordinal);
+        Assert.DoesNotContain(tokenSecret, exported, StringComparison.Ordinal);
     }
 
     [Fact]

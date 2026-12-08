@@ -42,7 +42,7 @@ namespace PS7ScriptDesk.Application.Diagnostics
         };
         private static readonly AsyncLocal<ScopeState?> CurrentScope = new();
         private static readonly Stopwatch ProcessStopwatch = Stopwatch.StartNew();
-        private static readonly Regex AuthorizationRegex = new(@"(?i)\b(authorization\s*[:=]\s*)(bearer\s+)?[^\s,;]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex AuthorizationRegex = new(@"(?i)\b(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s,;]+(?:\s+[^\s,;]+)?", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static readonly Regex ApiKeyHeaderRegex = new(@"(?i)\b(x-api-key\s*[:=]\s*)[^\s,;]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static readonly Regex SecretAssignmentRegex = new(@"(?i)\b(password|passwd|pwd|token|api[_-]?key|secret|client[_-]?secret|access[_-]?token|refresh[_-]?token)\b\s*[:=]\s*([^\r\n;]+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static readonly Regex PrivateKeyRegex = new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.CultureInvariant);
@@ -1136,7 +1136,8 @@ namespace PS7ScriptDesk.Application.Diagnostics
             var sanitized = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var pair in properties)
             {
-                sanitized[pair.Key] = SanitizeValue(pair.Value);
+                var key = SanitizePreview(pair.Key, MaximumPropertyValueLength);
+                sanitized[key] = IsSensitivePropertyName(pair.Key) ? "[REDACTED]" : SanitizeValue(pair.Value);
             }
 
             return sanitized;
@@ -1155,6 +1156,8 @@ namespace PS7ScriptDesk.Application.Diagnostics
                 Exception exception => ExceptionInfo.Create(exception),
                 IReadOnlyDictionary<string, object?> dictionary => SanitizeProperties(dictionary),
                 IDictionary<string, object?> dictionary => SanitizeProperties(new Dictionary<string, object?>(dictionary)),
+                IReadOnlyDictionary<string, string> dictionary => SanitizeProperties(dictionary.ToDictionary(pair => pair.Key, pair => (object?)pair.Value, StringComparer.Ordinal)),
+                IDictionary<string, string> dictionary => SanitizeProperties(dictionary.ToDictionary(pair => pair.Key, pair => (object?)pair.Value, StringComparer.Ordinal)),
                 IEnumerable<IReadOnlyDictionary<string, object?>> dictionaries => dictionaries
                     .Take(128)
                     .Select(SanitizeProperties)
@@ -1201,6 +1204,20 @@ namespace PS7ScriptDesk.Application.Diagnostics
             redacted = SecretAssignmentRegex.Replace(redacted, "$1=[REDACTED]");
             redacted = PrivateKeyRegex.Replace(redacted, "[REDACTED_PRIVATE_KEY]");
             return redacted;
+        }
+
+        private static bool IsSensitivePropertyName(string name)
+        {
+            var normalized = new string(name.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+            return normalized.Contains("authorization", StringComparison.Ordinal) ||
+                   normalized.Contains("apikey", StringComparison.Ordinal) ||
+                   normalized.Contains("password", StringComparison.Ordinal) ||
+                   normalized.Contains("passwd", StringComparison.Ordinal) ||
+                   normalized.Contains("credential", StringComparison.Ordinal) ||
+                   normalized.Contains("privatekey", StringComparison.Ordinal) ||
+                   normalized.Contains("clientsecret", StringComparison.Ordinal) ||
+                   normalized.Contains("secret", StringComparison.Ordinal) ||
+                   normalized.Contains("token", StringComparison.Ordinal);
         }
 
         private static string ComputeSha256(string text)

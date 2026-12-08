@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Management.Automation;
 using PS7ScriptDesk.Domain.Models;
 using PS7ScriptDesk.PowerShell.Services;
 using PS7ScriptDesk.RestApiProofHost.Hosting;
@@ -115,6 +116,97 @@ public sealed class RestApiRunspacePolicyTests : IDisposable
 
         Assert.Equal(ApiInvocationStatus.InvalidFunction, getDate.Status);
         Assert.Equal(ApiInvocationStatus.InvalidFunction, secret.Status);
+    }
+
+    [Fact]
+    public async Task PoolRebuild_UsesTheOriginallyValidatedScriptSnapshot()
+    {
+        var scriptPath = Path.Combine(_testDirectory, "Snapshot", "Scripts", "SnapshotApi.ps1");
+        Directory.CreateDirectory(Path.GetDirectoryName(scriptPath)!);
+        const string validatedScript = "function Get-SnapshotValue { 'validated-snapshot' }";
+        await File.WriteAllTextAsync(scriptPath, validatedScript, new UTF8Encoding(false));
+        await using var poolManager = new RunspacePoolManager();
+        await poolManager.InitializeAsync(
+            scriptPath,
+            validatedScript,
+            ["Get-SnapshotValue"],
+            ApiRuntimeOptions.CreateDefault(),
+            CancellationToken.None);
+
+        await File.WriteAllTextAsync(scriptPath, "function Get-SnapshotValue { 'changed-on-disk' }", new UTF8Encoding(false));
+        await poolManager.RequestPoolRebuildAsync();
+
+        await using var lease = await poolManager.AcquireLeaseAsync(CancellationToken.None);
+        using var powerShell = System.Management.Automation.PowerShell.Create();
+        powerShell.RunspacePool = lease.Pool;
+        powerShell.AddCommand("Get-SnapshotValue");
+        var result = powerShell.Invoke();
+
+        Assert.Equal("validated-snapshot", result.Single().ToString());
+        Assert.Equal(2, lease.Generation);
+    }
+
+    [Fact]
+    public async Task PoolRetirementAndConcurrentDisposalWaitForActiveLeases()
+    {
+        var scriptPath = Path.Combine(_testDirectory, "LeaseRetirement", "Scripts", "LeaseApi.ps1");
+        Directory.CreateDirectory(Path.GetDirectoryName(scriptPath)!);
+        const string script = "function Get-LeaseValue { 'lease-value' }";
+        await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(false));
+        var poolManager = new RunspacePoolManager();
+        await poolManager.InitializeAsync(
+            scriptPath,
+            script,
+            ["Get-LeaseValue"],
+            ApiRuntimeOptions.CreateDefault(),
+            CancellationToken.None);
+
+        var activeLease = await poolManager.AcquireLeaseAsync(CancellationToken.None);
+        var originalGeneration = activeLease.Generation;
+        await poolManager.RequestPoolRebuildAsync();
+        Assert.Equal(originalGeneration, poolManager.CurrentGeneration);
+
+        var waitingLeaseTask = poolManager.AcquireLeaseAsync(CancellationToken.None);
+        await Task.Delay(50);
+        Assert.False(waitingLeaseTask.IsCompleted);
+        await activeLease.DisposeAsync();
+
+        var replacementLease = await waitingLeaseTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(originalGeneration + 1, replacementLease.Generation);
+        Assert.Equal(replacementLease.Generation, poolManager.CurrentGeneration);
+
+        var firstDisposal = poolManager.DisposeAsync().AsTask();
+        var concurrentDisposal = poolManager.DisposeAsync().AsTask();
+        await Task.Delay(50);
+        Assert.False(firstDisposal.IsCompleted);
+        Assert.False(concurrentDisposal.IsCompleted);
+
+        await replacementLease.DisposeAsync();
+        await Task.WhenAll(firstDisposal, concurrentDisposal).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(poolManager.IsDisposed);
+        await poolManager.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task HostRejectsScriptPathOutsideScriptsContentRoot()
+    {
+        var contentRoot = CreatePolicyContentRoot("InvalidScriptPath");
+        var configuration = CreatePolicyConfiguration();
+        configuration.SourceScript = "..\\outside.ps1";
+        await File.WriteAllTextAsync(
+            Path.Combine(contentRoot, "Config", "api.ps7api.json"),
+            JsonSerializer.Serialize(configuration, RestApiProofHostFactory.JsonOptions),
+            new UTF8Encoding(false));
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => RestApiProofHostFactory.StartAsync(new RestApiProofHostOptions
+            {
+                Url = "http://127.0.0.1:0",
+                ContentRootPath = contentRoot,
+                ConfigurationRelativePath = Path.Combine("Config", "api.ps7api.json")
+            }));
+
+        Assert.Contains("escapes the Scripts directory", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

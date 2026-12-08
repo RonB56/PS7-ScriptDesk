@@ -491,6 +491,10 @@ public sealed class ApiLocalTestConsoleService : IAsyncDisposable
 
 public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
 {
+    private const int MaximumHttpResponseBytes = 1024 * 1024;
+    private const int MaximumStreamingResponseBytes = 4 * 1024 * 1024;
+    private const int MaximumStreamingEventBytes = 1024 * 1024;
+    private const int MaximumStreamingEvents = 1000;
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
 
     public Task<ApiLocalTestConsoleResponse> ExecuteAsync(
@@ -510,8 +514,9 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
         Action<ApiLocalTestSessionState> stateChanged,
         CancellationToken cancellationToken)
     {
+        EnsureLocalTestEndpoint(request.EndpointUri);
         var stopwatch = Stopwatch.StartNew();
-        using var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var client = CreateClient();
         using var message = new HttpRequestMessage(request.Method, request.EndpointUri);
         AddHeaders(message, request.Headers);
         if (request.Payload is not null)
@@ -522,8 +527,8 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
         stateChanged(ApiLocalTestSessionState.Running);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(request.Timeout);
-        using var response = await client.SendAsync(message, timeout.Token).ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+        using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+        var body = await ReadBoundedTextAsync(response.Content, MaximumHttpResponseBytes, timeout.Token).ConfigureAwait(false);
         return CreateResponse(request, response, FormatResponseBody(body), stopwatch.ElapsedMilliseconds, response.IsSuccessStatusCode ? "Request completed." : CreateHttpFailure(response));
     }
 
@@ -533,8 +538,9 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
         Action<ApiStreamingInvocationEvent> eventReceived,
         CancellationToken cancellationToken)
     {
+        EnsureLocalTestEndpoint(request.EndpointUri);
         var stopwatch = Stopwatch.StartNew();
-        using var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var client = CreateClient();
         using var message = new HttpRequestMessage(HttpMethod.Get, request.EndpointUri);
         AddHeaders(message, request.Headers);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -542,7 +548,7 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
         using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            var body = await ReadBoundedTextAsync(response.Content, MaximumHttpResponseBytes, timeout.Token).ConfigureAwait(false);
             return CreateResponse(request, response, FormatResponseBody(body), stopwatch.ElapsedMilliseconds, CreateHttpFailure(response));
         }
 
@@ -551,6 +557,10 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
         using var reader = new StreamReader(stream, Encoding.UTF8);
         var dataLines = new List<string>();
         var terminal = false;
+        var succeeded = false;
+        var wasCanceled = false;
+        var totalBytes = 0;
+        var eventCount = 0;
         while (!timeout.IsCancellationRequested)
         {
             var line = await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
@@ -564,7 +574,15 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
                 if (dataLines.Count > 0 && TryDeserializeEvent(string.Join("\n", dataLines), out var item))
                 {
                     eventReceived(item);
-                    terminal = item.IsTerminal;
+                    eventCount++;
+                    if (eventCount > MaximumStreamingEvents)
+                    {
+                        throw new InvalidDataException("The SSE response exceeded the local test event limit.");
+                    }
+
+                    terminal = IsTerminalEvent(item.Kind);
+                    succeeded = IsSuccessfulTerminalEvent(item.Kind);
+                    wasCanceled = IsCanceledTerminalEvent(item.Kind);
                 }
 
                 dataLines.Clear();
@@ -579,12 +597,25 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
             if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
             {
                 dataLines.Add(line[5..].TrimStart());
+                totalBytes = checked(totalBytes + Encoding.UTF8.GetByteCount(line) + 1);
+                if (totalBytes > MaximumStreamingResponseBytes || dataLines.Sum(value => Encoding.UTF8.GetByteCount(value)) > MaximumStreamingEventBytes)
+                {
+                    throw new InvalidDataException("The SSE response exceeded the configured local test byte limit.");
+                }
             }
         }
 
-        return CreateResponse(request, response, terminal ? "Streaming invocation completed." : "Streaming connection ended before a terminal event was received.", stopwatch.ElapsedMilliseconds, terminal ? "Streaming invocation completed." : "The SSE connection ended before completion.") with
+        var terminalUserMessage = succeeded
+            ? "Streaming invocation completed."
+            : wasCanceled
+                ? "Streaming invocation was canceled."
+                : terminal
+                    ? "Streaming invocation failed."
+                    : "The SSE connection ended before a terminal event was received.";
+        return CreateResponse(request, response, terminal ? terminalUserMessage : "Streaming connection ended before a terminal event was received.", stopwatch.ElapsedMilliseconds, terminalUserMessage) with
         {
-            Succeeded = terminal
+            Succeeded = succeeded,
+            WasCanceled = wasCanceled
         };
     }
 
@@ -594,6 +625,7 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
         Action<ApiStreamingInvocationEvent> eventReceived,
         CancellationToken cancellationToken)
     {
+        EnsureLocalTestEndpoint(request.EndpointUri);
         var stopwatch = Stopwatch.StartNew();
         using var socket = new ClientWebSocket();
         foreach (var header in request.Headers)
@@ -610,9 +642,17 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
 
         var terminal = false;
         var succeeded = false;
+        var wasCanceled = false;
+        var totalBytes = 0;
         while (!timeout.IsCancellationRequested && socket.State == WebSocketState.Open)
         {
             var message = await ReceiveMessageAsync(socket, timeout.Token).ConfigureAwait(false);
+            totalBytes = checked(totalBytes + Encoding.UTF8.GetByteCount(message));
+            if (totalBytes > MaximumStreamingResponseBytes)
+            {
+                throw new InvalidDataException("The WebSocket response exceeded the local test byte limit.");
+            }
+
             if (!TryDeserializeWebSocketEvent(message, out var item, out var messageSucceeded, out var messageTerminal))
             {
                 continue;
@@ -621,6 +661,7 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
             eventReceived(item);
             terminal = messageTerminal;
             succeeded = messageSucceeded;
+            wasCanceled = item.Kind == ApiStreamingInvocationEventKind.InvocationCanceled;
             if (terminal)
             {
                 break;
@@ -635,7 +676,8 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
             new Dictionary<string, string>(),
             terminal ? "Streaming invocation completed." : "WebSocket connection ended before a terminal event was received.",
             stopwatch.ElapsedMilliseconds,
-            terminal && succeeded ? "Streaming invocation completed." : "The WebSocket invocation did not complete.");
+            terminal && succeeded ? "Streaming invocation completed." : wasCanceled ? "Streaming invocation was canceled." : "The WebSocket invocation did not complete.",
+            wasCanceled);
     }
 
     private static bool TryDeserializeEvent(string json, out ApiStreamingInvocationEvent item)
@@ -725,6 +767,11 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
                 throw new WebSocketException("The WebSocket closed before a complete response was received.");
             }
 
+            if (stream.Length + result.Count > MaximumStreamingEventBytes)
+            {
+                throw new InvalidDataException("The WebSocket message exceeded the local test message limit.");
+            }
+
             stream.Write(buffer, 0, result.Count);
             if (result.EndOfMessage)
             {
@@ -740,6 +787,60 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
             request.Headers.TryAddWithoutValidation(header.Key, header.Value);
         }
     }
+
+    private static HttpClient CreateClient()
+        => new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+
+    private static async Task<string> ReadBoundedTextAsync(HttpContent content, int maximumBytes, CancellationToken cancellationToken)
+    {
+        var contentLength = content.Headers.ContentLength;
+        if (contentLength.HasValue && contentLength.Value > maximumBytes)
+        {
+            throw new InvalidDataException("The local API response exceeded the configured byte limit.");
+        }
+
+        await using var input = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var output = new MemoryStream(Math.Min(maximumBytes, 16 * 1024));
+        var buffer = new byte[8192];
+        while (true)
+        {
+            var read = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (output.Length + read > maximumBytes)
+            {
+                throw new InvalidDataException("The local API response exceeded the configured byte limit.");
+            }
+            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+
+        return Encoding.UTF8.GetString(output.GetBuffer(), 0, checked((int)output.Length));
+    }
+
+    private static void EnsureLocalTestEndpoint(Uri endpointUri)
+    {
+        var host = endpointUri.Host;
+        var loopback = string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                       System.Net.IPAddress.TryParse(host, out var address) && System.Net.IPAddress.IsLoopback(address);
+        if (!endpointUri.IsAbsoluteUri || !loopback || endpointUri.Scheme is not ("http" or "https" or "ws" or "wss"))
+        {
+            throw new InvalidOperationException("Local API testing accepts loopback HTTP and WebSocket endpoints only.");
+        }
+    }
+
+    internal static bool IsTerminalEvent(ApiStreamingInvocationEventKind kind)
+        => kind is ApiStreamingInvocationEventKind.InvocationCompleted
+            or ApiStreamingInvocationEventKind.InvocationCanceled
+            or ApiStreamingInvocationEventKind.InvocationFailed;
+
+    internal static bool IsSuccessfulTerminalEvent(ApiStreamingInvocationEventKind kind)
+        => kind == ApiStreamingInvocationEventKind.InvocationCompleted;
+
+    internal static bool IsCanceledTerminalEvent(ApiStreamingInvocationEventKind kind)
+        => kind == ApiStreamingInvocationEventKind.InvocationCanceled;
 
     private static ApiLocalTestConsoleResponse CreateResponse(
         ApiLocalTestRequest request,
@@ -787,6 +888,7 @@ public sealed class ApiLocalTestTransportClient : IApiLocalTestTransportClient
             System.Net.HttpStatusCode.Unauthorized => "Authentication failed. Check the API key.",
             System.Net.HttpStatusCode.NotFound => "Endpoint not found. Verify the selected endpoint and local host.",
             System.Net.HttpStatusCode.BadRequest => "The request was rejected. Check the parameter values and payload.",
+            System.Net.HttpStatusCode.MovedPermanently or System.Net.HttpStatusCode.Redirect or System.Net.HttpStatusCode.RedirectMethod or System.Net.HttpStatusCode.TemporaryRedirect or System.Net.HttpStatusCode.PermanentRedirect => "The local API redirected the request. Redirects are disabled to protect request credentials.",
             _ => $"The API returned {(int)response.StatusCode} {response.ReasonPhrase}."
         };
 

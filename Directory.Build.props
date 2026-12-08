@@ -1,6 +1,8 @@
 <Project>
   <PropertyGroup>
-    <NuGetAudit>false</NuGetAudit>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <WarningsAsErrors>$(WarningsAsErrors);NU1900;NU1905</WarningsAsErrors>
     <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
     <!-- Ensures package restores generate Windows x64 and ARM64 assets for referenced projects. -->
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>

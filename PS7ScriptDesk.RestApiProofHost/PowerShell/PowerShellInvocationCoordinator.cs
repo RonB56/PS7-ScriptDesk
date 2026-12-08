@@ -7,6 +7,8 @@ namespace PS7ScriptDesk.RestApiProofHost.PowerShell;
 
 public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
 {
+    private readonly object _lifecycleGate = new();
+    private readonly object _disposeSync = new();
     private readonly RunspacePoolManager _poolManager;
     private readonly IPowerShellFunctionInvoker _functionInvoker;
     private readonly ILogger<PowerShellInvocationCoordinator>? _logger;
@@ -16,7 +18,11 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
     private SemaphoreSlim? _executionSlots;
     private ApiRuntimeOptions _runtimeOptions = ApiRuntimeOptions.CreateDefault();
     private bool _initialized;
-    private bool _disposed;
+    private int _disposed;
+    private int _inFlightInvocations;
+    private TaskCompletionSource _invocationsDrained = CompletedDrain();
+    private TaskCompletionSource? _disposeCompletion;
+    private int _resourcesDisposed;
     private int _maxConcurrency;
     private int _queueCapacity;
 
@@ -31,7 +37,7 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
     }
 
     public bool RequiredFunctionsVerified => _poolManager.RequiredFunctionsVerified;
-    public bool IsDisposed => _disposed;
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
     public PowerShellInvocationMetrics Metrics => _metrics;
 
     public async Task InitializeAsync(
@@ -39,9 +45,23 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
         IEnumerable<string> allowedFunctionNames,
         ApiRuntimeOptions runtimeOptions,
         CancellationToken cancellationToken)
+        => await InitializeAsync(
+            scriptPath,
+            await File.ReadAllTextAsync(scriptPath, cancellationToken).ConfigureAwait(false),
+            allowedFunctionNames,
+            runtimeOptions,
+            cancellationToken).ConfigureAwait(false);
+
+    public async Task InitializeAsync(
+        string scriptPath,
+        string scriptContent,
+        IEnumerable<string> allowedFunctionNames,
+        ApiRuntimeOptions runtimeOptions,
+        CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(scriptContent);
         ArgumentNullException.ThrowIfNull(runtimeOptions);
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         _runtimeOptions = runtimeOptions;
         var poolMaximum = runtimeOptions.RunspacePoolMaximum > 0
@@ -53,12 +73,14 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
         _maxConcurrency = Math.Max(1, Math.Min(_maxConcurrency, Math.Max(1, poolMaximum)));
         _queueCapacity = Math.Max(0, runtimeOptions.QueueLimit);
 
-        _admissionSlots?.Dispose();
-        _executionSlots?.Dispose();
+        if (_admissionSlots is not null || _executionSlots is not null)
+        {
+            throw new InvalidOperationException("The PowerShell invocation coordinator is already initialized.");
+        }
         _admissionSlots = new SemaphoreSlim(_maxConcurrency + _queueCapacity, _maxConcurrency + _queueCapacity);
         _executionSlots = new SemaphoreSlim(_maxConcurrency, _maxConcurrency);
 
-        await _poolManager.InitializeAsync(scriptPath, allowedFunctionNames, runtimeOptions, cancellationToken);
+        await _poolManager.InitializeAsync(scriptPath, scriptContent, allowedFunctionNames, runtimeOptions, cancellationToken);
         _initialized = true;
         _logger?.LogInformation(
             "Initialized PowerShell invocation coordinator with max concurrency {MaxConcurrency} and queue capacity {QueueCapacity}.",
@@ -75,36 +97,33 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
         PowerShellInvocationStreamSink? streamSink)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (_disposed || _shutdown.IsCancellationRequested)
-        {
-            return ApiInvocationResult.Failure(ApiInvocationStatus.HostUnavailable, "The PowerShell host is shutting down.");
-        }
-
-        if (!_initialized || _admissionSlots is null || _executionSlots is null)
-        {
-            return ApiInvocationResult.Failure(ApiInvocationStatus.HostUnavailable, "The PowerShell host is not initialized.");
-        }
-
         if (!_poolManager.IsFunctionAllowed(request.FunctionName))
         {
             return ApiInvocationResult.Failure(ApiInvocationStatus.InvalidFunction, "The requested PowerShell function is not configured.");
         }
 
-        using var callerAndShutdown = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
-        if (!_admissionSlots.Wait(0))
+        var admission = TryAcquireAdmission();
+        if (admission == AdmissionResult.Unavailable)
+        {
+            return ApiInvocationResult.Failure(ApiInvocationStatus.HostUnavailable, "The PowerShell host is shutting down or is not initialized.");
+        }
+        if (admission == AdmissionResult.Full)
         {
             _metrics.IncrementRejectedQueueFull();
             _logger?.LogWarning("Rejected PowerShell invocation for function {FunctionName}: queue full.", request.FunctionName);
             return ApiInvocationResult.Failure(ApiInvocationStatus.QueueFull, "The PowerShell invocation queue is full.");
         }
 
-        _metrics.IncrementAccepted();
+        var admissionSlots = _admissionSlots!;
+        var executionSlots = _executionSlots!;
         var stopwatch = Stopwatch.StartNew();
         var queued = false;
         var executionSlotHeld = false;
+        var active = false;
+        using var callerAndShutdown = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
         try
         {
-            if (_executionSlots.CurrentCount == 0)
+            if (executionSlots.CurrentCount == 0)
             {
                 queued = true;
                 _metrics.IncrementQueued();
@@ -114,35 +133,22 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
             var queueWait = _runtimeOptions.QueueWaitTimeout <= TimeSpan.Zero
                 ? TimeSpan.FromSeconds(10)
                 : _runtimeOptions.QueueWaitTimeout;
-            var executionAdmitted = await _executionSlots.WaitAsync(queueWait, callerAndShutdown.Token);
+            var executionAdmitted = await executionSlots.WaitAsync(queueWait, callerAndShutdown.Token).ConfigureAwait(false);
             if (!executionAdmitted)
             {
                 _metrics.IncrementQueueTimeout();
-                return ApiInvocationResult.Failure(ApiInvocationStatus.QueueWaitTimedOut, "The PowerShell invocation queue wait timed out.");
+                var timedOut = ApiInvocationResult.Failure(ApiInvocationStatus.QueueWaitTimedOut, "The PowerShell invocation queue wait timed out.");
+                return timedOut;
             }
 
             executionSlotHeld = true;
-        }
-        catch (OperationCanceledException)
-        {
-            _metrics.IncrementCallerCanceled();
-            return ApiInvocationResult.Failure(
-                cancellationToken.IsCancellationRequested ? ApiInvocationStatus.CallerCanceled : ApiInvocationStatus.HostUnavailable,
-                cancellationToken.IsCancellationRequested
-                    ? "The PowerShell invocation was canceled before execution."
-                    : "The PowerShell host is shutting down.");
-        }
-        finally
-        {
             if (queued)
             {
                 _metrics.DecrementQueued();
+                queued = false;
             }
-        }
-
-        try
-        {
             _metrics.IncrementActive();
+            active = true;
             _logger?.LogInformation("Started PowerShell invocation for function {FunctionName}.", request.FunctionName);
 
             var timeout = request.Timeout ?? _runtimeOptions.DefaultInvocationTimeout;
@@ -159,7 +165,7 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
             RunspacePoolLease lease;
             try
             {
-                lease = await _poolManager.AcquireLeaseAsync(leaseCancellation.Token);
+                lease = await _poolManager.AcquireLeaseAsync(leaseCancellation.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (leaseTimeoutSource.IsCancellationRequested &&
                                                      !callerAndShutdown.IsCancellationRequested)
@@ -198,7 +204,7 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            var status = cancellationToken.IsCancellationRequested || callerAndShutdown.IsCancellationRequested && !_shutdown.IsCancellationRequested
+            var status = cancellationToken.IsCancellationRequested
                 ? ApiInvocationStatus.CallerCanceled
                 : ApiInvocationStatus.HostUnavailable;
             var result = ApiInvocationResult.Failure(
@@ -217,13 +223,21 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
         }
         finally
         {
-            _metrics.DecrementActive();
+            if (active)
+            {
+                _metrics.DecrementActive();
+            }
+            if (queued)
+            {
+                _metrics.DecrementQueued();
+            }
             if (executionSlotHeld)
             {
-                _executionSlots.Release();
+                executionSlots.Release();
             }
 
-            _admissionSlots.Release();
+            admissionSlots.Release();
+            ReleaseInFlightInvocation();
         }
     }
 
@@ -253,16 +267,27 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(request), "Event capacity must be positive.");
         }
 
-        var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
-        var events = new ApiStreamingInvocationEventChannel(request.EventCapacity);
-        var session = new ApiStreamingInvocationSession(request, events, linkedCancellation);
+        ApiStreamingInvocationSession session;
+        lock (_lifecycleGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+            session = new ApiStreamingInvocationSession(
+                request,
+                new ApiStreamingInvocationEventChannel(request.EventCapacity),
+                linkedCancellation);
+            if (_inFlightInvocations++ == 0)
+            {
+                _invocationsDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
         _logger?.LogInformation(
             "Started streaming PowerShell invocation {InvocationId} for endpoint {EndpointId} with event capacity {EventCapacity}.",
             request.InvocationId,
             request.EndpointId,
             request.EventCapacity);
 
-        var producer = ProduceStreamingInvocationAsync(session);
+        var producer = RunStreamingProducerAsync(session);
         session.AttachCompletion(producer);
         return Task.FromResult(session);
     }
@@ -273,25 +298,160 @@ public sealed class PowerShellInvocationCoordinator : IAsyncDisposable
     public Task RequestPoolRebuildAsync(CancellationToken cancellationToken = default)
         => _poolManager.RequestPoolRebuildAsync(cancellationToken);
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_disposed)
+        Task drained;
+        TaskCompletionSource completion;
+        lock (_lifecycleGate)
         {
-            return;
+            if (_disposeCompletion is not null &&
+                (!_disposeCompletion.Task.IsCompleted || _disposeCompletion.Task.IsCompletedSuccessfully))
+            {
+                return new ValueTask(_disposeCompletion.Task);
+            }
+
+            if (_disposeCompletion is not null)
+            {
+                _disposeCompletion = null;
+            }
+
+            Volatile.Write(ref _disposed, 1);
+            drained = _invocationsDrained.Task;
+            completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeCompletion = completion;
         }
 
-        _disposed = true;
-        _shutdown.Cancel();
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-        while (_metrics.ActiveInvocationCount > 0 && DateTimeOffset.UtcNow < deadline)
+        _ = CompleteDisposalAsync(drained, completion);
+        return new ValueTask(completion.Task);
+    }
+
+    private async Task CompleteDisposalAsync(Task drained, TaskCompletionSource completion)
+    {
+        Exception? failure = null;
+        if (Volatile.Read(ref _resourcesDisposed) == 0)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(25));
+            try
+            {
+                _shutdown.Cancel();
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
         }
 
-        await _poolManager.DisposeAsync();
-        _admissionSlots?.Dispose();
-        _executionSlots?.Dispose();
-        _shutdown.Dispose();
+        try
+        {
+            await drained.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            failure ??= exception;
+        }
+
+        if (drained.IsCompletedSuccessfully)
+        {
+            try
+            {
+            await _poolManager.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+        }
+
+        if (drained.IsCompletedSuccessfully && Interlocked.Exchange(ref _resourcesDisposed, 1) == 0)
+        {
+            try
+            {
+                _admissionSlots?.Dispose();
+                _executionSlots?.Dispose();
+                _shutdown.Dispose();
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+        }
+
+        if (failure is null)
+        {
+            completion.TrySetResult();
+        }
+        else
+        {
+            completion.TrySetException(failure);
+            lock (_lifecycleGate)
+            {
+                if (ReferenceEquals(_disposeCompletion, completion))
+                {
+                    _disposeCompletion = null;
+                }
+            }
+        }
+    }
+
+    private async Task RunStreamingProducerAsync(ApiStreamingInvocationSession session)
+    {
+        try
+        {
+            await ProduceStreamingInvocationAsync(session).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseInFlightInvocation();
+        }
+    }
+
+    private AdmissionResult TryAcquireAdmission()
+    {
+        lock (_lifecycleGate)
+        {
+            if (_disposed != 0 || _shutdown.IsCancellationRequested || !_initialized ||
+                _admissionSlots is null || _executionSlots is null)
+            {
+                return AdmissionResult.Unavailable;
+            }
+
+            if (!_admissionSlots.Wait(0))
+            {
+                return AdmissionResult.Full;
+            }
+
+            if (_inFlightInvocations++ == 0)
+            {
+                _invocationsDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        _metrics.IncrementAccepted();
+        return AdmissionResult.Acquired;
+    }
+
+    private void ReleaseInFlightInvocation()
+    {
+        lock (_lifecycleGate)
+        {
+            if (--_inFlightInvocations == 0)
+            {
+                _invocationsDrained.TrySetResult();
+            }
+        }
+    }
+
+    private static TaskCompletionSource CompletedDrain()
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        completion.SetResult();
+        return completion;
+    }
+
+    private enum AdmissionResult
+    {
+        Unavailable,
+        Full,
+        Acquired
     }
 
     private static ApiInvocationStatus ClassifyCancellation(CancellationToken callerToken, CancellationToken timeoutToken)
