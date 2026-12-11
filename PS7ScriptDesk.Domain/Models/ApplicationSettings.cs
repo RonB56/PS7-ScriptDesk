@@ -16,6 +16,9 @@ namespace PS7ScriptDesk.Domain.Models
 
         public bool IsExplorerVisible { get; set; }
 
+        /// <summary>Whether new interactive PSES sessions load native PowerShell profiles.</summary>
+        public bool LoadProfilesAtStartup { get; set; }
+
         public double? ExplorerWidth { get; set; }
 
         public double? ConsoleHeight { get; set; }

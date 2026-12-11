@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 
 namespace PS7ScriptDesk.Tests;
 
@@ -28,6 +29,50 @@ public sealed class RestApiPackageMapGuardTests : IDisposable
         Assert.Contains("RestApi\\win-x64\\PS7ScriptDesk.RestApiProofHost.exe", evidence, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("RestApi\\win-arm64\\PS7ScriptDesk.RestApiProofHost.exe", evidence, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(",\"True\",", evidence, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("win-x64")]
+    [InlineData("win-arm64")]
+    public void GuardAcceptsResolvedManagedWebView2CoreForEachArchitecture(string runtimeIdentifier)
+    {
+        using var fixture = new GuardFixture(_fixtureRoot);
+
+        var result = fixture.Run(fixture.CreateValidRows(runtimeIdentifier), runtimeIdentifier);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("managed WebView2 Core", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GuardRejectsNativeUapWebView2CoreAtPackageRoot()
+    {
+        using var fixture = new GuardFixture(_fixtureRoot);
+        var nativeSource = fixture.CreateNativeWebView2Core("win-x64");
+        var rows = fixture.CreateValidRows("win-x64")
+            .Where(row => !row.EndsWith("Microsoft.Web.WebView2.Core.dll", StringComparison.OrdinalIgnoreCase))
+            .Append($"{nativeSource}|Microsoft.Web.WebView2.Core.dll");
+
+        var result = fixture.Run(rows, "win-x64");
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("cannot use a native_uap asset", result.Error, StringComparison.Ordinal);
+        Assert.Contains("no valid managed assembly metadata", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GuardRejectsDifferentManagedWebView2AssemblyIdentity()
+    {
+        using var fixture = new GuardFixture(_fixtureRoot);
+        var otherAssembly = typeof(RestApiPackageMapGuardTests).Assembly.Location;
+        var rows = fixture.CreateValidRows("win-x64")
+            .Where(row => !row.EndsWith("Microsoft.Web.WebView2.Core.dll", StringComparison.OrdinalIgnoreCase))
+            .Append($"{otherAssembly}|Microsoft.Web.WebView2.Core.dll");
+
+        var result = fixture.Run(rows, "win-x64");
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("assembly identity does not match", result.Error, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -103,6 +148,8 @@ public sealed class RestApiPackageMapGuardTests : IDisposable
     {
         private readonly string _powerShellPath;
         private readonly string _validatorPath;
+        private readonly Dictionary<string, string> _resolvedAssetsFiles = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _managedCorePaths = new(StringComparer.OrdinalIgnoreCase);
 
         public GuardFixture(string testRoot)
         {
@@ -114,6 +161,45 @@ public sealed class RestApiPackageMapGuardTests : IDisposable
             _validatorPath = Path.Combine(FindRepositoryRoot(), "PS7ScriptDesk.Package", "ValidateRestApiPackageMap.ps1");
             _powerShellPath = Environment.GetEnvironmentVariable("PS7SCRIPT_DESK_TEST_PWSH")
                 ?? @"C:\Program Files\PowerShell\7\pwsh.exe";
+
+            var packageRoot = Path.Combine(Root, "packages");
+            var sourceAssembly = Path.Combine(AppContext.BaseDirectory, "Microsoft.Web.WebView2.Core.dll");
+            Assert.True(File.Exists(sourceAssembly), $"The resolved managed WebView2 Core assembly is missing from test output: {sourceAssembly}.");
+            var packageVersion = "1.0.0-test";
+            var packageRelativePath = Path.Combine("microsoft.web.webview2", packageVersion);
+            var managedRelativePath = Path.Combine("lib_manual", "netcoreapp3.0", "Microsoft.Web.WebView2.Core.dll");
+            var packageLocation = Path.Combine(packageRoot, packageRelativePath);
+            Directory.CreateDirectory(Path.Combine(packageLocation, "lib_manual", "netcoreapp3.0"));
+            var managedDependency = Path.Combine(packageLocation, managedRelativePath);
+            File.Copy(sourceAssembly, managedDependency);
+
+            foreach (var runtimeIdentifier in new[] { "win-x64", "win-arm64" })
+            {
+                var assetsPath = Path.Combine(Root, $"{runtimeIdentifier}.project.assets.json");
+                var targetName = $"net10.0-windows10.0.26100.0/{runtimeIdentifier}";
+                var packageName = $"Microsoft.Web.WebView2/{packageVersion}";
+                var assets = new
+                {
+                    targets = new Dictionary<string, object>
+                    {
+                        [targetName] = new Dictionary<string, object>
+                        {
+                            [packageName] = new { type = "package" }
+                        }
+                    },
+                    libraries = new Dictionary<string, object>
+                    {
+                        [packageName] = new { type = "package", path = packageRelativePath.Replace('\\', '/') }
+                    },
+                    packageFolders = new Dictionary<string, object>
+                    {
+                        [packageRoot + Path.DirectorySeparatorChar] = new { }
+                    }
+                };
+                File.WriteAllText(assetsPath, JsonSerializer.Serialize(assets));
+                _resolvedAssetsFiles.Add(runtimeIdentifier, assetsPath);
+                _managedCorePaths.Add(runtimeIdentifier, managedDependency);
+            }
 
             foreach (var runtimeIdentifier in new[] { "win-x64", "win-arm64" })
             {
@@ -127,7 +213,7 @@ public sealed class RestApiPackageMapGuardTests : IDisposable
 
             ManifestPath = Path.Combine(Root, "Package.appxmanifest");
             File.WriteAllText(ManifestPath, "package manifest", Encoding.UTF8);
-            ValidRows = CreateValidRows();
+            ValidRows = CreateValidRows("win-x64");
         }
 
         public string Root { get; }
@@ -142,7 +228,21 @@ public sealed class RestApiPackageMapGuardTests : IDisposable
 
         public IReadOnlyList<string> ValidRows { get; }
 
-        public GuardResult Run(IEnumerable<string> rows)
+        public IReadOnlyList<string> CreateValidRows(string runtimeIdentifier)
+        {
+            return CreateCatalogRows().Append($"{_managedCorePaths[runtimeIdentifier]}|Microsoft.Web.WebView2.Core.dll").ToArray();
+        }
+
+        public string CreateNativeWebView2Core(string runtimeIdentifier)
+        {
+            var nativeDirectory = Path.Combine(Root, runtimeIdentifier, "native_uap");
+            Directory.CreateDirectory(nativeDirectory);
+            var nativePath = Path.Combine(nativeDirectory, "Microsoft.Web.WebView2.Core.dll");
+            File.WriteAllBytes(nativePath, Encoding.UTF8.GetBytes("native_uap fixture bytes"));
+            return nativePath;
+        }
+
+        public GuardResult Run(IEnumerable<string> rows, string runtimeIdentifier = "win-x64")
         {
             File.WriteAllLines(PayloadMapPath, rows, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             var startInfo = new ProcessStartInfo
@@ -163,11 +263,13 @@ public sealed class RestApiPackageMapGuardTests : IDisposable
             startInfo.ArgumentList.Add("-CatalogRoot");
             startInfo.ArgumentList.Add(CatalogRoot);
             startInfo.ArgumentList.Add("-ActiveRuntimeIdentifier");
-            startInfo.ArgumentList.Add("win-x64");
+            startInfo.ArgumentList.Add(runtimeIdentifier);
             startInfo.ArgumentList.Add("-OutputCsvPath");
             startInfo.ArgumentList.Add(OutputCsvPath);
             startInfo.ArgumentList.Add("-SourceBaseDirectory");
             startInfo.ArgumentList.Add(Root);
+            startInfo.ArgumentList.Add("-WebView2ResolvedAssetsFile");
+            startInfo.ArgumentList.Add(_resolvedAssetsFiles[runtimeIdentifier]);
 
             using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start PowerShell 7 for the package-map guard test.");
             var standardOutput = process.StandardOutput.ReadToEndAsync();
@@ -182,7 +284,7 @@ public sealed class RestApiPackageMapGuardTests : IDisposable
             return new GuardResult(process.ExitCode, standardOutput.Result, standardError.Result);
         }
 
-        private IReadOnlyList<string> CreateValidRows()
+        private IReadOnlyList<string> CreateCatalogRows()
         {
             var rows = new List<string>
             {

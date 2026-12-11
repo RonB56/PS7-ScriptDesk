@@ -4,6 +4,13 @@
     <VisualStudioVersion>15.0</VisualStudioVersion>
   </PropertyGroup>
   <!--
+    A WPF app in the Store package uses the managed WebView2 assembly. Propagate
+    this setting into the referenced Shell build before WebView2 asset selection.
+  -->
+  <PropertyGroup>
+    <WebView2UseWinRT>False</WebView2UseWinRT>
+  </PropertyGroup>
+  <!--
     Supported Store/package architectures:
       - x64   -> win-x64
       - ARM64 -> win-arm64
@@ -200,6 +207,7 @@
     <RestApiPackageGuardCatalogRoot>$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Shell\obj\restapi-proofhost\$(Configuration)\$(Platform)\$(RuntimeIdentifier)\catalog</RestApiPackageGuardCatalogRoot>
     <RestApiPackageGuardPayloadMap>$(IntermediateOutputPath)restapi-effective-package-map.txt</RestApiPackageGuardPayloadMap>
     <RestApiPackageGuardCsv>$(IntermediateOutputPath)restapi-package-map-validation.csv</RestApiPackageGuardCsv>
+    <WebView2ResolvedAssetsFile>$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Shell\obj\wappublish\$(RuntimeIdentifier)\project.assets.json</WebView2ResolvedAssetsFile>
   </PropertyGroup>
   <!--
     _GenerateAppxPackageFile invokes WinAppSdkRemovePayloadDuplicates, writes
@@ -219,7 +227,7 @@
       <_RestApiPackageGuardMapRows Include="@(_RestApiPackageGuardDedupedPayload->'%(Identity)|%(TargetPath)')" />
     </ItemGroup>
     <WriteLinesToFile File="$(RestApiPackageGuardPayloadMap)" Lines="@(_RestApiPackageGuardMapRows)" Overwrite="true" />
-    <Exec Command="&quot;$(RestApiPackageGuardPowerShellExe)&quot; -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)\ValidateRestApiPackageMap.ps1&quot; -PayloadMapPath &quot;$(RestApiPackageGuardPayloadMap)&quot; -CatalogRoot &quot;$(RestApiPackageGuardCatalogRoot)&quot; -ActiveRuntimeIdentifier &quot;$(RuntimeIdentifier)&quot; -OutputCsvPath &quot;$(RestApiPackageGuardCsv)&quot; -SourceBaseDirectory &quot;$(MSBuildProjectDirectory)&quot;" />
+    <Exec Command="&quot;$(RestApiPackageGuardPowerShellExe)&quot; -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)\ValidateRestApiPackageMap.ps1&quot; -PayloadMapPath &quot;$(RestApiPackageGuardPayloadMap)&quot; -CatalogRoot &quot;$(RestApiPackageGuardCatalogRoot)&quot; -ActiveRuntimeIdentifier &quot;$(RuntimeIdentifier)&quot; -OutputCsvPath &quot;$(RestApiPackageGuardCsv)&quot; -SourceBaseDirectory &quot;$(MSBuildProjectDirectory)&quot; -WebView2ResolvedAssetsFile &quot;$(WebView2ResolvedAssetsFile)&quot;" />
   </Target>
 </Project>
 

@@ -50,6 +50,7 @@ using PS7ScriptDesk.Shell.Controls;
 using PS7ScriptDesk.Shell.Debug;
 using PS7ScriptDesk.Shell.Editor;
 using PS7ScriptDesk.Shell.Features.CommandBuilder;
+using PS7ScriptDesk.Shell.Features.PowerShellProfiles;
 using PS7ScriptDesk.Shell.Help;
 using PS7ScriptDesk.Shell.Interaction;
 using PS7ScriptDesk.Shell.Layout;
@@ -282,6 +283,7 @@ namespace PS7ScriptDesk.Shell
         private readonly DeveloperDiagnosticsMenuController _developerDiagnosticsMenuController;
         private readonly SupportLogsPresenter _supportLogsPresenter;
         private readonly ApplicationSettings _loadedSettings;
+        private PowerShellProfilesMenuController? _powerShellProfilesMenuController;
         private readonly WorkspaceLayoutCoordinator _layoutCoordinator;
         private string? _nativeTitleBarTheme;
         private readonly PowerShellIntelliSenseService _intelliSenseService;
@@ -594,6 +596,8 @@ namespace PS7ScriptDesk.Shell
                 SaveApplicationSettings,
                 ApplyFindReplaceDocumentEdits);
             InitializeComponent();
+            LoadProfilesAtStartupMenuItem.IsChecked = _loadedSettings.LoadProfilesAtStartup;
+            Closed += (_, _) => _powerShellProfilesMenuController?.Dispose();
             UpdateDistinctCommandBuilderAvailability();
             _distinctCommandBuilderProcess.AvailabilityChanged += DistinctCommandBuilderProcess_AvailabilityChanged;
             if (_runtimeSessionCoordinator is not null)
@@ -692,6 +696,12 @@ namespace PS7ScriptDesk.Shell
             ArgumentNullException.ThrowIfNull(viewModel);
             Dispatcher.VerifyAccess();
             Volatile.Write(ref _viewModel, viewModel);
+            if (_liveConsoleServiceForObservation is IPowerShellProfileSessionControl profileSessionControl)
+            {
+                _powerShellProfilesMenuController = new PowerShellProfilesMenuController(
+                    this, viewModel, _loadedSettings, profileSessionControl, SaveApplicationSettings);
+                profileSessionControl.LoadProfilesAtStartup = _loadedSettings.LoadProfilesAtStartup;
+            }
             viewModel.OpenTabs.CollectionChanged += OpenTabs_CollectionChanged;
             DataContext = viewModel;
             StartupLifecycleTrace.Write("MainWindow.AttachViewModel", "DATACONTEXT", $"windowId={GetHashCode():X8}; dataContextId={viewModel.GetHashCode():X8}; gitText={viewModel.GitStatusText}; consoleText={viewModel.ConsoleSessionText}");
@@ -706,6 +716,22 @@ namespace PS7ScriptDesk.Shell
         }
 
         private MainWindowViewModel? ViewModel => Volatile.Read(ref _viewModel);
+
+        private void LoadProfilesAtStartup_Click(object sender, RoutedEventArgs e)
+        {
+            _powerShellProfilesMenuController?.SetLoadProfilesAtStartup(LoadProfilesAtStartupMenuItem.IsChecked == true);
+        }
+
+        private async void EditProfile_Click(object sender, RoutedEventArgs e)
+        {
+            if (_powerShellProfilesMenuController is { } controller)
+                await controller.EditProfileAsync();
+        }
+
+        private void RestartConsoleWithoutProfiles_Click(object sender, RoutedEventArgs e)
+        {
+            _powerShellProfilesMenuController?.RestartConsoleWithoutProfiles();
+        }
 
         private void OpenTabs_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
         {
@@ -12091,6 +12117,7 @@ namespace PS7ScriptDesk.Shell
         private void SaveApplicationSettings()
         {
             var settings = ViewModel?.CreateApplicationSettingsSnapshot() ?? new ApplicationSettings();
+            settings.LoadProfilesAtStartup = _loadedSettings.LoadProfilesAtStartup;
             var restoreBounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
             CaptureDebugPaneWindowBounds();
             CaptureBottomToolWindowBounds();

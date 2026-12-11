@@ -27,6 +27,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     private Stream? _pipe;
     private Task? _readerTask;
     private Func<string, CancellationToken, Task>? _sendSyntheticTerminalInputAsync;
+    private Func<int, string, bool, Task<bool>>? _openEditorFileAsync;
     private bool _busy;
     private long _busyNotificationSequence;
     private long _lastIdleNotificationSequence;
@@ -53,6 +54,32 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     public bool IsInitialized { get; private set; }
     internal int PendingRequestCount => _pending.Count;
     internal bool GracefulExitNotificationInFlight => Volatile.Read(ref _gracefulExitNotificationInFlight) != 0;
+
+    internal void SetEditorOpenHandler(Func<int, string, bool, Task<bool>>? handler)
+        => _openEditorFileAsync = handler;
+
+    internal async Task<string> GetCurrentUserCurrentHostProfilePathAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        if (!IsInitialized) throw new InvalidOperationException("The PSES language-service session is not ready.");
+        await _evaluationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (IsBusy) await WaitForIdleAsync(cancellationToken).ConfigureAwait(false);
+            var evaluationStartNotificationSequence = BusyNotificationSequence;
+            var response = await SendRequestAsync("evaluate", new { expression = "[string]$PROFILE.CurrentUserCurrentHost" }, cancellationToken).ConfigureAwait(false);
+            if (response.TryGetProperty("error", out var error))
+                throw new InvalidOperationException($"PSES could not read the native profile path: {SanitizeProtocolErrorMessage(error.ToString())}");
+            if (!response.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object ||
+                !result.TryGetProperty("result", out var value) || value.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(value.GetString()))
+                throw new InvalidOperationException("PSES did not return the native current-user/current-host profile path.");
+            if (!await WaitForPostEvaluateIdleAsync(evaluationStartNotificationSequence, cancellationToken).ConfigureAwait(false))
+                throw new InvalidOperationException("PSES did not return to idle after resolving the native profile path.");
+            return value.GetString()!;
+        }
+        finally { _evaluationGate.Release(); }
+    }
 
     internal async Task RequestGracefulShutdownAsync(CancellationToken cancellationToken)
     {
@@ -138,7 +165,10 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         }
     }
 
-    public async Task InitializeAsync(string languageServicePipePath, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken = default)
+    public Task InitializeAsync(string languageServicePipePath, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken = default)
+        => InitializeAsync(languageServicePipePath, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken, enableProfileLoading: false);
+
+    internal async Task InitializeAsync(string languageServicePipePath, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken, bool enableProfileLoading)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(languageServicePipePath);
         ArgumentNullException.ThrowIfNull(sendSyntheticTerminalInputAsync);
@@ -161,7 +191,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         try
         {
             await pipe.ConnectAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
-            await InitializeConnectedAsync(pipe, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken).ConfigureAwait(false);
+            await InitializeConnectedAsync(pipe, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken, enableProfileLoading).ConfigureAwait(false);
             WritePipeForensics(new
             {
                 eventName = "client-connect-success",
@@ -261,7 +291,10 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         }
     }
 
-    internal async Task InitializeConnectedAsync(Stream transport, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken = default)
+    internal Task InitializeConnectedAsync(Stream transport, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken = default)
+        => InitializeConnectedAsync(transport, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken, enableProfileLoading: false);
+
+    internal async Task InitializeConnectedAsync(Stream transport, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken, bool enableProfileLoading)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(sendSyntheticTerminalInputAsync);
@@ -283,7 +316,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
                 clientInfo = new { name = "Visual Studio Code", version = "1.105.0" },
                 locale = "en", rootPath = (string?)null, rootUri = (string?)null,
                 capabilities = new { }, trace = "off", workspaceFolders = (object?)null,
-                initializationOptions = new { enableProfileLoading = false, initialWorkingDirectory = Environment.CurrentDirectory, shellIntegrationScript = (string?)null }
+                initializationOptions = new { enableProfileLoading, initialWorkingDirectory = Environment.CurrentDirectory, shellIntegrationScript = (string?)null }
             }, cancellationToken).ConfigureAwait(false);
             if (initialize.TryGetProperty("error", out var initializeError)) throw new InvalidOperationException($"PSES initialize failed: {initializeError.GetRawText()}");
             await SendNotificationAsync("initialized", new { }, cancellationToken).ConfigureAwait(false);
@@ -687,6 +720,11 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
                 {
                     var methodName = method.GetString() ?? string.Empty;
                     var parameters = root.TryGetProperty("params", out var notificationParameters) ? notificationParameters.Clone() : default;
+                    if (root.TryGetProperty("id", out var serverRequestId))
+                    {
+                        _ = HandleServerRequestSafelyAsync(methodName, serverRequestId.Clone(), parameters, cancellationToken);
+                        continue;
+                    }
                     long? wireNotificationSequence = null;
                     if (methodName == "powerShell/executionBusyStatus" && parameters.ValueKind is JsonValueKind.True or JsonValueKind.False)
                     {
@@ -725,6 +763,39 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
             try { SessionFaulted?.Invoke(ex); } catch (Exception subscriberException) { DeveloperDiagnostics.LogException("PSES", subscriberException, "PSES session-fault subscriber failed."); }
             FailPending(ex);
         }
+    }
+
+    private async Task HandleServerRequestSafelyAsync(string method, JsonElement requestId, JsonElement parameters, CancellationToken cancellationToken)
+    {
+        var succeeded = false;
+        try
+        {
+            if (method == "editor/openFile" && parameters.ValueKind == JsonValueKind.Object &&
+                parameters.TryGetProperty("filePath", out var pathElement) && pathElement.ValueKind == JsonValueKind.String)
+            {
+                var path = pathElement.GetString();
+                var preview = parameters.TryGetProperty("preview", out var previewElement) && previewElement.ValueKind == JsonValueKind.True;
+                var handler = _openEditorFileAsync;
+                succeeded = !string.IsNullOrWhiteSpace(path) && handler is not null &&
+                    await handler(SessionGeneration, path!, preview).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            DeveloperDiagnostics.LogException("PSES", ex, "PSES editor request could not be completed.", Metadata(new()
+            {
+                ["method"] = method,
+                ["sessionGeneration"] = SessionGeneration
+            }));
+        }
+
+        if (cancellationToken.IsCancellationRequested || _pipe is null) return;
+        await SendMessageAsync(new
+        {
+            jsonrpc = "2.0",
+            id = requestId,
+            result = succeeded ? 0 : 1
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task DispatchNotificationSafelyAsync(string method, JsonElement parameters, CancellationToken cancellationToken, long? wireNotificationSequence = null)

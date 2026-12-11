@@ -102,5 +102,62 @@ namespace Microsoft.PowerShell.EditorServices.Test.Utility
             Assert.True(shouldSet);
             Assert.Equal(ExecutionPolicy.Bypass, selected);
         }
+
+        [Fact]
+        public void TrySelectScriptDeskNativePolicy_RestoresInheritedProcessPolicy()
+        {
+            ExecutionPolicy[] policies =
+            [
+                ExecutionPolicy.Undefined,
+                ExecutionPolicy.Undefined,
+                ExecutionPolicy.Bypass,
+                ExecutionPolicy.AllSigned,
+                ExecutionPolicy.RemoteSigned
+            ];
+
+            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(
+                policies, ExecutionPolicy.Restricted, out ExecutionPolicy selected);
+
+            Assert.True(shouldSet);
+            Assert.Equal(ExecutionPolicy.Restricted, selected);
+        }
+
+        [Fact]
+        public void TrySelectScriptDeskNativePolicy_UsesConfiguredUserScopeBeforeMachineScope()
+        {
+            ExecutionPolicy[] policies =
+            [
+                ExecutionPolicy.Undefined,
+                ExecutionPolicy.Undefined,
+                ExecutionPolicy.Bypass,
+                ExecutionPolicy.AllSigned,
+                ExecutionPolicy.RemoteSigned
+            ];
+
+            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(
+                policies, null, out ExecutionPolicy selected);
+
+            Assert.True(shouldSet);
+            Assert.Equal(ExecutionPolicy.AllSigned, selected);
+        }
+
+        [Fact]
+        public void TrySelectScriptDeskNativePolicy_UsesWindowsDefaultWhenNoPolicyIsConfigured()
+        {
+            ExecutionPolicy[] policies =
+            [
+                ExecutionPolicy.Undefined,
+                ExecutionPolicy.Undefined,
+                ExecutionPolicy.Bypass,
+                ExecutionPolicy.Undefined,
+                ExecutionPolicy.Undefined
+            ];
+
+            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(
+                policies, null, out ExecutionPolicy selected);
+
+            Assert.True(shouldSet);
+            Assert.Equal(ExecutionPolicy.RemoteSigned, selected);
+        }
     }
 }

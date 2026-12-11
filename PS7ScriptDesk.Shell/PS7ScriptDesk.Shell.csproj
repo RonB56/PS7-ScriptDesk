@@ -19,10 +19,10 @@
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and ('$(Platform)' == 'AnyCPU' or '$(Platform)' == 'Any CPU' or '$(Platform)' == '')">win-x64</RuntimeIdentifier>
     <!-- The package carries the Windows App SDK lifecycle payload for each RID. -->
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
-    <Version>11.1.1</Version>
-    <AssemblyVersion>11.1.1.0</AssemblyVersion>
-    <FileVersion>11.1.1.0</FileVersion>
-    <InformationalVersion>11.1.1</InformationalVersion>
+    <Version>11.1.2</Version>
+    <AssemblyVersion>11.1.2.0</AssemblyVersion>
+    <FileVersion>11.1.2.0</FileVersion>
+    <InformationalVersion>11.1.2</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyTitle>PS7 ScriptDesk</AssemblyTitle>
     <Product>PS7 ScriptDesk</Product>
@@ -111,14 +111,10 @@
   <ItemGroup>
     <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\PS7ScriptDesk.Shell.csproj" />
     <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\Directory.Build.props" Condition="Exists('$(MSBuildProjectDirectory)\..\Directory.Build.props')" />
-    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\**\*"
-                                      Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\obj\**\*" />
-    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\**\*"
-                                      Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\obj\**\*" />
-    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Application\**\*"
-                                      Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Application\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Application\obj\**\*" />
-    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\**\*"
-                                      Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\obj\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\Dependencies\PSES\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\Dependencies\PSScriptAnalyzer\**\*" />
+    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\**\*" Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\obj\**\*" />
+    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\**\*" Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\obj\**\*" />
+    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Application\**\*" Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Application\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Application\obj\**\*" />
+    <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\**\*" Exclude="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\bin\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\obj\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\Dependencies\PSES\**\*;$(MSBuildProjectDirectory)\..\PS7ScriptDesk.PowerShell\Dependencies\PSScriptAnalyzer\**\*" />
     <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\THIRD-PARTY-NOTICES.txt" />
     <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\obj\project.assets.json" Condition="Exists('$(MSBuildProjectDirectory)\..\PS7ScriptDesk.RestApiProofHost\obj\project.assets.json')" />
     <RestApiProofHostPublicationInput Include="$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\obj\project.assets.json" Condition="Exists('$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Domain\obj\project.assets.json')" />
@@ -136,43 +132,28 @@
     <RestApiProofHostShellStageStamp>$(RestApiProofHostShellStageStateRoot)stage.stamp</RestApiProofHostShellStageStamp>
   </PropertyGroup>
 
-  <Target Name="PrepareRestApiProofHostCatalogPublicationState"
-          BeforeTargets="PublishRestApiProofHostRuntimeCatalogs"
-          Condition="'$(RuntimeIdentifier)' != ''">
+  <Target Name="PrepareRestApiProofHostCatalogPublicationState" BeforeTargets="PublishRestApiProofHostRuntimeCatalogs" Condition="'$(RuntimeIdentifier)' != ''">
     <ItemGroup>
       <_RestApiProofHostPublicationContext Include="Configuration=$(Configuration)" />
       <_RestApiProofHostPublicationContext Include="RuntimeCatalogs=win-x64:x64;win-arm64:ARM64" />
       <_RestApiProofHostPublicationContext Include="NETCoreSdkVersion=$(NETCoreSdkVersion)" />
       <_RestApiProofHostPublicationContext Include="SelfContained=true;PublishSingleFile=false;PublishTrimmed=false;ScriptDeskExcludeEditorDependencies=true" />
     </ItemGroup>
-    <WriteLinesToFile File="$(RestApiProofHostCatalogInputManifest)"
-                      Lines="@(RestApiProofHostPublicationInput-&gt;'%(FullPath)');@(_RestApiProofHostPublicationContext)"
-                      Overwrite="true"
-                      WriteOnlyWhenDifferent="true" />
-    <ReadLinesFromFile File="$(RestApiProofHostCatalogOutputManifest)"
-                       Condition="Exists('$(RestApiProofHostCatalogOutputManifest)')">
+    <WriteLinesToFile File="$(RestApiProofHostCatalogInputManifest)" Lines="@(RestApiProofHostPublicationInput->'%(FullPath)');@(_RestApiProofHostPublicationContext)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ReadLinesFromFile File="$(RestApiProofHostCatalogOutputManifest)" Condition="Exists('$(RestApiProofHostCatalogOutputManifest)')">
       <Output TaskParameter="Lines" ItemName="_RestApiProofHostPreviousCatalogOutputs" />
     </ReadLinesFromFile>
     <ItemGroup>
-      <_RestApiProofHostMissingCatalogOutput Include="@(_RestApiProofHostPreviousCatalogOutputs)"
-                                             Condition="!Exists('%(Identity)')" />
+      <_RestApiProofHostMissingCatalogOutput Include="@(_RestApiProofHostPreviousCatalogOutputs)" Condition="!Exists('%(Identity)')" />
     </ItemGroup>
-    <Delete Files="$(RestApiProofHostCatalogStamp)"
-            Condition="'@(_RestApiProofHostMissingCatalogOutput)' != '' or !Exists('$(RestApiProofHostCatalogOutputManifest)') or '@(_RestApiProofHostPreviousCatalogOutputs-&gt;Count())' == '0' or !Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')" />
+    <Delete Files="$(RestApiProofHostCatalogStamp)" Condition="'@(_RestApiProofHostMissingCatalogOutput)' != '' or !Exists('$(RestApiProofHostCatalogOutputManifest)') or '@(_RestApiProofHostPreviousCatalogOutputs-&gt;Count())' == '0' or !Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')" />
   </Target>
 
-  <Target Name="PublishRestApiProofHostRuntimeCatalogs"
-          Condition="'$(RuntimeIdentifier)' != ''"
-          Inputs="@(RestApiProofHostPublicationInput);$(RestApiProofHostCatalogInputManifest)"
-          Outputs="$(RestApiProofHostCatalogStamp)">
+  <Target Name="PublishRestApiProofHostRuntimeCatalogs" Condition="'$(RuntimeIdentifier)' != ''" Inputs="@(RestApiProofHostPublicationInput);$(RestApiProofHostCatalogInputManifest)" Outputs="$(RestApiProofHostCatalogStamp)">
     <RemoveDir Directories="$(RestApiProofHostPublishRoot)catalog\win-x64" />
     <RemoveDir Directories="$(RestApiProofHostPublishRoot)catalog\win-arm64" />
-    <MSBuild Projects="..\PS7ScriptDesk.RestApiProofHost\PS7ScriptDesk.RestApiProofHost.csproj"
-             Targets="Publish"
-             RemoveProperties="TargetFramework;OutDir;OutputPath;BaseOutputPath;BaseIntermediateOutputPath;IntermediateOutputPath;MSBuildProjectExtensionsPath"
-             Properties="Configuration=$(Configuration);Platform=AnyCPU;RuntimeIdentifier=%(RestApiProofHostBundledRuntime.Identity);PlatformTarget=%(RestApiProofHostBundledRuntime.RuntimePlatformTarget);SelfContained=true;PublishSingleFile=false;PublishTrimmed=false;ScriptDeskExcludeEditorDependencies=true;PublishDir=$(RestApiProofHostPublishRoot)catalog\%(RestApiProofHostBundledRuntime.Identity)\publish\" />
-    <Error Condition="!Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')"
-           Text="Both isolated REST API runtime catalogs must be published before catalog staging." />
+    <MSBuild Projects="..\PS7ScriptDesk.RestApiProofHost\PS7ScriptDesk.RestApiProofHost.csproj" Targets="Publish" RemoveProperties="TargetFramework;OutDir;OutputPath;BaseOutputPath;BaseIntermediateOutputPath;IntermediateOutputPath;MSBuildProjectExtensionsPath" Properties="Configuration=$(Configuration);Platform=AnyCPU;RuntimeIdentifier=%(RestApiProofHostBundledRuntime.Identity);PlatformTarget=%(RestApiProofHostBundledRuntime.RuntimePlatformTarget);SelfContained=true;PublishSingleFile=false;PublishTrimmed=false;ScriptDeskExcludeEditorDependencies=true;PublishDir=$(RestApiProofHostPublishRoot)catalog\%(RestApiProofHostBundledRuntime.Identity)\publish\" />
+    <Error Condition="!Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')" Text="Both isolated REST API runtime catalogs must be published before catalog staging." />
     <ItemGroup>
       <RestApiProofHostPublishedCatalogFiles Include="$(RestApiProofHostPublishRoot)catalog\win-x64\publish\**\*">
         <RestApiRuntimeIdentifier>win-x64</RestApiRuntimeIdentifier>
@@ -181,16 +162,11 @@
         <RestApiRuntimeIdentifier>win-arm64</RestApiRuntimeIdentifier>
       </RestApiProofHostPublishedCatalogFiles>
     </ItemGroup>
-    <WriteLinesToFile File="$(RestApiProofHostCatalogOutputManifest)"
-                      Lines="@(RestApiProofHostPublishedCatalogFiles-&gt;'%(FullPath)')"
-                      Overwrite="true"
-                      WriteOnlyWhenDifferent="true" />
+    <WriteLinesToFile File="$(RestApiProofHostCatalogOutputManifest)" Lines="@(RestApiProofHostPublishedCatalogFiles->'%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <Touch Files="$(RestApiProofHostCatalogStamp)" AlwaysCreate="true" />
   </Target>
 
-  <Target Name="PrepareRestApiProofHostShellStageState"
-          BeforeTargets="StageRestApiProofHostCatalogForShell"
-          Condition="'$(RuntimeIdentifier)' != '' and '$(_ShellRestApiHostCatalogDestinationRoot)' != ''">
+  <Target Name="PrepareRestApiProofHostShellStageState" BeforeTargets="StageRestApiProofHostCatalogForShell" Condition="'$(RuntimeIdentifier)' != '' and '$(_ShellRestApiHostCatalogDestinationRoot)' != ''">
     <ItemGroup>
       <RestApiProofHostPublishedCatalogFiles Remove="@(RestApiProofHostPublishedCatalogFiles)" />
       <RestApiProofHostPublishedCatalogFiles Include="$(RestApiProofHostPublishRoot)catalog\win-x64\publish\**\*">
@@ -202,63 +178,40 @@
       <_RestApiProofHostShellStageContext Include="Destination=$(_ShellRestApiHostCatalogDestinationRoot)" />
       <_RestApiProofHostShellStageContext Include="RuntimeCatalogs=win-x64;win-arm64" />
     </ItemGroup>
-    <WriteLinesToFile File="$(RestApiProofHostShellStageInputManifest)"
-                      Lines="$(RestApiProofHostCatalogStamp);$(RestApiProofHostCatalogOutputManifest);@(_RestApiProofHostShellStageContext)"
-                      Overwrite="true"
-                      WriteOnlyWhenDifferent="true" />
-    <ReadLinesFromFile File="$(RestApiProofHostShellStageOutputManifest)"
-                       Condition="Exists('$(RestApiProofHostShellStageOutputManifest)')">
+    <WriteLinesToFile File="$(RestApiProofHostShellStageInputManifest)" Lines="$(RestApiProofHostCatalogStamp);$(RestApiProofHostCatalogOutputManifest);@(_RestApiProofHostShellStageContext)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ReadLinesFromFile File="$(RestApiProofHostShellStageOutputManifest)" Condition="Exists('$(RestApiProofHostShellStageOutputManifest)')">
       <Output TaskParameter="Lines" ItemName="_RestApiProofHostPreviousShellStageOutputs" />
     </ReadLinesFromFile>
     <ItemGroup>
       <_RestApiProofHostExistingShellStageFiles Include="$(_ShellRestApiHostCatalogDestinationRoot)RestApi\**\*" />
-      <_RestApiProofHostMissingShellStageOutput Include="@(_RestApiProofHostPreviousShellStageOutputs)"
-                                                Condition="!Exists('%(Identity)')" />
+      <_RestApiProofHostMissingShellStageOutput Include="@(_RestApiProofHostPreviousShellStageOutputs)" Condition="!Exists('%(Identity)')" />
     </ItemGroup>
-    <Delete Files="$(RestApiProofHostShellStageStamp)"
-            Condition="'@(_RestApiProofHostMissingShellStageOutput)' != '' or !Exists('$(RestApiProofHostShellStageOutputManifest)') or '@(_RestApiProofHostExistingShellStageFiles-&gt;Count())' != '@(_RestApiProofHostPreviousShellStageOutputs-&gt;Count())'" />
+    <Delete Files="$(RestApiProofHostShellStageStamp)" Condition="'@(_RestApiProofHostMissingShellStageOutput)' != '' or !Exists('$(RestApiProofHostShellStageOutputManifest)') or '@(_RestApiProofHostExistingShellStageFiles-&gt;Count())' != '@(_RestApiProofHostPreviousShellStageOutputs-&gt;Count())'" />
   </Target>
 
-  <Target Name="StageRestApiProofHostCatalogForShell"
-          Condition="'$(RuntimeIdentifier)' != '' and '$(_ShellRestApiHostCatalogDestinationRoot)' != ''"
-          Inputs="$(RestApiProofHostCatalogStamp);$(RestApiProofHostCatalogOutputManifest);$(RestApiProofHostShellStageInputManifest);@(RestApiProofHostPublishedCatalogFiles)"
-          Outputs="$(RestApiProofHostShellStageStamp)">
+  <Target Name="StageRestApiProofHostCatalogForShell" Condition="'$(RuntimeIdentifier)' != '' and '$(_ShellRestApiHostCatalogDestinationRoot)' != ''" Inputs="$(RestApiProofHostCatalogStamp);$(RestApiProofHostCatalogOutputManifest);$(RestApiProofHostShellStageInputManifest);@(RestApiProofHostPublishedCatalogFiles)" Outputs="$(RestApiProofHostShellStageStamp)">
     <RemoveDir Directories="$(_ShellRestApiHostCatalogDestinationRoot)RestApi" />
     <MakeDir Directories="$(_ShellRestApiHostCatalogDestinationRoot)RestApi\win-x64;$(_ShellRestApiHostCatalogDestinationRoot)RestApi\win-arm64" />
     <ItemGroup>
-      <_RestApiProofHostShellStageFiles Include="@(RestApiProofHostPublishedCatalogFiles-&gt;'$(_ShellRestApiHostCatalogDestinationRoot)RestApi\%(RestApiRuntimeIdentifier)\%(RecursiveDir)%(Filename)%(Extension)')" />
+      <_RestApiProofHostShellStageFiles Include="@(RestApiProofHostPublishedCatalogFiles->'$(_ShellRestApiHostCatalogDestinationRoot)RestApi\%(RestApiRuntimeIdentifier)\%(RecursiveDir)%(Filename)%(Extension)')" />
     </ItemGroup>
-    <Copy SourceFiles="@(RestApiProofHostPublishedCatalogFiles)"
-          DestinationFiles="@(_RestApiProofHostShellStageFiles)"
-          SkipUnchangedFiles="true" />
-    <WriteLinesToFile File="$(RestApiProofHostShellStageOutputManifest)"
-                      Lines="@(_RestApiProofHostShellStageFiles-&gt;'%(FullPath)')"
-                      Overwrite="true"
-                      WriteOnlyWhenDifferent="true" />
+    <Copy SourceFiles="@(RestApiProofHostPublishedCatalogFiles)" DestinationFiles="@(_RestApiProofHostShellStageFiles)" SkipUnchangedFiles="true" />
+    <WriteLinesToFile File="$(RestApiProofHostShellStageOutputManifest)" Lines="@(_RestApiProofHostShellStageFiles->'%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <Touch Files="$(RestApiProofHostShellStageStamp)" AlwaysCreate="true" />
   </Target>
 
-  <Target Name="PrepareRestApiProofHostCatalogsForDesktopBridge"
-          BeforeTargets="ComputeResolvedFilesToPublishList"
-          DependsOnTargets="PublishRestApiProofHostRuntimeCatalogs"
-          Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'">
-    <Error Condition="!Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')"
-           Text="Both isolated REST API runtime catalogs must be published before Desktop Bridge resolves publish files." />
+  <Target Name="PrepareRestApiProofHostCatalogsForDesktopBridge" BeforeTargets="ComputeResolvedFilesToPublishList" DependsOnTargets="PublishRestApiProofHostRuntimeCatalogs" Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'">
+    <Error Condition="!Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')" Text="Both isolated REST API runtime catalogs must be published before Desktop Bridge resolves publish files." />
   </Target>
 
-  <Target Name="RegisterRestApiProofHostRuntimeCatalogsForDesktopBridge"
-          AfterTargets="ComputeResolvedFilesToPublishList"
-          Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'">
+  <Target Name="RegisterRestApiProofHostRuntimeCatalogsForDesktopBridge" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'">
     <ItemGroup>
       <_RestApiProofHostDesktopBridgeWinX64Files Include="$(RestApiProofHostPublishRoot)catalog\win-x64\publish\**\*" />
       <_RestApiProofHostDesktopBridgeWinArm64Files Include="$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\**\*" />
-      <_RestApiProofHostExistingResolvedFiles Include="@(ResolvedFileToPublish)"
-                                              Condition="$([System.String]::Copy('%(RelativePath)').StartsWith('RestApi\'))" />
+      <_RestApiProofHostExistingResolvedFiles Include="@(ResolvedFileToPublish)" Condition="$([System.String]::Copy('%(RelativePath)').StartsWith('RestApi\'))" />
     </ItemGroup>
-    <Error Condition="'@(_RestApiProofHostExistingResolvedFiles)' != ''"
-           Text="REST API package paths were already present in ResolvedFileToPublish before catalog registration." />
-    <Error Condition="'@(_RestApiProofHostDesktopBridgeWinX64Files-&gt;Count())' == '0' or '@(_RestApiProofHostDesktopBridgeWinArm64Files-&gt;Count())' == '0'"
-           Text="Both REST API runtime catalogs must contain publishable files for Desktop Bridge." />
+    <Error Condition="'@(_RestApiProofHostExistingResolvedFiles)' != ''" Text="REST API package paths were already present in ResolvedFileToPublish before catalog registration." />
+    <Error Condition="'@(_RestApiProofHostDesktopBridgeWinX64Files-&gt;Count())' == '0' or '@(_RestApiProofHostDesktopBridgeWinArm64Files-&gt;Count())' == '0'" Text="Both REST API runtime catalogs must contain publishable files for Desktop Bridge." />
     <ItemGroup>
       <ResolvedFileToPublish Include="@(_RestApiProofHostDesktopBridgeWinX64Files)">
         <RelativePath>RestApi\win-x64\%(_RestApiProofHostDesktopBridgeWinX64Files.RecursiveDir)%(_RestApiProofHostDesktopBridgeWinX64Files.Filename)%(_RestApiProofHostDesktopBridgeWinX64Files.Extension)</RelativePath>
@@ -273,20 +226,12 @@
     </ItemGroup>
   </Target>
 
-  <Target Name="StageRestApiProofHostForShellDevelopment"
-          AfterTargets="Build"
-          Condition="'$(RuntimeIdentifier)' != '' and '$(IsPublishing)' != 'true'">
-    <MSBuild Projects="$(MSBuildProjectFullPath)"
-             Targets="PublishRestApiProofHostRuntimeCatalogs;StageRestApiProofHostCatalogForShell"
-             Properties="Configuration=$(Configuration);Platform=$(Platform);RuntimeIdentifier=$(RuntimeIdentifier);PlatformTarget=$(PlatformTarget);TargetFramework=$(TargetFramework);_ShellRestApiHostCatalogDestinationRoot=$(TargetDir)"
-             BuildInParallel="false" />
+  <Target Name="StageRestApiProofHostForShellDevelopment" AfterTargets="Build" Condition="'$(RuntimeIdentifier)' != '' and '$(IsPublishing)' != 'true'">
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="PublishRestApiProofHostRuntimeCatalogs;StageRestApiProofHostCatalogForShell" Properties="Configuration=$(Configuration);Platform=$(Platform);RuntimeIdentifier=$(RuntimeIdentifier);PlatformTarget=$(PlatformTarget);TargetFramework=$(TargetFramework);_ShellRestApiHostCatalogDestinationRoot=$(TargetDir)" BuildInParallel="false" />
   </Target>
 
-  <Target Name="GetRestApiProofHostCatalogRootForLocalHostTests"
-          Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'"
-          Returns="@(_RestApiProofHostLocalTestCatalogRoot)">
-    <Error Condition="!Exists('$(TargetDir)RestApi\$(RuntimeIdentifier)\PS7ScriptDesk.RestApiProofHost.exe')"
-           Text="The Shell RID-specific REST API host catalog is unavailable at '$(TargetDir)RestApi\$(RuntimeIdentifier)'." />
+  <Target Name="GetRestApiProofHostCatalogRootForLocalHostTests" Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'" Returns="@(_RestApiProofHostLocalTestCatalogRoot)">
+    <Error Condition="!Exists('$(TargetDir)RestApi\$(RuntimeIdentifier)\PS7ScriptDesk.RestApiProofHost.exe')" Text="The Shell RID-specific REST API host catalog is unavailable at '$(TargetDir)RestApi\$(RuntimeIdentifier)'." />
     <ItemGroup>
       <_RestApiProofHostLocalTestCatalogRoot Include="$(TargetDir)RestApi\$(RuntimeIdentifier)\" />
     </ItemGroup>

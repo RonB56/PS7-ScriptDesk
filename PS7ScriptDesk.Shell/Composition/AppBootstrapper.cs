@@ -30,7 +30,8 @@ namespace PS7ScriptDesk.Shell.Composition
             var experimentalRunFileBridgeFeatureGate = ExperimentalRunFileBridgeFeatureGate.FromEnvironment();
             var experimentalRunSelectionBridgeFeatureGate = ExperimentalRunSelectionBridgeFeatureGate.FromEnvironment();
             ILiveConsoleService liveConsoleService = new PsesOwnedInteractiveSessionService(
-                experimentalRunFileBridgeFeatureGate, experimentalRunSelectionBridgeFeatureGate);
+                experimentalRunFileBridgeFeatureGate, experimentalRunSelectionBridgeFeatureGate,
+                loadProfilesAtStartup: applicationSettings.LoadProfilesAtStartup);
             DeveloperDiagnostics.LogInfo(
                 "Startup",
                 "Interactive session ownership path selected.",

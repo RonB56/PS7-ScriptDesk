@@ -14,7 +14,10 @@ param(
     [string] $OutputCsvPath,
 
     [Parameter(Mandatory = $true)]
-    [string] $SourceBaseDirectory
+    [string] $SourceBaseDirectory,
+
+    [Parameter(Mandatory = $true)]
+    [string] $WebView2ResolvedAssetsFile
 )
 
 Set-StrictMode -Version Latest
@@ -37,6 +40,61 @@ function Resolve-PayloadSourcePath {
     }
 
     return [System.IO.Path]::GetFullPath((Join-Path $BaseDirectory $Path))
+}
+
+function Resolve-WebView2ManagedDependency {
+    param(
+        [Parameter(Mandatory = $true)][string] $AssetsFilePath,
+        [Parameter(Mandatory = $true)][string] $RuntimeIdentifier
+    )
+
+    if (-not (Test-Path -LiteralPath $AssetsFilePath -PathType Leaf)) {
+        throw "Resolved WebView2 dependency assets are missing for '$RuntimeIdentifier': '$AssetsFilePath'."
+    }
+
+    $assets = Get-Content -LiteralPath $AssetsFilePath -Raw | ConvertFrom-Json -AsHashtable
+    $matchingTargets = @($assets.targets.Keys | Where-Object { $_.EndsWith("/$RuntimeIdentifier", [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($matchingTargets.Count -ne 1) {
+        throw "Expected one resolved dependency target for '$RuntimeIdentifier' in '$AssetsFilePath'; found $($matchingTargets.Count)."
+    }
+
+    $webView2Dependencies = @($assets.targets[$matchingTargets[0]].Keys | Where-Object { $_ -match '^Microsoft\.Web\.WebView2/' })
+    if ($webView2Dependencies.Count -ne 1) {
+        throw "Expected one resolved Microsoft.Web.WebView2 dependency for '$RuntimeIdentifier'; found $($webView2Dependencies.Count)."
+    }
+
+    $library = $assets.libraries[$webView2Dependencies[0]]
+    if ($null -eq $library -or [string]::IsNullOrWhiteSpace([string]$library.path)) {
+        throw "The resolved Microsoft.Web.WebView2 package path is missing for '$RuntimeIdentifier'."
+    }
+
+    foreach ($packageFolder in $assets.packageFolders.Keys) {
+        $packageRoot = [System.IO.Path]::GetFullPath((Join-Path $packageFolder $library.path))
+        $managedAssembly = Join-Path $packageRoot 'lib_manual\netcoreapp3.0\Microsoft.Web.WebView2.Core.dll'
+        if (-not (Test-Path -LiteralPath $managedAssembly -PathType Leaf)) {
+            continue
+        }
+
+        try {
+            $identity = [System.Reflection.AssemblyName]::GetAssemblyName($managedAssembly)
+        }
+        catch {
+            throw "The resolved managed WebView2 dependency is not a managed assembly for '$RuntimeIdentifier': '$managedAssembly'."
+        }
+
+        if (-not $identity.Name.Equals('Microsoft.Web.WebView2.Core', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "The resolved WebView2 dependency has unexpected assembly identity '$($identity.FullName)' for '$RuntimeIdentifier'."
+        }
+
+        return [pscustomobject]@{
+            Path = [System.IO.Path]::GetFullPath($managedAssembly)
+            Identity = $identity.FullName
+            SHA256 = (Get-FileHash -LiteralPath $managedAssembly -Algorithm SHA256).Hash
+            Package = $webView2Dependencies[0]
+        }
+    }
+
+    throw "The managed Microsoft.Web.WebView2.Core.dll asset was not found in the resolved package folders for '$RuntimeIdentifier'."
 }
 
 try {
@@ -92,6 +150,8 @@ try {
     }
     $csvRows = [System.Collections.Generic.List[object]]::new()
     $mapRows = 0
+    $rootWebView2Mappings = [System.Collections.Generic.List[object]]::new()
+    $resolvedWebView2 = Resolve-WebView2ManagedDependency $WebView2ResolvedAssetsFile $ActiveRuntimeIdentifier
 
     foreach ($line in Get-Content -LiteralPath $PayloadMapPath) {
         if ([string]::IsNullOrWhiteSpace($line)) {
@@ -115,6 +175,36 @@ try {
         $sourceExists = Test-Path -LiteralPath $source -PathType Leaf
         if (-not $sourceExists) {
             $errors.Add("Mapped package source does not exist: '$source' (destination '$destination').")
+        }
+
+        if ([System.IO.Path]::GetFileName($destination) -ieq 'Microsoft.Web.WebView2.Core.dll' -and
+            -not $destination.StartsWith('RestApi\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $rootWebView2Mappings.Add([pscustomobject]@{ Source = $source; Exists = $sourceExists; Destination = $destination })
+            if ($source -match '(?i)(?:^|[\\/])native_uap(?:[\\/]|$)') {
+                $errors.Add("The root WebView2 Core mapping cannot use a native_uap asset: '$source'.")
+            }
+
+            if ($sourceExists) {
+                try {
+                    $mappedIdentity = [System.Reflection.AssemblyName]::GetAssemblyName($source)
+                    if (-not $mappedIdentity.FullName.Equals($resolvedWebView2.Identity, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $errors.Add("The root WebView2 Core assembly identity does not match the resolved '$($resolvedWebView2.Package)' dependency for '$ActiveRuntimeIdentifier'.")
+                    }
+                    $mappedHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+                    if (-not $mappedHash.Equals($resolvedWebView2.SHA256, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $errors.Add("The root WebView2 Core SHA256 does not match the resolved '$($resolvedWebView2.Package)' managed asset for '$ActiveRuntimeIdentifier'.")
+                    }
+                }
+                catch [System.BadImageFormatException] {
+                    $errors.Add("The root WebView2 Core mapping has no valid managed assembly metadata: '$source'.")
+                }
+                catch [System.IO.FileLoadException] {
+                    $errors.Add("The root WebView2 Core mapping has no valid managed assembly metadata: '$source'.")
+                }
+                catch {
+                    $errors.Add("The root WebView2 Core mapping has no valid managed assembly metadata: '$source'.")
+                }
+            }
         }
 
         if (-not $destination.StartsWith('RestApi\', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -182,6 +272,10 @@ try {
         $errors.Add('The effective package map contains no file mappings.')
     }
 
+    if ($rootWebView2Mappings.Count -ne 1) {
+        $errors.Add("Expected exactly one root Microsoft.Web.WebView2.Core.dll mapping for '$ActiveRuntimeIdentifier'; found $($rootWebView2Mappings.Count).")
+    }
+
     foreach ($runtimeIdentifier in @('win-x64', 'win-arm64')) {
         $expectedFiles = $catalogInventories[$runtimeIdentifier].Files
         foreach ($relativePath in $expectedFiles.Keys) {
@@ -214,6 +308,7 @@ try {
     }
 
     Write-Host "Validated $($mappedCatalogFiles['win-x64'].Count) win-x64 and $($mappedCatalogFiles['win-arm64'].Count) win-arm64 catalog files across $mapRows effective package mappings."
+    Write-Host "Validated managed WebView2 Core for '$ActiveRuntimeIdentifier' against resolved dependency '$($resolvedWebView2.Package)' (SHA256 $($resolvedWebView2.SHA256))."
     Write-Host "Mapping evidence: $OutputCsvPath"
 }
 catch {

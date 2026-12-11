@@ -461,6 +461,12 @@
                 <MenuItem Header="Run _Selection" Tag="RunSelectionMenu" InputGestureText="F8" Click="RunSelection_Click" IsEnabled="{Binding IsRunAvailable}" help:ContextHelp.Key="Command.RunSelection" />
                 <MenuItem Header="_Interrupt" Command="{Binding StopCommand}" help:ContextHelp.Key="Command.Interrupt" />
                 <Separator />
+                <MenuItem Header="PowerShell Profiles">
+                    <MenuItem x:Name="LoadProfilesAtStartupMenuItem" Header="Load Profiles at Startup" IsCheckable="True" Click="LoadProfilesAtStartup_Click" />
+                    <MenuItem Header="Edit Profile" Click="EditProfile_Click" />
+                    <MenuItem Header="Restart Console Without Profiles" Click="RestartConsoleWithoutProfiles_Click" />
+                </MenuItem>
+                <Separator />
                 <MenuItem Header="Refresh Runtimes"
                           Command="{Binding RefreshRuntimesCommand}"
                           help:ContextHelp.Key="Runtime.Refresh"

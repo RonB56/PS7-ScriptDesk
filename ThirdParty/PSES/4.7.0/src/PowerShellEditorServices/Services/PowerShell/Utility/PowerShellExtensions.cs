@@ -137,6 +137,13 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility
 
         public static void SetCorrectExecutionPolicy(this PowerShell pwsh, ILogger logger)
         {
+            string? nativeProcessPolicy = Environment.GetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY");
+            bool restoreScriptDeskNativePolicy = nativeProcessPolicy is not null;
+            if (restoreScriptDeskNativePolicy)
+            {
+                Environment.SetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY", null);
+            }
+
             // We want to get the list hierarchy of execution policies
             // Calling the cmdlet is the simplest way to do that
             IReadOnlyList<PSObject> policies;
@@ -178,7 +185,21 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility
                 .Select(policy => (ExecutionPolicy)policy.Members["ExecutionPolicy"].Value)
                 .ToArray();
 
-            if (!ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policiesByScope, out ExecutionPolicy policyToSet))
+            ExecutionPolicy? inheritedProcessPolicy = null;
+            if (restoreScriptDeskNativePolicy && !string.IsNullOrWhiteSpace(nativeProcessPolicy))
+            {
+                if (!Enum.TryParse(nativeProcessPolicy, ignoreCase: true, out ExecutionPolicy parsedPolicy) ||
+                    parsedPolicy == ExecutionPolicy.Undefined)
+                {
+                    throw new InvalidOperationException("The inherited PowerShell Process execution policy could not be restored.");
+                }
+                inheritedProcessPolicy = parsedPolicy;
+            }
+
+            bool shouldSetPolicy = restoreScriptDeskNativePolicy
+                ? ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(policiesByScope, inheritedProcessPolicy, out ExecutionPolicy policyToSet)
+                : ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policiesByScope, out policyToSet);
+            if (!shouldSetPolicy)
             {
                 logger.LogTrace("A higher-priority execution policy is already defined. Skipping execution policy set");
                 return;
