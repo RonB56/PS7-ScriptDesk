@@ -1,9 +1,25 @@
 using PS7ScriptDesk.Shell.Controls;
+using System.Text;
 
 namespace PS7ScriptDesk.Tests;
 
 public sealed class TerminalWebView2LifecyclePolicyTests
 {
+    [Fact]
+    public void BootstrapNavigation_AcceptsEncodedFullHostDocumentAndRejectsOtherDocuments()
+    {
+        const string expected = "<html><body data-token=\"abc123\">xterm + ready</body></html>";
+        var encoded = "data:text/html;charset=utf-8," + Uri.EscapeDataString(expected);
+        var base64 = "data:text/html;base64," + Convert.ToBase64String(Encoding.UTF8.GetBytes(expected));
+
+        Assert.True(TerminalWebView2BootstrapPolicy.IsAuthorizedNavigation(encoded, expected));
+        Assert.True(TerminalWebView2BootstrapPolicy.IsAuthorizedNavigation(base64, expected));
+        Assert.False(TerminalWebView2BootstrapPolicy.IsAuthorizedNavigation(encoded, expected.Replace("abc123", "other", StringComparison.Ordinal)));
+        Assert.False(TerminalWebView2BootstrapPolicy.IsAuthorizedNavigation("data:text/html," + Uri.EscapeDataString("<html>abc123</html>"), expected));
+        Assert.False(TerminalWebView2BootstrapPolicy.IsAuthorizedNavigation("data:text/plain," + Uri.EscapeDataString(expected), expected));
+        Assert.False(TerminalWebView2BootstrapPolicy.IsAuthorizedNavigation("data:text/html;base64,%%%", expected));
+    }
+
     [Fact]
     public void DisposedRenderer_RejectsLayoutAndRendererCallbacks()
     {

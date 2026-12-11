@@ -149,6 +149,40 @@ public sealed class DebuggerOwnershipSnapshotTests
     }
 
     [Theory]
+    [InlineData(DebuggerLifecycleObservation.Stopping, DebuggerLifecycleObservation.Running)]
+    [InlineData(DebuggerLifecycleObservation.Terminated, DebuggerLifecycleObservation.Running)]
+    [InlineData(DebuggerLifecycleObservation.Terminated, DebuggerLifecycleObservation.Stopping)]
+    [InlineData(DebuggerLifecycleObservation.Running, DebuggerLifecycleObservation.Resuming)]
+    public void LifecyclePolicyRejectsLateOrInappropriateTransitions(
+        DebuggerLifecycleObservation currentState, DebuggerLifecycleObservation lateState)
+    {
+        var debuggerId = Guid.NewGuid();
+        var current = Snapshot(currentState, debuggerId);
+
+        Assert.False(DebuggerOwnershipTransitionPolicy.TryApplyObservation(current,
+            current.RuntimeSessionId, current.RuntimeGeneration!.Value, current.TerminalGeneration,
+            current.ProcessId, debuggerId, lateState, out var next));
+        Assert.Same(current, next);
+        Assert.Equal(currentState, next.State);
+    }
+
+    [Fact]
+    public void DuplicateCompletionIsIdempotentOnlyAfterStopping()
+    {
+        var debuggerId = Guid.NewGuid();
+        var stopping = Snapshot(DebuggerLifecycleObservation.Stopping, debuggerId);
+
+        Assert.True(DebuggerOwnershipTransitionPolicy.TryApplyObservation(stopping,
+            stopping.RuntimeSessionId, stopping.RuntimeGeneration!.Value, stopping.TerminalGeneration,
+            stopping.ProcessId, debuggerId, DebuggerLifecycleObservation.Terminated, out var terminated));
+        Assert.Equal(DebuggerLifecycleObservation.Terminated, terminated.State);
+        Assert.True(DebuggerOwnershipTransitionPolicy.TryApplyObservation(terminated,
+            terminated.RuntimeSessionId, terminated.RuntimeGeneration!.Value, terminated.TerminalGeneration,
+            terminated.ProcessId, debuggerId, DebuggerLifecycleObservation.Terminated, out var duplicate));
+        Assert.Same(terminated, duplicate);
+    }
+
+    [Theory]
     [InlineData(false, true, true, true)]
     [InlineData(true, false, true, true)]
     [InlineData(true, true, false, true)]

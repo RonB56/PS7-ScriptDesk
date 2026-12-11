@@ -287,6 +287,11 @@ public sealed class TerminalArchitecturePolicyTests
         Assert.DoesNotContain("WebView.Visibility", terminalControlSource, StringComparison.Ordinal);
         Assert.Contains("navigationStage\"] = \"TerminalHtmlBootstrap\"", terminalControlSource, StringComparison.Ordinal);
         Assert.Contains("navigationOrigin\"] = \"NavigateToString\"", terminalControlSource, StringComparison.Ordinal);
+        Assert.Contains("_pendingTerminalBootstrapNavigationCoreWebView2 = coreWebView2", terminalControlSource, StringComparison.Ordinal);
+        Assert.Contains("ReferenceEquals(_pendingTerminalBootstrapNavigationCoreWebView2, coreWebView2)", terminalControlSource, StringComparison.Ordinal);
+        Assert.Contains("IsTerminalBootstrapNavigationUri(navigation.Uri)", terminalControlSource, StringComparison.Ordinal);
+        Assert.Contains("value.StartsWith(\"data:text/html,\"", terminalControlSource, StringComparison.Ordinal);
+        Assert.Contains("value.StartsWith(\"data:text/html;\"", terminalControlSource, StringComparison.Ordinal);
         Assert.Contains("Dispatcher.HasShutdownStarted", terminalControlSource, StringComparison.Ordinal);
         Assert.Contains("Dispatcher.HasShutdownFinished", terminalControlSource, StringComparison.Ordinal);
         Assert.Contains("MarkRendererUnavailable", terminalControlSource, StringComparison.Ordinal);

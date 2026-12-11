@@ -97,7 +97,7 @@ public sealed class TerminalLifecycleViewModelTests
         await backend.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
         Assert.Equal(PowerShellRuntimeSessionState.Executing, runtimeCoordinator.Snapshot.State);
         console.RaisePromptReady(console.CurrentSessionGeneration, "C:\\");
-        Assert.Equal(InteractiveTerminalState.Starting, ((IInteractiveTerminalCoordinator?)typeof(MainWindowViewModel)
+        Assert.Equal(InteractiveTerminalState.InteractiveIdleAtPrompt, ((IInteractiveTerminalCoordinator?)typeof(MainWindowViewModel)
             .GetField("_interactiveTerminalCoordinator", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
             .GetValue(viewModel))!.State);
 
@@ -528,10 +528,10 @@ public sealed class TerminalLifecycleViewModelTests
         var debuggerLease = await runtimeCoordinator.AcquireExecutionAsync(session.SessionId, session.Generation, debugger: true);
 
         var terminal = new InteractiveTerminalCoordinator();
-        terminal.SetState(InteractiveTerminalState.InteractiveCommandRunning, "debugger owns terminal");
         var viewModel = await CreateViewModelAsync(console, runtime, terminal,
             runtimeSessionCoordinator: runtimeCoordinator);
         console.RaiseSessionStarted(console.CurrentSessionGeneration);
+        terminal.SetState(InteractiveTerminalState.InteractiveCommandRunning, "debugger owns terminal");
         viewModel.IsDebugSessionActive = true;
         console.RaiseStructuredPromptReady(Guid.NewGuid());
 
@@ -1475,6 +1475,36 @@ public sealed class TerminalLifecycleViewModelTests
     }
 
     [Fact]
+    public async Task ClearConsoleMissingCompletionEntersRecoveryRequiredAndIgnoresLateCompletion()
+    {
+        var runtime = CreateRuntime();
+        var console = new RecordingLiveConsoleService { IsSessionRunning = true };
+        var terminal = new InteractiveTerminalCoordinator();
+        var viewModel = await CreateViewModelAsync(console, runtime, terminal);
+        console.PrimeSession(1, runtime);
+        console.RaisePromptReady(1, "C:\\");
+        await WaitUntilAsync(() => terminal.State == InteractiveTerminalState.InteractiveIdleAtPrompt);
+
+        viewModel.ClearConsoleCommand.Execute(null);
+        await WaitUntilAsync(() => viewModel.StatusText.Contains("Clear command submitted", StringComparison.Ordinal));
+        var requestId = Assert.Single(console.CommandRequestIds);
+
+        await WaitUntilAsync(
+            () => terminal.State == InteractiveTerminalState.RecoveryRequired,
+            TimeSpan.FromSeconds(15));
+
+        Assert.False(viewModel.IsExecutionRunning);
+        Assert.False(viewModel.IsRunAvailable);
+        Assert.Contains("completion could not be confirmed", viewModel.StatusText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Reset Console", viewModel.StatusText, StringComparison.Ordinal);
+
+        console.RaiseInteractiveCommandCompleted(requestId);
+        Assert.Equal(InteractiveTerminalState.RecoveryRequired, terminal.State);
+        Assert.False(viewModel.IsRunAvailable);
+        viewModel.Dispose();
+    }
+
+    [Fact]
     public async Task DirectConsoleSubmissionKeepsAdmissionOwnedUntilMatchingPromptObservation()
     {
         var runtime = CreateRuntime();
@@ -1588,9 +1618,9 @@ public sealed class TerminalLifecycleViewModelTests
             isValidated: true);
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition)
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan? timeout = null)
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(2));
         while (!condition() && DateTime.UtcNow < deadline)
         {
             await Task.Delay(10);

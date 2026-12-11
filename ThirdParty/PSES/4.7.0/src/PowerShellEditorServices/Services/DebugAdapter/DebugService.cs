@@ -23,7 +23,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
     /// Provides a high-level service for interacting with the
     /// PowerShell debugger in the runspace managed by a PowerShellContext.
     /// </summary>
-    internal class DebugService
+    internal class DebugService : IDisposable, IAsyncDisposable
     {
         #region Fields
 
@@ -39,6 +39,12 @@ namespace Microsoft.PowerShell.EditorServices.Services
         private readonly PsesInternalHost _psesHost;
 
         private readonly IPowerShellDebugContext _debugContext;
+        private int _disposed;
+        private readonly object _debugInfoLifetimeGate = new();
+        private readonly TaskCompletionSource<bool> _debugInfoOperationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _activeDebugInfoOperations;
+        private bool _debugInfoClosing;
+        private int _debugInfoHandleDisposed;
 
         // The LSP protocol refers to variables by individual IDs, this is an iterator for that purpose.
         private int nextVariableId;
@@ -123,6 +129,70 @@ namespace Microsoft.PowerShell.EditorServices.Services
         #endregion
 
         #region Public Methods
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+            _debugContext.DebuggerStopped -= OnDebuggerStopAsync;
+            _debugContext.DebuggerResuming -= OnDebuggerResuming;
+            _debugContext.BreakpointUpdated -= OnBreakpointUpdated;
+
+            lock (_debugInfoLifetimeGate)
+            {
+                _debugInfoClosing = true;
+                if (_activeDebugInfoOperations == 0)
+                {
+                    _debugInfoOperationsDrained.TrySetResult(true);
+                }
+            }
+            if (_debugInfoOperationsDrained.Task.IsCompleted)
+            {
+                DisposeDebugInfoHandle();
+            }
+            else
+            {
+                _ = DisposeDebugInfoHandleAfterDrainAsync();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _debugContext.DebuggerStopped -= OnDebuggerStopAsync;
+                _debugContext.DebuggerResuming -= OnDebuggerResuming;
+                _debugContext.BreakpointUpdated -= OnBreakpointUpdated;
+
+                lock (_debugInfoLifetimeGate)
+                {
+                    _debugInfoClosing = true;
+                    if (_activeDebugInfoOperations == 0)
+                    {
+                        _debugInfoOperationsDrained.TrySetResult(true);
+                    }
+                }
+            }
+
+            await _debugInfoOperationsDrained.Task.ConfigureAwait(false);
+            DisposeDebugInfoHandle();
+        }
+
+        private async Task DisposeDebugInfoHandleAfterDrainAsync()
+        {
+            await _debugInfoOperationsDrained.Task.ConfigureAwait(false);
+            DisposeDebugInfoHandle();
+        }
+
+        private void DisposeDebugInfoHandle()
+        {
+            if (Interlocked.Exchange(ref _debugInfoHandleDisposed, 1) == 0)
+            {
+                debugInfoHandle.Dispose();
+            }
+        }
 
         /// <summary>
         /// Sets the list of line breakpoints for the current debugging session.
@@ -242,7 +312,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
         public async Task<VariableDetailsBase[]> GetVariables(int variableReferenceId, CancellationToken cancellationToken)
         {
             VariableDetailsBase[] childVariables;
-            await debugInfoHandle.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForDebugInfoAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 if ((variableReferenceId < 0) || (variableReferenceId >= variables.Count))
@@ -279,7 +349,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
             }
             finally
             {
-                debugInfoHandle.Release();
+                ReleaseDebugInfo();
             }
         }
 
@@ -305,7 +375,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
             IEnumerable<VariableDetailsBase> variableList;
 
             // Ensure debug info isn't currently being built.
-            await debugInfoHandle.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForDebugInfoAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 // Search the scope containers in order of narrowest to broadest scope (local,
@@ -321,7 +391,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
             }
             finally
             {
-                debugInfoHandle.Release();
+                ReleaseDebugInfo();
             }
 
             foreach (string variableName in variablePathParts)
@@ -392,7 +462,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 throw new InvalidPowerShellExpressionException(errorRecord.ToString());
             }
 
-            await debugInfoHandle.WaitAsync().ConfigureAwait(false);
+            await WaitForDebugInfoAsync().ConfigureAwait(false);
             try
             {
                 // OK, now we have a PS object from the supplied value string (expression) to assign to a variable.
@@ -401,7 +471,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
             }
             finally
             {
-                debugInfoHandle.Release();
+                ReleaseDebugInfo();
             }
 
             // Determine scope in which the variable lives so we can pass it to `Get-Variable
@@ -557,40 +627,40 @@ namespace Microsoft.PowerShell.EditorServices.Services
         /// </returns>
         public StackFrameDetails[] GetStackFrames()
         {
-            debugInfoHandle.Wait();
+            WaitForDebugInfo();
             try
             {
                 return stackFrameDetails;
             }
             finally
             {
-                debugInfoHandle.Release();
+                ReleaseDebugInfo();
             }
         }
 
         internal async Task<StackFrameDetails[]> GetStackFramesAsync()
         {
-            await debugInfoHandle.WaitAsync().ConfigureAwait(false);
+            await WaitForDebugInfoAsync().ConfigureAwait(false);
             try
             {
                 return stackFrameDetails;
             }
             finally
             {
-                debugInfoHandle.Release();
+                ReleaseDebugInfo();
             }
         }
 
         internal async Task<StackFrameDetails[]> GetStackFramesAsync(CancellationToken cancellationToken)
         {
-            await debugInfoHandle.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForDebugInfoAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 return stackFrameDetails;
             }
             finally
             {
-                debugInfoHandle.Release();
+                ReleaseDebugInfo();
             }
         }
 
@@ -663,9 +733,74 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         #region Private Methods
 
+        private bool TryEnterDebugInfoOperation()
+        {
+            lock (_debugInfoLifetimeGate)
+            {
+                if (_debugInfoClosing)
+                {
+                    return false;
+                }
+                _activeDebugInfoOperations++;
+                return true;
+            }
+        }
+
+        private async Task WaitForDebugInfoAsync(CancellationToken cancellationToken = default)
+        {
+            if (!TryEnterDebugInfoOperation())
+            {
+                throw new ObjectDisposedException(nameof(DebugService));
+            }
+            try
+            {
+                await debugInfoHandle.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                ExitDebugInfoOperation();
+                throw;
+            }
+        }
+
+        private void WaitForDebugInfo()
+        {
+            if (!TryEnterDebugInfoOperation())
+            {
+                throw new ObjectDisposedException(nameof(DebugService));
+            }
+            try
+            {
+                debugInfoHandle.Wait();
+            }
+            catch
+            {
+                ExitDebugInfoOperation();
+                throw;
+            }
+        }
+
+        private void ReleaseDebugInfo()
+        {
+            debugInfoHandle.Release();
+            ExitDebugInfoOperation();
+        }
+
+        private void ExitDebugInfoOperation()
+        {
+            lock (_debugInfoLifetimeGate)
+            {
+                _activeDebugInfoOperations--;
+                if (_debugInfoClosing && _activeDebugInfoOperations == 0)
+                {
+                    _debugInfoOperationsDrained.TrySetResult(true);
+                }
+            }
+        }
+
         private async Task FetchStackFramesAndVariablesAsync(string scriptNameOverride)
         {
-            await debugInfoHandle.WaitAsync().ConfigureAwait(false);
+            await WaitForDebugInfoAsync().ConfigureAwait(false);
             try
             {
                 nextVariableId = VariableDetailsBase.FirstVariableId;
@@ -685,7 +820,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
             }
             finally
             {
-                debugInfoHandle.Release();
+                ReleaseDebugInfo();
             }
         }
 
@@ -984,104 +1119,114 @@ namespace Microsoft.PowerShell.EditorServices.Services
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD100:Avoid async void methods", Justification = "It has to be async.")]
         internal async void OnDebuggerStopAsync(object sender, DebuggerStopEventArgs e)
         {
+            if (Volatile.Read(ref _disposed) != 0 || !TryEnterDebugInfoOperation())
+            {
+                return;
+            }
             try
             {
-                bool noScriptName = false;
-                string localScriptPath = e.InvocationInfo.ScriptName;
-
-                // If there's no ScriptName, get the "list" of the current source
-                if (_remoteFileManager is not null && string.IsNullOrEmpty(localScriptPath))
+                try
                 {
-                    // Get the current script listing and create the buffer
-                    IReadOnlyList<PSObject> scriptListingLines;
-                    await debugInfoHandle.WaitAsync().ConfigureAwait(false);
-                    try
-                    {
-                        // This command must be run through `ExecuteInDebugger`!
-                        PSCommand psCommand = new PSCommand().AddScript($"list 1 {int.MaxValue}");
+                    bool noScriptName = false;
+                    string localScriptPath = e.InvocationInfo.ScriptName;
 
-                        scriptListingLines =
-                            await _executionService.ExecutePSCommandAsync<PSObject>(
+                    // If there's no ScriptName, get the "list" of the current source
+                    if (_remoteFileManager is not null && string.IsNullOrEmpty(localScriptPath))
+                    {
+                        // Get the current script listing and create the buffer
+                        IReadOnlyList<PSObject> scriptListingLines;
+                        await WaitForDebugInfoAsync().ConfigureAwait(false);
+                        try
+                        {
+                            // This command must be run through `ExecuteInDebugger`!
+                            PSCommand psCommand = new PSCommand().AddScript($"list 1 {int.MaxValue}");
+                            scriptListingLines = await _executionService.ExecutePSCommandAsync<PSObject>(
                                 psCommand,
                                 CancellationToken.None).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        debugInfoHandle.Release();
-                    }
+                        }
+                        finally
+                        {
+                            ReleaseDebugInfo();
+                        }
 
-                    if (scriptListingLines.Count > 0)
-                    {
-                        int linePrefixLength = 0;
-
-                        string scriptListing =
-                            string.Join(
+                        if (scriptListingLines.Count > 0)
+                        {
+                            int linePrefixLength = 0;
+                            string scriptListing = string.Join(
                                 Environment.NewLine,
                                 scriptListingLines
                                     .Select(o => TrimScriptListingLine(o, ref linePrefixLength))
                                     .Where(s => s is not null));
-
-                        temporaryScriptListingPath =
-                            _remoteFileManager.CreateTemporaryFile(
+                            temporaryScriptListingPath = _remoteFileManager.CreateTemporaryFile(
                                 $"[{_psesHost.CurrentRunspace.SessionDetails.ComputerName}] {TemporaryScriptFileName}",
                                 scriptListing,
                                 _psesHost.CurrentRunspace);
-
-                        localScriptPath =
-                            temporaryScriptListingPath
-                            ?? StackFrameDetails.NoFileScriptPath;
-
-                        noScriptName = localScriptPath is not null;
+                            localScriptPath = temporaryScriptListingPath ?? StackFrameDetails.NoFileScriptPath;
+                            noScriptName = localScriptPath is not null;
+                        }
+                        else
+                        {
+                            _logger.LogWarning("Could not load script context");
+                        }
                     }
-                    else
+
+                    // Begin call stack and variables fetch. We don't need to block here.
+                    StackFramesAndVariablesFetched = FetchStackFramesAndVariablesAsync(noScriptName ? localScriptPath : null);
+
+                    if (!noScriptName && TryGetMappedLocalPath(e.InvocationInfo.ScriptName, out string mappedLocalPath))
                     {
-                        _logger.LogWarning("Could not load script context");
+                        localScriptPath = mappedLocalPath;
                     }
-                }
-
-                // Begin call stack and variables fetch. We don't need to block here.
-                StackFramesAndVariablesFetched = FetchStackFramesAndVariablesAsync(noScriptName ? localScriptPath : null);
-
-                if (!noScriptName && TryGetMappedLocalPath(e.InvocationInfo.ScriptName, out string mappedLocalPath))
-                {
-                    localScriptPath = mappedLocalPath;
-                }
-                // If this is a remote connection and the debugger stopped at a line
-                // in a script file, get the file contents
-                else if (_psesHost.CurrentRunspace.IsOnRemoteMachine
-                    && _remoteFileManager is not null
-                    && !noScriptName)
-                {
-                    localScriptPath =
-                        await _remoteFileManager.FetchRemoteFileAsync(
+                    // If this is a remote connection and the debugger stopped at a line
+                    // in a script file, get the file contents
+                    else if (_psesHost.CurrentRunspace.IsOnRemoteMachine
+                        && _remoteFileManager is not null
+                        && !noScriptName)
+                    {
+                        localScriptPath = await _remoteFileManager.FetchRemoteFileAsync(
                             e.InvocationInfo.ScriptName,
                             _psesHost.CurrentRunspace).ConfigureAwait(false);
+                    }
+
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        return;
+                    }
+                    CurrentDebuggerStoppedEventArgs =
+                        new DebuggerStoppedEventArgs(
+                            e,
+                            _psesHost.CurrentRunspace,
+                            localScriptPath);
+
+                    // Notify the host that the debugger is stopped.
+                    DebuggerStopped?.Invoke(sender, CurrentDebuggerStoppedEventArgs);
                 }
-
-                CurrentDebuggerStoppedEventArgs =
-                    new DebuggerStoppedEventArgs(
-                        e,
-                        _psesHost.CurrentRunspace,
-                        localScriptPath);
-
-                // Notify the host that the debugger is stopped.
-                DebuggerStopped?.Invoke(sender, CurrentDebuggerStoppedEventArgs);
-            }
-            catch (OperationCanceledException)
-            {
+                catch (OperationCanceledException)
+                {
                 // Ignore, likely means that a remote runspace has closed.
-            }
-            catch (Exception exception)
-            {
+                }
+                catch (Exception exception)
+                {
                 // Log in a catch all so we don't crash the process.
                 _logger.LogError(
                     exception,
                     "Error occurred while obtaining debug info. Message: {message}",
                     exception.Message);
+                }
+            }
+            finally
+            {
+                ExitDebugInfoOperation();
             }
         }
 
-        private void OnDebuggerResuming(object sender, DebuggerResumingEventArgs debuggerResumingEventArgs) => CurrentDebuggerStoppedEventArgs = null;
+        private void OnDebuggerResuming(object sender, DebuggerResumingEventArgs debuggerResumingEventArgs)
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                CurrentDebuggerStoppedEventArgs = null;
+            }
+        }
 
         /// <summary>
         /// Raised when a breakpoint is added/removed/updated in the debugger.
@@ -1090,6 +1235,10 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         private void OnBreakpointUpdated(object sender, BreakpointUpdatedEventArgs e)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
             // This event callback also gets called when a CommandBreakpoint is modified.
             // Only execute the following code for LineBreakpoint so we can keep track
             // of which line breakpoints exist per script file.  We use this later when
@@ -1148,7 +1297,10 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 }
             }
 
-            BreakpointUpdated?.Invoke(sender, e);
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                BreakpointUpdated?.Invoke(sender, e);
+            }
         }
 
         #endregion

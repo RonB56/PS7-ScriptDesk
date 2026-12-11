@@ -71,6 +71,7 @@ public static class EditorExecutionAdmissionPolicy
         InteractiveTerminalState.Starting => "Editor execution is unavailable while the interactive terminal is starting.",
         InteractiveTerminalState.InteractiveInputEditing => "Editor execution is deferred while the interactive terminal has an unfinished input line.",
         InteractiveTerminalState.InteractiveCommandRunning => "Editor execution is deferred while an interactive terminal command is running.",
+        InteractiveTerminalState.RecoveryRequired => "Editor execution is unavailable until the terminal session is reset and recovery is confirmed.",
         InteractiveTerminalState.Stopping => "Editor execution is unavailable while the interactive terminal is stopping.",
         InteractiveTerminalState.Unavailable => "Editor execution is unavailable because the interactive terminal is unavailable.",
         _ => "Editor execution is not admitted in the current interactive terminal state."

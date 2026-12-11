@@ -35,6 +35,16 @@ public sealed class ExeRuntimeManifestTests
 
             new ExeHostProjectGenerator().Generate(request, projectDirectory);
 
+            var generatedHost = File.ReadAllText(Path.Combine(projectDirectory, "Program.cs"));
+            Assert.Contains("StandardOutput.ReadToEndAsync()", generatedHost, StringComparison.Ordinal);
+            Assert.Contains("StandardError.ReadToEndAsync()", generatedHost, StringComparison.Ordinal);
+            Assert.Contains("WaitForExit(30000)", generatedHost, StringComparison.Ordinal);
+            Assert.Contains("WaitOne(TimeSpan.FromSeconds(30))", generatedHost, StringComparison.Ordinal);
+            Assert.Contains("CollectSafeRuntimeFiles", generatedHost, StringComparison.Ordinal);
+            Assert.Contains("actualFiles.SetEquals(expected.Keys)", generatedHost, StringComparison.Ordinal);
+            Assert.Contains("Directory.Move(staging, publishedPath)", generatedHost, StringComparison.Ordinal);
+            Assert.DoesNotContain("Directory.Delete(runtimePath", generatedHost, StringComparison.Ordinal);
+
             var runtimeDirectory = Path.Combine(projectDirectory, "Runtime");
             var manifestPath = Path.Combine(runtimeDirectory, "runtime.manifest");
             var expectedFiles = new[]

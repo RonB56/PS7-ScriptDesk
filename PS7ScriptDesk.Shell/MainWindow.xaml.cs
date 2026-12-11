@@ -317,6 +317,8 @@ namespace PS7ScriptDesk.Shell
         private readonly EditorFindReplaceController _editorFindReplaceController;
         private bool _allowWindowClose;
         private bool _terminalShutdownInProgress;
+        private readonly object _debugTeardownSync = new();
+        private Task<bool>? _debugTeardownTask;
         private bool _windowCloseRequested;
         private Task? _deferredInitializationTask;
         private bool _shellLayoutApplied;
@@ -8836,6 +8838,8 @@ namespace PS7ScriptDesk.Shell
                     TraceDebugShell("DebugSession.SessionEnded", $"SessionEnded fired; sessionState={debugSession.CurrentState}; {DescribeDebugUiState()}");
                     DeveloperDiagnostics.LogInfo("Debugger", "Debug session ended event received.");
                     await TearDownDebugSessionAsync(DebugTeardownReason.SessionEndedEvent).ConfigureAwait(true);
+                    if (ViewModel is null || _debugSession is not null)
+                        return;
                     ViewModel.StatusText = debugSession.TerminationInfo is { } termination
                         ? $"Debug session ended — {termination.Reason}"
                         : "Debug session ended";
@@ -9756,6 +9760,21 @@ namespace PS7ScriptDesk.Shell
         private async Task<bool> TearDownDebugSessionAsync(
             DebugTeardownReason reason = DebugTeardownReason.PreLaunchCleanup)
         {
+            Task<bool> teardown;
+            lock (_debugTeardownSync)
+            {
+                teardown = _debugTeardownTask ??= TearDownDebugSessionCoreAsync(reason);
+            }
+            try { return await teardown.ConfigureAwait(true); }
+            finally
+            {
+                lock (_debugTeardownSync)
+                    if (ReferenceEquals(_debugTeardownTask, teardown)) _debugTeardownTask = null;
+            }
+        }
+
+        private async Task<bool> TearDownDebugSessionCoreAsync(DebugTeardownReason reason)
+        {
             var debugSession = _debugSession;
             var runtimeBeforeTeardown = _runtimeSessionCoordinator?.Snapshot;
             var operationId = $"DebugTeardown-{Guid.NewGuid():N}";
@@ -9816,24 +9835,9 @@ namespace PS7ScriptDesk.Shell
             {
                 try
                 {
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                    stopped = await debugSession.StopAsync(timeout.Token).ConfigureAwait(true);
-                }
-                catch (OperationCanceledException)
-                {
-                    stopped = false;
-                    AppLogger.Warning(
-                        "Debug",
-                        $"Debugger teardown exceeded the shell timeout. OperationId={operationId}, Reason={reason}.");
-                    DeveloperDiagnostics.LogWarning(
-                        "Debugger",
-                        "Debugger teardown exceeded the shell timeout.",
-                        new Dictionary<string, object?>
-                        {
-                            ["operationId"] = operationId,
-                            ["reason"] = reason.ToString(),
-                            ["timeoutMs"] = 5000
-                        });
+                    stopped = reason == DebugTeardownReason.ApplicationShutdown && debugSession is PsesDapDebugSession psesSession
+                        ? await psesSession.StopForApplicationShutdownAsync().ConfigureAwait(true)
+                        : await debugSession.StopAsync().ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
@@ -9849,10 +9853,7 @@ namespace PS7ScriptDesk.Shell
                             ["reason"] = reason.ToString()
                         });
                 }
-                finally
-                {
-                    debugSession.Dispose();
-                }
+                finally { debugSession.Dispose(); }
 
             }
 
@@ -10399,30 +10400,43 @@ namespace PS7ScriptDesk.Shell
                 "Stopping",
                 "Window close is awaiting bounded terminal teardown.");
 
+            var shutdownSucceeded = false;
             try
             {
                 var debuggerStopped = await TearDownDebugSessionAsync(
                     DebugTeardownReason.ApplicationShutdown).ConfigureAwait(true);
-                if (!debuggerStopped)
+                var terminalStopped = _runtimeSessionCoordinator is not null
+                    ? await _runtimeSessionCoordinator.ShutdownAsync().ConfigureAwait(true)
+                    : ViewModel is null || await ViewModel.ShutdownTerminalAsync().ConfigureAwait(true);
+                shutdownSucceeded = terminalStopped;
+                DeveloperDiagnostics.LogInfo("Debugger", "Application shutdown evaluated debugger cleanup separately from authoritative runtime termination.", new Dictionary<string, object?>
                 {
-                    AppLogger.Warning(
-                        "Debug",
-                        "Application close is continuing after bounded debugger teardown reported incomplete cleanup.");
-                }
-
-                var terminalStopped = ViewModel is null ||
-                    await ViewModel.ShutdownTerminalAsync().ConfigureAwait(true);
-                if (!terminalStopped)
-                {
-                    AppLogger.Warning(
-                        "Terminal",
-                        "Application close is continuing after bounded terminal teardown reported incomplete cleanup.");
-                }
+                    ["debuggerCleanupSucceeded"] = debuggerStopped,
+                    ["runtimeShutdownSucceeded"] = terminalStopped,
+                    ["debuggerSessionId"] = _debugSession?.SessionId
+                });
             }
             finally
             {
                 _terminalShutdownInProgress = false;
-                _allowWindowClose = true;
+                _allowWindowClose = shutdownSucceeded;
+                if (!shutdownSucceeded)
+                {
+                    _windowCloseRequested = false;
+                    TerminalConsole.SetApplicationShutdownInProgress(false);
+                }
+            }
+
+            if (!shutdownSucceeded)
+            {
+                AppLogger.Warning("UI", "Application close was deferred because debugger or authoritative runtime cleanup did not complete successfully.");
+                System.Windows.MessageBox.Show(
+                    this,
+                    "ScriptDesk could not verify that all debugger and PowerShell runtime resources had shut down. The window remains open so cleanup can be retried.",
+                    ApplicationBranding.PublicName,
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
             }
 
             DeveloperDiagnostics.LogEventHandlerExit(

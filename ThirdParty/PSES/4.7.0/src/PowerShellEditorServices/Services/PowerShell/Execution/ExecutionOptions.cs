@@ -33,6 +33,9 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
         public bool WriteOutputToHost { get; init; }
         public bool WriteInputToHost { get; init; }
         public bool ThrowOnError { get; init; } = true;
+        // Propagates only pipeline-terminating RuntimeException outcomes without
+        // changing ErrorActionPreference or ordinary non-terminating error behavior.
+        public bool ThrowOnTerminatingError { get; init; }
         public bool AddToHistory { get; init; }
         /// <summary>Marks a request submitted through the isolated ScriptDesk host bridge.</summary>
         public bool IsEditorBridgeRequest { get; init; }

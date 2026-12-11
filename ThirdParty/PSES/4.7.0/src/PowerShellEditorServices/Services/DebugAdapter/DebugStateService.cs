@@ -25,6 +25,10 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         internal string ScriptToLaunch { get; set; }
 
+        internal bool ScriptDeskCompletionContract { get; set; }
+
+        internal string ScriptDeskSessionId { get; set; }
+
         internal bool ExecutionCompleted { get; set; }
 
         internal bool IsInteractiveDebugSession { get; set; }

@@ -691,9 +691,9 @@ namespace Microsoft.PowerShell.EditorServices.Services
             }
             try
             {
-                if (runspaceInfo.Runspace.Events != null)
+                if (runspaceInfo.Runspace.Events is { } events)
                 {
-                    runspaceInfo.Runspace.Events.ReceivedEvents.PSEventReceived -= HandlePSEventReceivedAsync;
+                    events.ReceivedEvents.PSEventReceived -= HandlePSEventReceivedAsync;
                 }
 
                 if (runspaceInfo.Runspace.RunspaceStateInfo.State == RunspaceState.Opened)

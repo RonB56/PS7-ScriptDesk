@@ -40,6 +40,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     private Guid _runtimeSessionIdentity;
 
     public event Action<bool>? BusyChanged;
+    public event Action? ConsolePromptReadyObserved;
     public event Action<Exception>? SessionFaulted;
     public int SessionGeneration { get; private set; }
     internal Guid RuntimeSessionIdentity => _runtimeSessionIdentity;
@@ -50,6 +51,81 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     internal string PsesLifecycleVersion { get; private set; } = "unverified";
     public bool IsInitialized { get; private set; }
     internal int PendingRequestCount => _pending.Count;
+
+    internal async Task RequestGracefulShutdownAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        if (!IsInitialized || _pipe is null)
+            throw new InvalidOperationException("The authoritative PSES language service is unavailable for graceful shutdown.");
+        JsonElement response = await SendRequestAsync("shutdown", null, cancellationToken).ConfigureAwait(false);
+        DeveloperDiagnostics.LogInfo("PSES", "LSP shutdown response received.", Metadata());
+        if (response.TryGetProperty("error", out JsonElement error) && error.ValueKind != JsonValueKind.Null)
+        {
+            string errorCode = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out JsonElement code)
+                ? code.ToString()
+                : "unknown";
+            string errorMessage = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement message)
+                && message.ValueKind == JsonValueKind.String
+                    ? SanitizeProtocolErrorMessage(message.GetString())
+                    : "No protocol error message was supplied.";
+
+            DeveloperDiagnostics.LogWarning("PSES", "PSES rejected the LSP shutdown request.", Metadata(new()
+            {
+                ["protocolMethod"] = "shutdown",
+                ["protocolErrorCode"] = errorCode,
+                ["protocolErrorMessage"] = errorMessage
+            }));
+            throw new InvalidOperationException($"PSES rejected LSP shutdown (code {errorCode}): {errorMessage}");
+        }
+
+        // Match OmniSharp's ILanguageClient.SendExit(), which sends ExitParams.Instance,
+        // so the server-side IExitHandler receives a bindable empty params object.
+        await SendNotificationAsync("exit", new { }, cancellationToken).ConfigureAwait(false);
+        DeveloperDiagnostics.LogInfo("PSES", "LSP shutdown response was accepted and the exit notification was sent; transport remains open until owned-process cleanup.", Metadata());
+    }
+
+    internal async Task<bool> TryCancelActiveConsoleCommandAsync(CancellationToken cancellationToken)
+    {
+        if (!IsInitialized || _pipe is null)
+        {
+            return false;
+        }
+
+        using var boundedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        boundedCancellation.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            JsonElement response = await SendRequestAsync(
+                "powerShell/cancelConsoleCommand",
+                new { },
+                boundedCancellation.Token).ConfigureAwait(false);
+            bool accepted = response.ValueKind == JsonValueKind.Object &&
+                response.TryGetProperty("result", out JsonElement result) && result.ValueKind == JsonValueKind.True;
+            string? protocolErrorCode = response.ValueKind == JsonValueKind.Object &&
+                response.TryGetProperty("error", out JsonElement error) &&
+                error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out JsonElement code)
+                    ? code.ToString()
+                    : null;
+            DeveloperDiagnostics.LogInfo("PSESBridge", "PSES active-console cancellation request completed.", Metadata(new()
+            {
+                ["accepted"] = accepted,
+                ["responseKind"] = response.ValueKind.ToString(),
+                ["protocolErrorCode"] = protocolErrorCode,
+                ["contentOmitted"] = true
+            }));
+            return accepted;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException or EndOfStreamException or ObjectDisposedException or InvalidOperationException)
+        {
+            DeveloperDiagnostics.LogWarning("PSESBridge", "Active console cancellation request was unavailable; native ETX remains the fallback.", Metadata(new()
+            {
+                ["exceptionType"] = ex.GetType().Name,
+                ["requestTimeoutMilliseconds"] = 2000,
+                ["contentOmitted"] = true
+            }));
+            return false;
+        }
+    }
 
     public async Task InitializeAsync(string languageServicePipePath, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken = default)
     {
@@ -471,7 +547,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         PsesLifecycleVersion = identity;
     }
 
-    private async Task<JsonElement> SendRequestAsync(string method, object parameters, CancellationToken cancellationToken, Guid? requestId = null, bool waitForForegroundCompletion = false, Action<int>? protocolIdAssigned = null, Action<int, long?, long?>? responseObserved = null)
+    private async Task<JsonElement> SendRequestAsync(string method, object? parameters, CancellationToken cancellationToken, Guid? requestId = null, bool waitForForegroundCompletion = false, Action<int>? protocolIdAssigned = null, Action<int, long?, long?>? responseObserved = null)
     {
         var protocolId = Interlocked.Increment(ref _nextRequestId); var pending = new PendingRequest();
         var stopwatch = DeveloperDiagnostics.IsEnabled ? Stopwatch.StartNew() : null;
@@ -480,7 +556,18 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         protocolIdAssigned?.Invoke(protocolId);
         try
         {
-            await SendMessageAsync(new { jsonrpc = "2.0", id = protocolId, method, @params = parameters }, cancellationToken).ConfigureAwait(false);
+            var message = new Dictionary<string, object?>
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = protocolId,
+                ["method"] = method
+            };
+            if (parameters is not null)
+            {
+                message["params"] = parameters;
+            }
+
+            await SendMessageAsync(message, cancellationToken).ConfigureAwait(false);
             try
             {
                 if (DeveloperDiagnostics.IsEnabled)
@@ -531,7 +618,34 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         }
     }
 
-    private Task SendNotificationAsync(string method, object parameters, CancellationToken cancellationToken) => SendMessageAsync(new { jsonrpc = "2.0", method, @params = parameters }, cancellationToken);
+    private Task SendNotificationAsync(string method, object? parameters, CancellationToken cancellationToken)
+    {
+        var message = new Dictionary<string, object?>
+        {
+            ["jsonrpc"] = "2.0",
+            ["method"] = method
+        };
+        if (parameters is not null)
+        {
+            message["params"] = parameters;
+        }
+
+        return SendMessageAsync(message, cancellationToken);
+    }
+
+    private static string SanitizeProtocolErrorMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return "No protocol error message was supplied.";
+        }
+
+        string sanitized = new(message
+            .Select(character => char.IsControl(character) ? ' ' : character)
+            .ToArray());
+        sanitized = string.Join(' ', sanitized.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return sanitized.Length <= 256 ? sanitized : sanitized[..256];
+    }
 
     private async Task SendMessageAsync(object message, CancellationToken cancellationToken)
     {
@@ -616,6 +730,19 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
 
     private async Task DispatchNotificationAsync(string method, JsonElement parameters, CancellationToken cancellationToken, long? wireNotificationSequence)
     {
+        if (method == "scriptDesk/consolePromptReady")
+        {
+            var handlers = ConsolePromptReadyObserved;
+            if (handlers is not null)
+            {
+                foreach (Action handler in handlers.GetInvocationList())
+                {
+                    try { handler(); }
+                    catch (Exception ex) { DeveloperDiagnostics.LogException("PSES", ex, "PSES prompt-readiness subscriber failed."); }
+                }
+            }
+            return;
+        }
         if (method == "powerShell/executionBusyStatus" && parameters.ValueKind is JsonValueKind.True or JsonValueKind.False)
         {
             var busy = parameters.GetBoolean();
@@ -634,6 +761,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         {
             DeveloperDiagnostics.LogInfo("PSES", "PSES requested the VS Code-compatible synthetic terminal key.", Metadata(new() { ["syntheticInput"] = "p" }));
             await _sendSyntheticTerminalInputAsync("p", cancellationToken).ConfigureAwait(false);
+            return;
         }
     }
 

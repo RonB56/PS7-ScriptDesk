@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 using System;
+using System.Collections.Generic;
 using System.Management.Automation;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Context;
@@ -39,6 +41,19 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging
         private readonly ILogger _logger;
 
         private readonly PsesInternalHost _psesHost;
+        private long _debugServerGeneration;
+        private int _debugExecutionActive;
+        private int _debugServerActive;
+        private readonly object _breakpointOwnershipLock = new();
+        private readonly HashSet<long> _unsettledBreakpointGenerations = new();
+        private TaskCompletionSource<bool> _debugExecutionSettled = CompletedDebugExecution();
+
+        private static TaskCompletionSource<bool> CompletedDebugExecution()
+        {
+            TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            completion.SetResult(true);
+            return completion;
+        }
 
         public PowerShellDebugContext(
             ILoggerFactory loggerFactory,
@@ -67,7 +82,83 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging
         /// <summary>
         /// Tracks the state of the LSP debug server (not the PowerShell debugger).
         /// </summary>
-        public bool IsDebugServerActive { get; set; }
+        public bool IsDebugServerActive
+        {
+            get => Volatile.Read(ref _debugServerActive) != 0;
+            set => Volatile.Write(ref _debugServerActive, value ? 1 : 0);
+        }
+
+        /// <summary>Monotonically identifies a DAP server instance after its transport is created.</summary>
+        public long DebugServerGeneration => Interlocked.Read(ref _debugServerGeneration);
+
+        /// <summary>True until the launched debugger execution task and its completion callback have settled.</summary>
+        public bool IsDebugExecutionActive => Volatile.Read(ref _debugExecutionActive) != 0;
+
+        public bool AreDebugBreakpointsSettled
+        {
+            get
+            {
+                lock (_breakpointOwnershipLock)
+                {
+                    return _unsettledBreakpointGenerations.Count == 0;
+                }
+            }
+        }
+
+        public void RegisterDebugBreakpoints(long generation)
+        {
+            lock (_breakpointOwnershipLock)
+            {
+                _unsettledBreakpointGenerations.Add(generation);
+            }
+        }
+
+        public void SettleDebugBreakpoints(long generation)
+        {
+            lock (_breakpointOwnershipLock)
+            {
+                _unsettledBreakpointGenerations.Remove(generation);
+            }
+        }
+
+        public Task WaitForDebugExecutionSettlementAsync()
+        {
+            lock (_breakpointOwnershipLock)
+            {
+                return _debugExecutionSettled.Task;
+            }
+        }
+
+        public void NotifyDebugServerStarted()
+        {
+            if (Interlocked.Exchange(ref _debugServerActive, 1) == 0)
+            {
+                Interlocked.Increment(ref _debugServerGeneration);
+            }
+        }
+
+        public void SetDebugExecutionActive(bool active)
+        {
+            lock (_breakpointOwnershipLock)
+            {
+                if (active && _debugExecutionActive == 0)
+                {
+                    _debugExecutionSettled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+                Volatile.Write(ref _debugExecutionActive, active ? 1 : 0);
+                if (!active)
+                {
+                    _debugExecutionSettled.TrySetResult(true);
+                }
+            }
+        }
+
+        public void CompleteDebugExecution()
+        {
+            IsStopped = false;
+            IsActive = false;
+            SetDebugExecutionActive(false);
+        }
 
         /// <summary>
         /// Tracks whether we are running <c>Debug-Runspace</c> in an out-of-process runspace.
@@ -114,9 +205,9 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging
             // then this came over LSP and we need to set it.
             _psesHost.SetExit();
 
-            if (LastStopEventArgs is not null)
+            if (LastStopEventArgs is { } lastStopEventArgs)
             {
-                LastStopEventArgs.ResumeAction = debuggerResumeAction;
+                lastStopEventArgs.ResumeAction = debuggerResumeAction;
             }
 
             // We need to tell whatever is happening right now in the debug prompt to wrap up so we

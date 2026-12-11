@@ -11,11 +11,20 @@ using PS7ScriptDesk.Domain.Models;
 
 namespace PS7ScriptDesk.PowerShell.Services;
 
+public enum PsesShutdownDisposition
+{
+    None,
+    AlreadyExited,
+    Graceful,
+    ForcedCleanup,
+    Failed
+}
+
 /// <summary>
 /// Owns the PSES process lifecycle and exposes its console REPL through the
 /// native terminal transport.
 /// </summary>
-public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IAwaitableTerminalOutputSource, IRuntimeSessionIdentityAware, IStructuredPromptReadinessSource, IAuthoritativeSessionStructuredExecution, IAuthoritativePsesDebugEndpoint, IAuthoritativeLiveCompletionProvider
+public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IAwaitableTerminalOutputSource, IRuntimeSessionIdentityAware, IStructuredPromptReadinessSource, IAuthoritativeSessionStructuredExecution, IAuthoritativePsesDebugEndpoint, IAuthoritativePsesExecutionReadiness, IAuthoritativeLiveCompletionProvider
 {
     private const string FallbackPsesHostVersion = "2025.4.0";
     private const int StartupOutputCaptureLimit = 32 * 1024;
@@ -46,6 +55,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     private Task? _outputTask;
     private PsesLanguageServiceClient? _languageServiceClient;
     private Action<Exception>? _languageServiceFaultHandler;
+    private Action? _languageServicePromptReadyHandler;
     private EventHandler? _processExitedHandler;
     private Action<ExecutionOutputRecord>? _onOutput;
     private long _nextPerformanceReadId;
@@ -58,6 +68,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     private string? _debugServicePipeName;
     private int _generation;
     private bool _disposed;
+    private int _disposeStarted;
     private bool _shutdownRequested;
     private bool _sessionFaulted;
     private bool _commandInProgress;
@@ -81,6 +92,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     private string _promptAnsiCarry = string.Empty;
     private string _cursorVisibilitySequenceTail = string.Empty;
     private bool _interactiveReadinessUnverified;
+    private volatile bool _providerPromptSignalAvailable;
     private PendingInteractiveCommand? _pendingInteractiveCommand;
     private bool _cursorVisible;
     private event Action<int, bool>? CursorVisibilityChanged;
@@ -104,6 +116,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     }
 
     public bool IsSessionRunning => _conPty is { HasExited: false } && !_sessionFaulted;
+    public PsesShutdownDisposition LastShutdownDisposition { get; private set; }
     public bool IsInputWritable => IsSessionRunning && !_shutdownRequested && !_interactiveReadinessUnverified &&
         (!_editorBridgeFeatureGate.IsEnabled || _editorBridgeClient is not null);
     public bool IsCommandInProgress
@@ -231,6 +244,30 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 snapshot.ProcessId == ProcessId;
             return matchesCurrent ? snapshot : snapshot with { State = DebuggerLifecycleObservation.Stale, IsValid = false };
         }
+    }
+
+    public async Task<AuthoritativePsesExecutionReadinessSnapshot> GetEditorExecutionReadinessAsync(CancellationToken cancellationToken)
+    {
+        PsesEditorExecutionBridgeClient? bridgeClient;
+        long bridgeGeneration;
+        lock (_syncRoot)
+        {
+            bridgeClient = _editorBridgeClient;
+            bridgeGeneration = _runtimeGeneration ?? SessionGeneration;
+        }
+
+        if (bridgeClient is null || bridgeGeneration <= 0)
+            throw new InvalidOperationException("The authenticated PSES editor bridge is unavailable for readiness verification.");
+
+        var readiness = await bridgeClient.GetExecutionReadinessAsync(bridgeGeneration, cancellationToken).ConfigureAwait(false);
+        return new AuthoritativePsesExecutionReadinessSnapshot(
+            readiness.IsReady,
+            readiness.DebugServerGeneration,
+            readiness.DebuggerContextActive,
+            readiness.DebugExecutionActive,
+            readiness.DebuggerStopped,
+            readiness.DebugServerActive,
+            readiness.ForegroundExecutionActive);
     }
 
     public bool ReportDebuggerLifecycle(Guid debuggerSessionId, DebuggerLifecycleObservation state)
@@ -553,6 +590,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             _commandInProgress = false;
             _shutdownRequested = false;
             _sessionFaulted = false;
+            _providerPromptSignalAvailable = true;
             _debuggerOwnership = _runtimeSessionIdentity != Guid.Empty && _runtimeGeneration is > 0
                 ? new(_runtimeSessionIdentity, _runtimeGeneration, _generation, process.Id, null,
                     DebuggerLifecycleObservation.None, true)
@@ -588,6 +626,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         var stdoutTask = ReadStreamAsync(conPty, conPty.Output, ExecutionOutputStreamKind.StandardOutput, generation, stdoutCapture);
         _outputTask = stdoutTask;
         PsesLanguageServiceClient? languageServiceClient = null;
+        Action? languageServicePromptReadyHandler = null;
         try
         {
             await WaitForSessionDetailsAsync(sessionDetailsPath, process, cancellationToken).ConfigureAwait(false);
@@ -598,6 +637,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
 
             languageServiceClient = new PsesLanguageServiceClient();
             languageServiceClient.SetVerifiedPsesRuntimeContract(root);
+            languageServicePromptReadyHandler = () => ObserveProviderPromptReady(generation);
+            languageServiceClient.ConsolePromptReadyObserved += languageServicePromptReadyHandler;
             var languageServiceFaultHandler = new Action<Exception>(exception =>
             {
                 if (ExecutionCorrelationTelemetry.Shared.IsEnabled)
@@ -623,6 +664,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                     languageServiceClient.SetRuntimeSessionIdentity(_runtimeSessionIdentity, runtimeGeneration);
                 _languageServiceClient = languageServiceClient;
                 _languageServiceFaultHandler = languageServiceFaultHandler;
+                _languageServicePromptReadyHandler = languageServicePromptReadyHandler;
             }
             DeveloperDiagnostics.LogInfo("PSES", "PSES language-service LSP handshake completed; console REPL activation requested.", new Dictionary<string, object?>
             {
@@ -649,6 +691,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             PreservePipeForensicsArtifacts(sessionDetailsPath, logDirectory);
             if (languageServiceClient is not null)
             {
+                if (languageServicePromptReadyHandler is not null)
+                    languageServiceClient.ConsolePromptReadyObserved -= languageServicePromptReadyHandler;
                 lock (_syncRoot)
                 {
                     if (_languageServiceFaultHandler is not null)
@@ -676,6 +720,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                     _editorBridgeGeneration = null;
                     _editorBridgeSecret = null;
                     _languageServiceFaultHandler = null;
+                    _languageServicePromptReadyHandler = null;
+                    _providerPromptSignalAvailable = false;
                     _activeRuntime = null;
                     _workingDirectory = null;
                     _sessionDetailsPath = null;
@@ -762,9 +808,14 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
 
     private Task SendSyntheticTerminalInputAsync(int generation, string data, CancellationToken cancellationToken)
     {
+        ConPtyProcess? owner;
+        bool shutdownKeyPress;
         lock (_syncRoot)
         {
-            if (_shutdownRequested || _sessionFaulted || generation != _generation || !IsSessionRunning)
+            owner = _conPty;
+            shutdownKeyPress = _shutdownRequested && data == "p" && owner is { HasExited: false };
+            if (_sessionFaulted || generation != _generation || owner is not { HasExited: false } ||
+                (_shutdownRequested && !shutdownKeyPress))
             {
                 DeveloperDiagnostics.LogWarning("PSES", "Rejected stale or unavailable synthetic terminal input.", new Dictionary<string, object?>
                 {
@@ -776,14 +827,23 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 return Task.CompletedTask;
             }
         }
+        if (shutdownKeyPress)
+        {
+            DeveloperDiagnostics.LogInfo("PSES", "Admitting the generation-bound synthetic keypress required to release PSES ReadKey during graceful shutdown.", new Dictionary<string, object?>
+            {
+                ["sessionGeneration"] = generation,
+                ["processId"] = owner!.ProcessId,
+                ["syntheticInput"] = "p"
+            });
+        }
         DeveloperDiagnostics.LogInfo("PSES", "Serializing VS Code-compatible synthetic terminal input.", new Dictionary<string, object?>
         {
             ["syntheticInput"] = "p",
             ["inputLength"] = data.Length,
-            ["sessionGeneration"] = _generation,
-            ["processId"] = ProcessId
+            ["sessionGeneration"] = generation,
+            ["processId"] = owner!.ProcessId
         });
-        return WriteInputCoreAsync(data, cancellationToken);
+        return WriteInputCoreAsync(data, cancellationToken, owner, generation, shutdownKeyPress: shutdownKeyPress);
     }
 
     public Task<LiveConsoleCommandResult> ExecuteConsoleCommandAsync(string commandText, Action<ExecutionOutputRecord> onOutput, CancellationToken cancellationToken = default) =>
@@ -1690,10 +1750,38 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         ZoneObservation? policyDiagnosticZone = null;
         try
         {
-            if (_commandInProgress || _shutdownRequested || _sessionFaulted ||
-                !ReferenceEquals(client, _editorBridgeClient) || sessionGeneration != SessionGeneration)
+            bool commandInProgress;
+            bool shutdownRequested;
+            bool sessionFaulted;
+            bool bridgeClientIsCurrent;
+            int currentGeneration;
+            lock (_syncRoot)
+            {
+                commandInProgress = _commandInProgress;
+                shutdownRequested = _shutdownRequested;
+                sessionFaulted = _sessionFaulted;
+                bridgeClientIsCurrent = ReferenceEquals(client, _editorBridgeClient);
+                currentGeneration = _generation;
+            }
+            if (commandInProgress || shutdownRequested || sessionFaulted ||
+                !bridgeClientIsCurrent || sessionGeneration != currentGeneration)
+            {
+                DeveloperDiagnostics.LogDecision("PSESBridge", "RunFileAdmissionRejected",
+                    "Run File admission was rejected because the authoritative session was not idle and current.",
+                    "Rejected", new Dictionary<string, object?>
+                    {
+                        ["requestId"] = requestId,
+                        ["commandInProgress"] = commandInProgress,
+                        ["shutdownRequested"] = shutdownRequested,
+                        ["sessionFaulted"] = sessionFaulted,
+                        ["bridgeClientIsCurrent"] = bridgeClientIsCurrent,
+                        ["requestGeneration"] = sessionGeneration,
+                        ["currentGeneration"] = currentGeneration,
+                        ["contentOmitted"] = true
+                    });
                 return new(EditorExecutionStatus.Rejected, CurrentWorkingDirectory,
                     "The PSES bridge rejected Run File because session or debugger ownership is not idle.", false);
+            }
 
             lock (_syncRoot)
             {
@@ -2770,7 +2858,14 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 _pendingInputOutputProbe = null;
             }
         }
-        if (conPty is null) return true;
+        if (conPty is null)
+        {
+            LastShutdownDisposition = PsesShutdownDisposition.None;
+            return true;
+        }
+        LastShutdownDisposition = conPty.HasExited
+            ? PsesShutdownDisposition.AlreadyExited
+            : PsesShutdownDisposition.None;
         var processId = conPty.ProcessId;
         var outputTask = _outputTask;
         var executionGateHeld = false;
@@ -2792,7 +2887,22 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 EventSource: "ConPTY/PSES", EventType: "TerminalGenerationStopping",
                 CorrelationConfidence: "GenerationBound"));
         }
-        TerminalSessionStopping?.Invoke(generation);
+        var stoppingHandlers = TerminalSessionStopping;
+        if (stoppingHandlers is not null)
+        {
+            foreach (Action<int> handler in stoppingHandlers.GetInvocationList())
+            {
+                try { handler(generation); }
+                catch (Exception ex)
+                {
+                    DeveloperDiagnostics.LogException("PSES", ex, "Terminal stopping subscriber failed; shutdown cleanup will continue.", new Dictionary<string, object?>
+                    {
+                        ["sessionGeneration"] = generation,
+                        ["processId"] = processId
+                    });
+                }
+            }
+        }
         try
         {
             PsesEditorExecutionBridgeClient? activeBridgeClient;
@@ -2833,28 +2943,52 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             }
             if (editorBridgeClient is not null)
                 await editorBridgeClient.DisposeAsync().ConfigureAwait(false);
-            if (!conPty.HasExited)
+            bool canRequestGracefulExit;
+            PsesLanguageServiceClient? gracefulLanguageClient;
+            lock (_syncRoot)
             {
-                DeveloperDiagnostics.LogInfo("PSES", "EXIT_COMMAND_WRITE_BEGIN.", new Dictionary<string, object?>
+                canRequestGracefulExit = executionDrained && ReferenceEquals(_conPty, conPty) &&
+                    _generation == generation && !HasActiveDebuggerOwnershipLocked() &&
+                    _languageServiceClient is { IsInitialized: true };
+                gracefulLanguageClient = canRequestGracefulExit ? _languageServiceClient : null;
+            }
+            if (!conPty.HasExited && canRequestGracefulExit)
+            {
+                DeveloperDiagnostics.LogInfo("PSES", "Authoritative LSP shutdown initiated for the current owned session.", new Dictionary<string, object?>
                 {
                     ["ownedProcessId"] = processId,
                     ["sessionGeneration"] = generation,
-                    ["characterCount"] = 5,
-                    ["contentOmitted"] = true
+                    ["consoleExitCommandSent"] = false,
+                    ["reason"] = "The LSP shutdown and exit sequence owns PSES process termination; writing exit to the interactive REPL first can close the language-service transport before its shutdown response."
                 });
-                await WriteInputCoreAsync("exit\r", cancellationToken).ConfigureAwait(false);
-                DeveloperDiagnostics.LogInfo("PSES", "EXIT_COMMAND_WRITE_COMPLETE.", new Dictionary<string, object?>
+                await gracefulLanguageClient!.RequestGracefulShutdownAsync(cancellationToken).ConfigureAwait(false);
+                DeveloperDiagnostics.LogInfo("PSES", "Authoritative LSP shutdown and exit messages were flushed.", new Dictionary<string, object?>
                 {
                     ["ownedProcessId"] = processId,
-                    ["sessionGeneration"] = generation,
-                    ["flushed"] = true,
-                    ["contentOmitted"] = true
+                    ["sessionGeneration"] = generation
+                });
+                await WriteInputCoreAsync("exit\r", cancellationToken, conPty, generation,
+                    finalProcessExitCommand: true).ConfigureAwait(false);
+                DeveloperDiagnostics.LogInfo("PSES", "Generation-bound outer PowerShell exit command was flushed after LSP shutdown.", new Dictionary<string, object?>
+                {
+                    ["ownedProcessId"] = processId,
+                    ["sessionGeneration"] = generation
                 });
                 await conPty.Identity.Process.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                LastShutdownDisposition = PsesShutdownDisposition.Graceful;
                 DeveloperDiagnostics.LogInfo("PSES", "Graceful owned-process wait completed.", new Dictionary<string, object?>
                 {
                     ["ownedProcessId"] = processId,
                     ["processHasExited"] = conPty.HasExited
+                });
+            }
+            else if (!conPty.HasExited)
+            {
+                DeveloperDiagnostics.LogWarning("PSES", "Graceful exit was unsafe; bounded owned-process fallback will run.", new Dictionary<string, object?>
+                {
+                    ["ownedProcessId"] = processId,
+                    ["sessionGeneration"] = generation,
+                    ["executionDrained"] = executionDrained
                 });
             }
         }
@@ -2880,6 +3014,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             PsesLanguageServiceClient? languageServiceClient;
             PsesEditorExecutionBridgeClient? editorBridgeClient;
             Action<Exception>? languageServiceFaultHandler;
+            Action? languageServicePromptReadyHandler;
             lock (_syncRoot)
             {
                 editorBridgeClient = _editorBridgeClient;
@@ -2888,8 +3023,11 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 _editorBridgeGeneration = null;
                 languageServiceClient = _languageServiceClient;
                 languageServiceFaultHandler = _languageServiceFaultHandler;
+                languageServicePromptReadyHandler = _languageServicePromptReadyHandler;
                 _languageServiceClient = null;
                 _languageServiceFaultHandler = null;
+                _languageServicePromptReadyHandler = null;
+                _providerPromptSignalAvailable = false;
             }
             if (editorBridgeClient is not null)
             {
@@ -2899,10 +3037,16 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             {
                 if (languageServiceFaultHandler is not null)
                     languageServiceClient.SessionFaulted -= languageServiceFaultHandler;
+                if (languageServicePromptReadyHandler is not null)
+                    languageServiceClient.ConsolePromptReadyObserved -= languageServicePromptReadyHandler;
                 try { await languageServiceClient.DisposeAsync().ConfigureAwait(false); } catch { }
             }
             if (processExitedHandler is not null)
                 conPty.Identity.Process.Exited -= processExitedHandler;
+            if (!conPty.HasExited && LastShutdownDisposition != PsesShutdownDisposition.Graceful)
+            {
+                LastShutdownDisposition = PsesShutdownDisposition.ForcedCleanup;
+            }
             try { await conPty.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex)
             {
@@ -2914,6 +3058,14 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 });
             }
             cleanupSucceeded &= conPty.HasExited;
+            if (!conPty.HasExited)
+            {
+                LastShutdownDisposition = PsesShutdownDisposition.Failed;
+            }
+            else if (LastShutdownDisposition == PsesShutdownDisposition.None)
+            {
+                LastShutdownDisposition = PsesShutdownDisposition.Failed;
+            }
             if (outputTask is not null)
             {
                 try
@@ -2927,6 +3079,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 }
                 catch (Exception ex)
                 {
+                    cleanupSucceeded = false;
                     DeveloperDiagnostics.LogException("PSES", ex, "PSES output reader task did not complete within the bounded shutdown interval.", new Dictionary<string, object?>
                     {
                         ["ownedProcessId"] = processId,
@@ -2934,21 +3087,24 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                     });
                 }
             }
-            lock (_syncRoot)
+            if (cleanupSucceeded && executionDrained)
             {
-                if (ReferenceEquals(_conPty, conPty))
+                lock (_syncRoot)
                 {
-                    _conPty = null;
-                    _outputTask = null;
-                    _activeRuntime = null;
-                    _workingDirectory = null;
-                    _sessionDetailsPath = null;
-                    _languageServicePipeName = null;
-                    _debugServicePipeName = null;
-                    StopRawConPtyCapture();
-                    _shutdownRequested = false;
-                    _sessionFaulted = false;
-                    _pendingInputOutputProbe = null;
+                    if (ReferenceEquals(_conPty, conPty))
+                    {
+                        _conPty = null;
+                        _outputTask = null;
+                        _activeRuntime = null;
+                        _workingDirectory = null;
+                        _sessionDetailsPath = null;
+                        _languageServicePipeName = null;
+                        _debugServicePipeName = null;
+                        StopRawConPtyCapture();
+                        _shutdownRequested = false;
+                        _sessionFaulted = false;
+                        _pendingInputOutputProbe = null;
+                    }
                 }
             }
             DeveloperDiagnostics.LogInfo("PSES", "SHUTDOWN_END.", new Dictionary<string, object?>
@@ -2957,6 +3113,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 ["sessionGeneration"] = generation,
                 ["processHasExited"] = conPty.HasExited,
                 ["cleanupSucceeded"] = cleanupSucceeded,
+                ["shutdownDisposition"] = LastShutdownDisposition.ToString(),
                 ["replacementAllowed"] = false
             });
         }
@@ -2991,9 +3148,24 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0) return;
+        var shutdownSucceeded = false;
+        try
+        {
+            shutdownSucceeded = ShutdownAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            DeveloperDiagnostics.LogException("PSES", ex, "Synchronous PSES disposal could not verify shutdown; synchronization resources remain owned for a later retry.");
+        }
+
+        if (!shutdownSucceeded)
+        {
+            Interlocked.Exchange(ref _disposeStarted, 0);
+            return;
+        }
+
         _disposed = true;
-        try { ShutdownAsync().GetAwaiter().GetResult(); } catch { }
         _terminalInputGate.Dispose();
         _structuredExecutionGate.Dispose();
         _lifecycleGate.Dispose();
@@ -3140,7 +3312,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     }
 
     private async Task WriteInputCoreAsync(string data, CancellationToken cancellationToken, ConPtyProcess? expectedConPty = null, int? expectedGeneration = null,
-        Guid? expectedStructuredRequestId = null, Guid? expectedRuntimeSessionId = null, long? expectedRuntimeGeneration = null)
+        Guid? expectedStructuredRequestId = null, Guid? expectedRuntimeSessionId = null, long? expectedRuntimeGeneration = null,
+        bool shutdownKeyPress = false, bool finalProcessExitCommand = false)
     {
         // Capture the transport boundary for an actual ETX write. This is diagnostic
         // only; neither admission nor the ConPTY write waits on the trace channel.
@@ -3157,11 +3330,18 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
         Guid? correlatedInterruptRequestId = null;
         TaskCompletionSource? correlatedInterruptSettled = null;
         var duplicateStructuredInterrupt = false;
+        PsesLanguageServiceClient? languageServiceClient = null;
+        var mayCancelActiveConsoleCommand = false;
         lock (_syncRoot)
         {
             conPty = expectedConPty ?? _conPty ?? throw new InvalidOperationException("PSES host is not running.");
             generation = expectedGeneration ?? _generation;
-            if (!ReferenceEquals(_conPty, conPty) || generation != _generation || _shutdownRequested || _sessionFaulted || conPty.HasExited)
+            if (!ReferenceEquals(_conPty, conPty) || generation != _generation ||
+                (_shutdownRequested && !shutdownKeyPress && !finalProcessExitCommand) || _sessionFaulted || conPty.HasExited ||
+                (shutdownKeyPress && (!_shutdownRequested || !ReferenceEquals(expectedConPty, conPty) ||
+                    expectedGeneration != generation || data != "p" || HasActiveDebuggerOwnershipLocked())) ||
+                (finalProcessExitCommand && (!_shutdownRequested || !ReferenceEquals(expectedConPty, conPty) ||
+                    expectedGeneration != generation || data != "exit\r" || HasActiveDebuggerOwnershipLocked())))
                 throw new InvalidOperationException("The authoritative PSES session changed before the input write was admitted.");
             runtimeSessionIdentity = _runtimeSessionIdentity;
             runtimeGeneration = _runtimeGeneration;
@@ -3189,6 +3369,13 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                     _structuredInterruptReservationRequestId = activeRequestId;
                     _structuredInterruptReservationSettled = correlatedInterruptSettled;
                 }
+            }
+            mayCancelActiveConsoleCommand = isInterruptSignal && expectedStructuredRequestId is null &&
+                correlatedInterruptRequestId is null && _activeStructuredRequestId is null &&
+                !_shutdownRequested && !HasActiveDebuggerOwnershipLocked();
+            if (mayCancelActiveConsoleCommand)
+            {
+                languageServiceClient = _languageServiceClient;
             }
         }
         if (duplicateStructuredInterrupt)
@@ -3236,7 +3423,12 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             var interruptGateAcquiredAt = traceInterrupt ? Stopwatch.GetTimestamp() : 0;
             lock (_syncRoot)
             {
-                if (!ReferenceEquals(_conPty, conPty) || generation != _generation || _shutdownRequested || _sessionFaulted || conPty.HasExited)
+                if (!ReferenceEquals(_conPty, conPty) || generation != _generation ||
+                    (_shutdownRequested && !shutdownKeyPress && !finalProcessExitCommand) || _sessionFaulted || conPty.HasExited ||
+                    (shutdownKeyPress && (!_shutdownRequested || !ReferenceEquals(expectedConPty, conPty) ||
+                        expectedGeneration != generation || data != "p" || HasActiveDebuggerOwnershipLocked())) ||
+                    (finalProcessExitCommand && (!_shutdownRequested || !ReferenceEquals(expectedConPty, conPty) ||
+                        expectedGeneration != generation || data != "exit\r" || HasActiveDebuggerOwnershipLocked())))
                     throw new InvalidOperationException("The authoritative PSES session changed while the input write was waiting for admission.");
                 if (correlatedInterruptRequestId is { } requestId &&
                     (_activeStructuredRequestId != requestId ||
@@ -3262,11 +3454,27 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                     // The toolbar operation already owns the request-correlated ETX.
                     return;
                 }
+                mayCancelActiveConsoleCommand = mayCancelActiveConsoleCommand &&
+                    _activeStructuredRequestId is null && !_shutdownRequested && !HasActiveDebuggerOwnershipLocked();
                 if (DeveloperDiagnostics.IsEnabled && (data.Contains('\r') || data.Contains('\n')))
                 {
                     inputProbe = new InputOutputProbe(DeveloperDiagnostics.CurrentOperationId, generation, conPty.ProcessId, Stopwatch.GetTimestamp());
                     _pendingInputOutputProbe = inputProbe;
                 }
+            }
+            var activeConsoleCommandCancellationAccepted = mayCancelActiveConsoleCommand && languageServiceClient is not null &&
+                await languageServiceClient.TryCancelActiveConsoleCommandAsync(cancellationToken).ConfigureAwait(false);
+            if (activeConsoleCommandCancellationAccepted)
+            {
+                DeveloperDiagnostics.LogInfo("PSESBridge", "Active console pipeline cancellation was accepted by the matching PSES REPL command before native ETX was forwarded to the interactive host.",
+                    new Dictionary<string, object?>
+                    {
+                        ["sessionGeneration"] = generation,
+                        ["processId"] = conPty.ProcessId,
+                        ["nativeSignalWritten"] = true,
+                        ["activeConsoleCommandCancellationAccepted"] = true,
+                        ["contentOmitted"] = true
+                    });
             }
             DeveloperDiagnostics.LogInfo(
                 "Phase2CProof",
@@ -3422,41 +3630,9 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                         ["authoritative"] = false
                     });
                 }
-                if (promptBoundaryObserved)
+                if (promptBoundaryObserved && !_providerPromptSignalAvailable)
                 {
-                    TaskCompletionSource<long>? promptRecoveryWaiter;
-                    PendingInteractiveCommand? pendingInteractiveCommand;
-                    long promptObservation;
-                    lock (_syncRoot)
-                    {
-                        promptObservation = ++_promptReadyObservation;
-                        promptRecoveryWaiter = generation == _promptRecoveryGeneration
-                            ? this._promptRecoveryWaiter
-                            : null;
-                        pendingInteractiveCommand = _pendingInteractiveCommand;
-                        if (pendingInteractiveCommand is not null && pendingInteractiveCommand.Generation == generation)
-                        {
-                            pendingInteractiveCommand.ObservedPromptSequence = promptObservation;
-                        }
-                    }
-                    promptRecoveryWaiter?.TrySetResult(promptObservation);
-                    if (pendingInteractiveCommand is not null && pendingInteractiveCommand.Generation == generation)
-                    {
-                        DeveloperDiagnostics.LogInfo("PSES", "Interactive request observed an accepted prompt boundary.", new Dictionary<string, object?>
-                        {
-                            ["requestId"] = pendingInteractiveCommand.RequestId,
-                            ["sessionGeneration"] = generation,
-                            ["promptObservationSequence"] = promptObservation,
-                            ["promptSequenceAtAdmission"] = pendingInteractiveCommand.PromptSequenceAtAdmission,
-                            ["submitted"] = pendingInteractiveCommand.Submitted,
-                            ["contentOmitted"] = true
-                        });
-                        CompleteInteractiveCommand(
-                            pendingInteractiveCommand,
-                            pendingInteractiveCommand.InterruptRequested ? LiveConsoleCommandOutcome.Interrupted : LiveConsoleCommandOutcome.PromptObserved,
-                            promptObservation);
-                    }
-                    NotifyPromptReadyObserved(generation, text);
+                    ObservePromptReady(generation, text);
                 }
                 // Finish native prompt/parser and request-readiness observation before
                 // invoking application presentation subscribers. The visible-output
@@ -3691,7 +3867,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
             "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", startScript,
             "-HostName", "Visual Studio Code Host", "-HostProfileId", "Microsoft.VSCode", "-HostVersion", hostVersion,
             "-BundledModulesPath", root, "-EnableConsoleRepl", "-SessionDetailsPath", sessionDetailsPath,
-            "-LogPath", logDirectory, "-LogLevel", "Warning"
+            "-LogPath", logDirectory, "-LogLevel", DeveloperDiagnostics.IsEnabled ? "Debug" : "Warning"
         };
         return arguments;
     }
@@ -4125,6 +4301,55 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 ["contentOmitted"] = true
             });
         }
+    }
+
+    private void ObserveProviderPromptReady(int generation)
+    {
+        string workingDirectory;
+        lock (_syncRoot)
+        {
+            if (generation != _generation || _shutdownRequested || _sessionFaulted)
+                return;
+            workingDirectory = _workingDirectory ?? string.Empty;
+        }
+        ObservePromptReady(generation, workingDirectory);
+    }
+
+    private void ObservePromptReady(int generation, string text)
+    {
+        TaskCompletionSource<long>? promptRecoveryWaiter;
+        PendingInteractiveCommand? pendingInteractiveCommand;
+        long promptObservation;
+        lock (_syncRoot)
+        {
+            if (generation != _generation || _shutdownRequested || _sessionFaulted)
+                return;
+            promptObservation = ++_promptReadyObservation;
+            promptRecoveryWaiter = generation == _promptRecoveryGeneration
+                ? _promptRecoveryWaiter
+                : null;
+            pendingInteractiveCommand = _pendingInteractiveCommand;
+            if (pendingInteractiveCommand is not null && pendingInteractiveCommand.Generation == generation)
+                pendingInteractiveCommand.ObservedPromptSequence = promptObservation;
+        }
+        promptRecoveryWaiter?.TrySetResult(promptObservation);
+        if (pendingInteractiveCommand is not null && pendingInteractiveCommand.Generation == generation)
+        {
+            DeveloperDiagnostics.LogInfo("PSES", "Interactive request observed an accepted prompt boundary.", new Dictionary<string, object?>
+            {
+                ["requestId"] = pendingInteractiveCommand.RequestId,
+                ["sessionGeneration"] = generation,
+                ["promptObservationSequence"] = promptObservation,
+                ["promptSequenceAtAdmission"] = pendingInteractiveCommand.PromptSequenceAtAdmission,
+                ["submitted"] = pendingInteractiveCommand.Submitted,
+                ["contentOmitted"] = true
+            });
+            CompleteInteractiveCommand(
+                pendingInteractiveCommand,
+                pendingInteractiveCommand.InterruptRequested ? LiveConsoleCommandOutcome.Interrupted : LiveConsoleCommandOutcome.PromptObserved,
+                promptObservation);
+        }
+        NotifyPromptReadyObserved(generation, text);
     }
 
     private void NotifyPromptReadyObserved(int generation, string text)

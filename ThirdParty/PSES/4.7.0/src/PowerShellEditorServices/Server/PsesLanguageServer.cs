@@ -121,6 +121,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     .WithHandler<PsesDefinitionHandler>()
                     .WithHandler<GetCommentHelpHandler>()
                     .WithHandler<EvaluateHandler>()
+                    .WithHandler<CancelConsoleCommandHandler>()
                     .WithHandler<GetCommandHandler>()
                     .WithHandler<GetModuleHandler>()
                     .WithHandler<ShowHelpHandler>()
@@ -174,14 +175,17 @@ namespace Microsoft.PowerShell.EditorServices.Server
                             return StartHostAndBridgeAsync(hostStartOptions, cancellationToken);
                         }
                     )
+                    // Keep the LSP transport live while the host loop processes its
+                    // cancellation keypress and stops. The client may send the exit
+                    // notification and outer process-exit command as soon as this response
+                    // completes, so acknowledge shutdown only after the host is settled.
+                    // Resource disposal remains deferred until WaitForExit observes `exit`.
                     .OnShutdown(async _ =>
                     {
-                        if (_editorExecutionBridge is not null)
+                        if (_psesHost is not null)
                         {
-                            await _editorExecutionBridge.DisposeAsync().ConfigureAwait(false);
+                            await _psesHost.StopAsync().ConfigureAwait(false);
                         }
-
-                        hostLoggerSubscription.Dispose();
                     });
             }).ConfigureAwait(false);
 
@@ -202,6 +206,13 @@ namespace Microsoft.PowerShell.EditorServices.Server
         {
             await _serverStart.Task.ConfigureAwait(false);
             await LanguageServer.WaitForExit.ConfigureAwait(false);
+
+            if (_editorExecutionBridge is not null)
+            {
+                await _editorExecutionBridge.DisposeAsync().ConfigureAwait(false);
+            }
+
+            hostLoggerSubscription?.Dispose();
 
             // Doing this means we're able to route through any exceptions experienced on the pipeline thread
             _psesHost.TriggerShutdown();

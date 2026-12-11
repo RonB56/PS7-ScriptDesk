@@ -67,11 +67,31 @@ public sealed class PowerShellRuntimeSessionCoordinatorTests
         await Task.Delay(50);
 
         Assert.False(shutdown.IsCompleted);
-        Assert.Equal(0, terminal.ShutdownCount);
+        Assert.Equal(1, terminal.ShutdownCount);
 
         await lease.DisposeAsync();
         Assert.True(await shutdown.WaitAsync(TimeSpan.FromSeconds(2)));
         Assert.Equal(1, terminal.ShutdownCount);
+    }
+
+    [Fact]
+    public async Task CancelingShutdownWaitDoesNotCancelOwnedCleanup()
+    {
+        var terminal = new CoordinatorTerminalFake();
+        await using var coordinator = new PowerShellRuntimeSessionCoordinator(terminal);
+        var current = await coordinator.AcquireAsync(CreateRuntime(), _ => { });
+        var lease = await coordinator.AcquireExecutionAsync(current.SessionId, current.Generation, debugger: false);
+        using var callerWait = new CancellationTokenSource();
+        var shutdownWait = coordinator.ShutdownAsync(callerWait.Token);
+
+        await Task.Delay(50);
+        callerWait.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => shutdownWait);
+        Assert.Equal(1, terminal.ShutdownCount);
+
+        await lease.DisposeAsync();
+        Assert.True(await coordinator.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(PowerShellRuntimeSessionState.Stopped, coordinator.Snapshot.State);
     }
 
     [Fact]

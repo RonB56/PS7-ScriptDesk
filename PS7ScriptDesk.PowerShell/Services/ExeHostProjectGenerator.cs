@@ -226,6 +226,7 @@ internal sealed class ExeHostProjectGenerator
 
     private static string BuildNativeProcessHostSource() => """
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -234,6 +235,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 
 internal static class Program
@@ -312,9 +314,36 @@ internal static class Program
         info.ArgumentList.Add("Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; Import-Module Microsoft.PowerShell.Management -ErrorAction Stop; $PSVersionTable.PSVersion.ToString()");
         info.Environment["PSModulePath"] = Path.Combine(runtimeRoot, "Modules");
         using var process = Process.Start(info) ?? throw new InvalidOperationException("PowerShell runtime validation could not start.");
-        var output = process.StandardOutput.ReadToEnd(); var error = process.StandardError.ReadToEnd(); process.WaitForExit();
+        var outputTask = process.StandardOutput.ReadToEndAsync();
+        var errorTask = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(30000))
+        {
+            var stopped = StopOwnedProcess(process);
+            throw new TimeoutException(stopped
+                ? "PowerShell runtime validation exceeded its 30-second limit; the validation process was stopped."
+                : "PowerShell runtime validation exceeded its 30-second limit; process shutdown could not be confirmed.");
+        }
+        if (!Task.WaitAll(new Task[] { outputTask, errorTask }, TimeSpan.FromSeconds(5)))
+        {
+            var stopped = StopOwnedProcess(process);
+            throw new TimeoutException(stopped
+                ? "PowerShell runtime validation output did not close within 5 seconds; the validation process was stopped."
+                : "PowerShell runtime validation output did not close within 5 seconds; process shutdown could not be confirmed.");
+        }
+        var output = outputTask.GetAwaiter().GetResult();
+        var error = errorTask.GetAwaiter().GetResult();
         if (process.ExitCode != 0 || !Version.TryParse(output.Trim(), out var version) || version.Major < 7)
             throw new InvalidOperationException("The selected PowerShell runtime failed its version and built-in module startup check. " + error.Trim());
+    }
+
+    private static bool StopOwnedProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            return process.WaitForExit(5000);
+        }
+        catch { return process.HasExited; }
     }
 
     private static string MaterializeRuntime()
@@ -329,45 +358,106 @@ internal static class Program
         var cacheRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PS7ScriptDesk", "ExportedRuntime");
         var runtimePath = Path.Combine(cacheRoot, hash);
         Directory.CreateDirectory(cacheRoot);
+        if ((File.GetAttributes(cacheRoot) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("The exported runtime cache root cannot be a reparse point.");
         var gate = new Mutex(false, "Local\\PS7ScriptDesk_" + hash);
-        gate.WaitOne();
+        var ownsGate = false;
         try
         {
-            if (!ValidateManifest(runtimePath, manifest))
+            try { ownsGate = gate.WaitOne(TimeSpan.FromSeconds(30)); }
+            catch (AbandonedMutexException) { ownsGate = true; }
+            if (!ownsGate) throw new TimeoutException("The exported runtime cache remained busy for 30 seconds.");
+
+            if (ValidateManifest(runtimePath, manifest)) return runtimePath;
+
+            foreach (var candidate in Directory.EnumerateDirectories(cacheRoot, hash + ".runtime-*", SearchOption.TopDirectoryOnly))
             {
-                var staging = Path.Combine(cacheRoot, hash + ".stage-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(staging);
-                try
-                {
-                    using var zip = new ZipArchive(new MemoryStream(payload), ZipArchiveMode.Read);
-                    foreach (var entry in zip.Entries)
-                    {
-                        var target = Path.GetFullPath(Path.Combine(staging, entry.FullName.Replace('/', Path.DirectorySeparatorChar)));
-                        if (!target.StartsWith(Path.GetFullPath(staging) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("The runtime payload contains an unsafe extraction path.");
-                        if (string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(target); continue; }
-                        Directory.CreateDirectory(Path.GetDirectoryName(target)!); using var input = entry.Open(); using var output = File.Create(target); input.CopyTo(output);
-                    }
-                    if (!ValidateManifest(staging, manifest)) throw new InvalidDataException("The extracted PowerShell runtime failed its integrity validation.");
-                    if (Directory.Exists(runtimePath)) Directory.Delete(runtimePath, recursive: true);
-                    Directory.Move(staging, runtimePath);
-                }
-                finally { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); }
+                if (ValidateManifest(candidate, manifest)) return candidate;
             }
-            return runtimePath;
+
+            var staging = Path.Combine(cacheRoot, hash + ".stage-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(staging);
+            try
+            {
+                using var zip = new ZipArchive(new MemoryStream(payload), ZipArchiveMode.Read);
+                var extractedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in zip.Entries)
+                {
+                    var relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                    var target = Path.GetFullPath(Path.Combine(staging, relative));
+                    var stagingPrefix = Path.GetFullPath(staging) + Path.DirectorySeparatorChar;
+                    if (!target.StartsWith(stagingPrefix, StringComparison.OrdinalIgnoreCase) || !extractedPaths.Add(relative.TrimEnd(Path.DirectorySeparatorChar)))
+                        throw new InvalidDataException("The runtime payload contains an unsafe or duplicate extraction path.");
+                    if (string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(target); continue; }
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    using var input = entry.Open();
+                    using var output = File.Create(target);
+                    input.CopyTo(output);
+                }
+                if (!ValidateManifest(staging, manifest)) throw new InvalidDataException("The extracted PowerShell runtime failed its integrity validation.");
+                var publishedPath = Path.Combine(cacheRoot, hash + ".runtime-" + Guid.NewGuid().ToString("N"));
+                Directory.Move(staging, publishedPath);
+                if (!ValidateManifest(publishedPath, manifest)) throw new InvalidDataException("The published PowerShell runtime failed its integrity validation.");
+                return publishedPath;
+            }
+            finally { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); }
         }
-        finally { gate.ReleaseMutex(); gate.Dispose(); }
+        finally { if (ownsGate) gate.ReleaseMutex(); gate.Dispose(); }
     }
 
     private static bool ValidateManifest(string root, string manifest)
     {
         if (!Directory.Exists(root)) return false;
-        foreach (var line in manifest.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+        try
         {
-            var separator = line.IndexOf("  ", StringComparison.Ordinal); if (separator != 64) return false;
-            var relative = line[(separator + 2)..].Replace('/', Path.DirectorySeparatorChar); var path = Path.GetFullPath(Path.Combine(root, relative));
-            if (!path.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return false;
-            using var stream = File.OpenRead(path); if (!string.Equals(Convert.ToHexString(SHA256.HashData(stream)), line[..64], StringComparison.Ordinal)) return false;
+            if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return false;
+            var fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var line in manifest.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var separator = line.IndexOf("  ", StringComparison.Ordinal);
+                if (separator != 64) return false;
+                var hash = line[..64];
+                if (!hash.All(Uri.IsHexDigit)) return false;
+                var manifestPath = line[(separator + 2)..];
+                if (string.IsNullOrWhiteSpace(manifestPath) || Path.IsPathRooted(manifestPath) || manifestPath.Contains('\\')) return false;
+                var pathSegments = manifestPath.Split('/');
+                if (pathSegments.Any(segment => string.IsNullOrWhiteSpace(segment) || segment is "." or ".." || segment.Contains(':'))) return false;
+                var relative = manifestPath.Replace('/', Path.DirectorySeparatorChar);
+                var path = Path.GetFullPath(Path.Combine(root, relative));
+                if (!path.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase) || !expected.TryAdd(path, hash)) return false;
+            }
+            if (expected.Count == 0) return false;
+
+            var actualFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!CollectSafeRuntimeFiles(root, actualFiles)) return false;
+            if (actualFiles.Count != expected.Count || !actualFiles.SetEquals(expected.Keys)) return false;
+            foreach (var (path, hash) in expected)
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
+                using var stream = File.OpenRead(path);
+                if (!string.Equals(Convert.ToHexString(SHA256.HashData(stream)), hash, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return expected.ContainsKey(Path.GetFullPath(Path.Combine(root, "pwsh.exe")))
+                && expected.ContainsKey(Path.GetFullPath(Path.Combine(root, "Modules", "Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Utility.psd1")))
+                && expected.ContainsKey(Path.GetFullPath(Path.Combine(root, "Modules", "Microsoft.PowerShell.Management", "Microsoft.PowerShell.Management.psd1")));
         }
-        return File.Exists(Path.Combine(root, "pwsh.exe")) && File.Exists(Path.Combine(root, "Modules", "Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Utility.psd1"));
+        catch { return false; }
+    }
+
+    private static bool CollectSafeRuntimeFiles(string directory, HashSet<string> files)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.TopDirectoryOnly))
+        {
+            var attributes = File.GetAttributes(entry);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if ((attributes & FileAttributes.Directory) != 0)
+            {
+                if (!CollectSafeRuntimeFiles(entry, files)) return false;
+            }
+            else if (!files.Add(Path.GetFullPath(entry))) return false;
+        }
+        return true;
     }
 
     private static void ReportStartupFailure(string text)

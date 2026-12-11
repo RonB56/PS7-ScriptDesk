@@ -31,6 +31,10 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
         private readonly IReadOnlyCollection<IDisposable> _loggersToUnsubscribe;
 
         private bool _alreadySubscribedDebug;
+        private PsesDebugServer _activeDebugServer;
+        private readonly object _debugServerSessionEndedLock = new();
+        private Task _debugServerSessionEndedTask = Task.CompletedTask;
+        private bool _stoppingDebugServer;
 
         public EditorServicesRunner(
             HostLogger logger,
@@ -185,6 +189,9 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
                     await debugServerStart.ConfigureAwait(false);
                 }
                 await languageServer.WaitForShutdown().ConfigureAwait(false);
+                _logger.Log(PsesLogLevel.Debug, "Language server and PowerShell host shutdown completed; stopping active DAP server.");
+                await StopActiveDebugServerAsync().ConfigureAwait(false);
+                _logger.Log(PsesLogLevel.Debug, "Active DAP server shutdown completed.");
             }
             finally
             {
@@ -217,9 +224,43 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
                 debugServer.SessionEnded += DebugServer_OnSessionEnded;
             }
 
+            _activeDebugServer = debugServer;
+
             _logger.Log(PsesLogLevel.Trace, "Starting debug server");
 
             await debugServer.StartAsync().ConfigureAwait(false);
+        }
+
+        private async Task StopActiveDebugServerAsync()
+        {
+            PsesDebugServer activeDebugServer;
+            Task sessionEndedTask;
+            lock (_debugServerSessionEndedLock)
+            {
+                _stoppingDebugServer = true;
+                activeDebugServer = _activeDebugServer;
+                if (activeDebugServer is { } activeServer)
+                {
+                    activeServer.SessionEnded -= DebugServer_OnSessionEnded;
+                }
+                sessionEndedTask = _debugServerSessionEndedTask;
+            }
+
+            await sessionEndedTask.ConfigureAwait(false);
+            PsesDebugServer debugServer = _activeDebugServer;
+            _activeDebugServer = null;
+            if (debugServer is null)
+            {
+                return;
+            }
+
+            debugServer.SessionEnded -= DebugServer_OnSessionEnded;
+            _logger.Log(PsesLogLevel.Debug, "Settling DAP breakpoint resources for application shutdown.");
+            await debugServer.SettleBreakpointResourcesAsync().ConfigureAwait(false);
+            debugServer.Dispose();
+            _logger.Log(PsesLogLevel.Debug, "DAP server disposed; awaiting DAP transport shutdown.");
+            await debugServer.WaitForShutdown().ConfigureAwait(false);
+            _logger.Log(PsesLogLevel.Debug, "DAP transport shutdown completed.");
         }
 
         private Task RestartDebugServerAsync(PsesDebugServer debugServer)
@@ -250,7 +291,9 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
         private async Task<PsesDebugServer> RecreateDebugServerAsync(PsesDebugServer debugServer)
         {
             _logger.Log(PsesLogLevel.Debug, "Recreating debug adapter transport");
-            (Stream inStream, Stream outStream) = await _config.DebugServiceTransport.ConnectStreamsAsync().ConfigureAwait(false);
+            (Stream inStream, Stream outStream) = _config.DebugServiceTransport is IDebugListenerReadyTransportConfig listenerReadyTransport
+                ? await listenerReadyTransport.ConnectStreamsAsync(debugServer.NotifyDebugServerListenerReady).ConfigureAwait(false)
+                : await _config.DebugServiceTransport.ConnectStreamsAsync().ConfigureAwait(false);
 
             _logger.Log(PsesLogLevel.Debug, "Recreating debug adapter");
             return _serverFactory.RecreateDebugServer(inStream, outStream, debugServer);
@@ -301,14 +344,38 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
             _config.PSHost.UI.WriteLine(_config.StartupBanner);
         }
 
-        [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD110:Observe result of async calls", Justification = "Intentionally fire and forget.")]
         private void DebugServer_OnSessionEnded(object sender, EventArgs args)
         {
+            lock (_debugServerSessionEndedLock)
+            {
+                if (_stoppingDebugServer)
+                {
+                    return;
+                }
+                _debugServerSessionEndedTask = HandleDebugServerSessionEndedAsync((PsesDebugServer)sender);
+            }
+        }
+
+        private async Task HandleDebugServerSessionEndedAsync(PsesDebugServer oldServer)
+        {
             _logger.Log(PsesLogLevel.Debug, "Debug session ended, restarting debug service...");
-            PsesDebugServer oldServer = (PsesDebugServer)sender;
-            oldServer.Dispose();
-            _alreadySubscribedDebug = false;
-            Task.Run(() => RestartDebugServerAsync(oldServer));
+            try
+            {
+                await oldServer.SettleBreakpointResourcesAsync().ConfigureAwait(false);
+                oldServer.Dispose();
+                if (oldServer.IsApplicationShutdownRequested)
+                {
+                    _logger.Log(PsesLogLevel.Debug, "Application shutdown is in progress; the debug adapter will not be recreated.");
+                    return;
+                }
+
+                _alreadySubscribedDebug = false;
+                await RestartDebugServerAsync(oldServer).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                _logger.Log(PsesLogLevel.Error, $"Debug server replacement refused because settlement failed: {e}");
+            }
         }
     }
 }

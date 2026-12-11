@@ -26,7 +26,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
 
         private bool _executionCanceled;
 
-        private TResult _result;
+        private TResult ResultValue { get; set; }
 
         private ExceptionDispatchInfo _exceptionInfo;
 
@@ -57,7 +57,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
 
                 _exceptionInfo?.Throw();
 
-                return _result;
+                return ResultValue;
             }
         }
 
@@ -123,7 +123,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
 
         private void SetResult(TResult result)
         {
-            _result = result;
+            ResultValue = result;
             _taskCompletionSource.SetResult(result);
         }
     }

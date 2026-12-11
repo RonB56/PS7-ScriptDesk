@@ -42,6 +42,8 @@ namespace PS7ScriptDesk.Shell.Controls
         private const int Bug006VtCaptureMaxWrites = 32;
         private const int Bug006VtCaptureMaxWriteBytes = 8 * 1024;
         private const int Bug006VtCaptureMaxTotalBytes = 64 * 1024;
+        private const int MaximumTerminalWebMessageCharacters = 1024 * 1024;
+        private const string TrustedTerminalDocumentSource = "about:blank";
         private static readonly string? Bug006VtCaptureDirectory = Environment.GetEnvironmentVariable(Bug006VtCaptureDirectoryEnvironmentVariable);
         private long _interactionRoutingVersion;
         private readonly object _interactionContextSync = new();
@@ -119,7 +121,7 @@ namespace PS7ScriptDesk.Shell.Controls
             <link rel="stylesheet" href="https://terminal.local/xterm.css">
             </head>
             <body>
-            <div id="terminal"></div>
+            <div id="terminal" data-ps7-bootstrap-token="__PS7_TERMINAL_BOOTSTRAP_NONCE__"></div>
             <script src="https://terminal.local/xterm.min.js"></script>
             <script src="https://terminal.local/xterm-addon-fit.min.js"></script>
             <script src="https://terminal.local/xterm-addon-web-links.min.js"></script>
@@ -129,7 +131,10 @@ namespace PS7ScriptDesk.Shell.Controls
               'use strict';
 
               function post(obj) {
-                try { window.chrome.webview.postMessage(JSON.stringify(obj)); } catch (e) {}
+                try {
+                  if (!Number.isSafeInteger(obj.rendererGeneration)) obj.rendererGeneration = rendererInstanceGeneration;
+                  window.chrome.webview.postMessage(JSON.stringify(obj));
+                } catch (e) {}
               }
 
               function decodeBase64Utf8(value) {
@@ -1778,6 +1783,11 @@ namespace PS7ScriptDesk.Shell.Controls
         private WebView2? _webView;
         private TerminalWebView2LifecyclePolicy _webViewLifecycle = new();
         private CoreWebView2?          _subscribedCoreWebView2;
+        private CoreWebView2?          _pendingTerminalBootstrapNavigationCoreWebView2;
+        private int                    _pendingTerminalBootstrapNavigationGeneration;
+        private string?                _pendingTerminalBootstrapNonce;
+        private string?                _pendingTerminalBootstrapDocument;
+        private ulong?                 _intentionallyBlockedNavigationId;
         private bool                   _webViewDetachedFromLayout;
         private int                    _rendererInstanceGeneration;
         private long                   _nextOutputSubmissionId;
@@ -1947,15 +1957,15 @@ namespace PS7ScriptDesk.Shell.Controls
             _ = InitializeRendererAsync(renderer, lifecycle);
         }
 
-        public void SetApplicationShutdownInProgress()
+        public void SetApplicationShutdownInProgress(bool inProgress = true)
         {
-            _applicationShutdownInProgress = true;
+            _applicationShutdownInProgress = inProgress;
             if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
             {
-                RetryDisplayButton.IsEnabled = false;
+                RetryDisplayButton.IsEnabled = !inProgress;
                 return;
             }
-            Dispatcher.BeginInvoke(new Action(() => RetryDisplayButton.IsEnabled = false), DispatcherPriority.Send);
+            Dispatcher.BeginInvoke(new Action(() => RetryDisplayButton.IsEnabled = !inProgress), DispatcherPriority.Send);
         }
 
         public void SetPresentationDegraded(int sessionGeneration, Exception exception)
@@ -2142,12 +2152,27 @@ namespace PS7ScriptDesk.Shell.Controls
 
                 _subscribedCoreWebView2 = coreWebView2;
                 coreWebView2.WebMessageReceived += OnWebMessageReceived;
-
+                coreWebView2.NavigationStarting += OnNavigationStarting;
+                coreWebView2.NewWindowRequested += OnNewWindowRequested;
                 coreWebView2.NavigationCompleted += OnNavigationCompleted;
 
-                coreWebView2.NavigateToString(TerminalHtml.Replace(
-                    "__PS7_RENDERER_GENERATION__",
-                    _rendererInstanceGeneration.ToString(CultureInfo.InvariantCulture)));
+                _pendingTerminalBootstrapNavigationCoreWebView2 = coreWebView2;
+                _pendingTerminalBootstrapNavigationGeneration = _rendererInstanceGeneration;
+                var bootstrapNonce = Guid.NewGuid().ToString("N");
+                _pendingTerminalBootstrapNonce = bootstrapNonce;
+                try
+                {
+                    var bootstrapHtml = TerminalHtml
+                        .Replace("__PS7_RENDERER_GENERATION__", _rendererInstanceGeneration.ToString(CultureInfo.InvariantCulture))
+                        .Replace("__PS7_TERMINAL_BOOTSTRAP_NONCE__", bootstrapNonce);
+                _pendingTerminalBootstrapDocument = bootstrapHtml;
+                    coreWebView2.NavigateToString(bootstrapHtml);
+                }
+                catch
+                {
+                    ClearPendingTerminalBootstrapNavigation(coreWebView2);
+                    throw;
+                }
                 lifecycle.MarkReady();
                 TerminalStartupTrace.Write("XTERM_INIT_START", "NavigateToString completed; waiting for xterm ready signal");
                 StartupLifecycleTrace.Write("TerminalControl.WebView2", "NAVIGATION_STARTED");
@@ -2176,6 +2201,113 @@ namespace PS7ScriptDesk.Shell.Controls
             RetireWebView2Renderer("TerminalControlUnloaded", null);
         }
 
+        private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs navigation)
+        {
+            if (sender is not CoreWebView2 coreWebView2 || !IsCurrentCoreWebView2(coreWebView2))
+            {
+                navigation.Cancel = true;
+                return;
+            }
+
+            if (string.Equals(navigation.Uri, TrustedTerminalDocumentSource, StringComparison.OrdinalIgnoreCase))
+            {
+                if (ReferenceEquals(_pendingTerminalBootstrapNavigationCoreWebView2, coreWebView2) &&
+                    _pendingTerminalBootstrapNavigationGeneration == _rendererInstanceGeneration)
+                {
+                    // A direct about:blank navigation is trusted as a terminal source,
+                    // but it is not the one-use NavigateToString bootstrap. Consume any
+                    // pending allowance so a later data navigation cannot reuse it.
+                    ClearPendingTerminalBootstrapNavigation(coreWebView2);
+                }
+                return;
+            }
+
+            var hasPendingBootstrap = ReferenceEquals(_pendingTerminalBootstrapNavigationCoreWebView2, coreWebView2) &&
+                                      _pendingTerminalBootstrapNavigationGeneration == _rendererInstanceGeneration;
+            if (hasPendingBootstrap)
+            {
+                var expectedDocument = _pendingTerminalBootstrapDocument;
+                var isHostBootstrap = TerminalWebView2BootstrapPolicy.IsAuthorizedNavigation(navigation.Uri, expectedDocument);
+                ClearPendingTerminalBootstrapNavigation(coreWebView2);
+                if (isHostBootstrap)
+                {
+                    return;
+                }
+            }
+
+            navigation.Cancel = true;
+            _intentionallyBlockedNavigationId = navigation.NavigationId;
+            var blockedScheme = Uri.TryCreate(navigation.Uri, UriKind.Absolute, out var blockedUri)
+                ? blockedUri.Scheme
+                : "invalid";
+            TerminalStartupTrace.Write(
+                "WEBVIEW2_NAVIGATION_BLOCKED",
+                $"navigationId={navigation.NavigationId}; scheme={blockedScheme}; rendererGeneration={_rendererInstanceGeneration}; contentOmitted=True");
+            if (!TryOpenExternalWebUri(navigation.Uri, navigation.IsUserInitiated))
+            {
+                DeveloperDiagnostics.LogWarning(
+                    "Terminal",
+                    "Blocked a terminal renderer navigation outside its trusted document.",
+                    new Dictionary<string, object?> { ["contentOmitted"] = true });
+            }
+        }
+
+        private void ClearPendingTerminalBootstrapNavigation(CoreWebView2 coreWebView2)
+        {
+            if (!ReferenceEquals(_pendingTerminalBootstrapNavigationCoreWebView2, coreWebView2))
+            {
+                return;
+            }
+
+            _pendingTerminalBootstrapNavigationCoreWebView2 = null;
+            _pendingTerminalBootstrapNavigationGeneration = 0;
+            _pendingTerminalBootstrapNonce = null;
+            _pendingTerminalBootstrapDocument = null;
+        }
+
+        private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            e.Handled = true;
+            if (!TryOpenExternalWebUri(e.Uri, e.IsUserInitiated))
+            {
+                DeveloperDiagnostics.LogDebug(
+                    "Terminal",
+                    "Blocked a terminal renderer popup request.",
+                    new Dictionary<string, object?> { ["contentOmitted"] = true });
+            }
+        }
+
+        private static bool TryOpenExternalWebUri(string? value, bool userInitiated)
+        {
+            if (!userInitiated || !Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                return false;
+            }
+
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri)
+                {
+                    UseShellExecute = true
+                });
+                DeveloperDiagnostics.LogInfo(
+                    "Terminal",
+                    "Opened a user-initiated terminal hyperlink in the system browser.",
+                    new Dictionary<string, object?> { ["scheme"] = uri.Scheme, ["contentOmitted"] = true });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                DeveloperDiagnostics.LogException("Terminal", ex, "A user-initiated terminal hyperlink could not be opened externally.", new Dictionary<string, object?>
+                {
+                    ["scheme"] = uri.Scheme,
+                    ["contentOmitted"] = true
+                });
+                return false;
+            }
+        }
+
         private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs navigation)
         {
             if (sender is not CoreWebView2 coreWebView2 ||
@@ -2183,6 +2315,17 @@ namespace PS7ScriptDesk.Shell.Controls
                 !TryGetCurrentRenderer(out var renderer, out var lifecycle) ||
                 !lifecycle.CanAcceptRendererCallback)
             {
+                return;
+            }
+
+            if (!navigation.IsSuccess &&
+                navigation.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled &&
+                _intentionallyBlockedNavigationId == navigation.NavigationId)
+            {
+                _intentionallyBlockedNavigationId = null;
+                TerminalStartupTrace.Write(
+                    "WEBVIEW2_BLOCKED_NAVIGATION_CANCELED",
+                    $"navigationId={navigation.NavigationId}; rendererGeneration={_rendererInstanceGeneration}");
                 return;
             }
 
@@ -2395,6 +2538,10 @@ namespace PS7ScriptDesk.Shell.Controls
                 subscribedCoreWebView2 = _subscribedCoreWebView2;
                 _webView = null;
                 _subscribedCoreWebView2 = null;
+                _pendingTerminalBootstrapNavigationCoreWebView2 = null;
+                _pendingTerminalBootstrapNavigationGeneration = 0;
+                _pendingTerminalBootstrapNonce = null;
+                _pendingTerminalBootstrapDocument = null;
                 _webViewDetachedFromLayout = true;
                 _webView2Available = false;
                 _isReady = false;
@@ -2419,6 +2566,8 @@ namespace PS7ScriptDesk.Shell.Controls
                 try
                 {
                     subscribedCoreWebView2.WebMessageReceived -= OnWebMessageReceived;
+                    subscribedCoreWebView2.NavigationStarting -= OnNavigationStarting;
+                    subscribedCoreWebView2.NewWindowRequested -= OnNewWindowRequested;
                     subscribedCoreWebView2.NavigationCompleted -= OnNavigationCompleted;
                 }
                 catch (Exception ex) when (IsWebView2LifecycleException(ex))
@@ -4821,13 +4970,29 @@ namespace PS7ScriptDesk.Shell.Controls
                 return;
             }
 
+            if (!string.Equals(e.Source, TrustedTerminalDocumentSource, StringComparison.OrdinalIgnoreCase))
+            {
+                DeveloperDiagnostics.LogWarning(
+                    "Terminal",
+                    "Ignored a WebView2 terminal message from an untrusted document source.",
+                    new Dictionary<string, object?> { ["contentOmitted"] = true });
+                return;
+            }
+
             try
             {
                 var json = e.TryGetWebMessageAsString();
-                if (string.IsNullOrEmpty(json)) return;
+                if (string.IsNullOrEmpty(json) || json.Length > MaximumTerminalWebMessageCharacters) return;
 
-                using var doc  = JsonDocument.Parse(json);
+                using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 32 });
                 var root = doc.RootElement;
+                if (!root.TryGetProperty("rendererGeneration", out var messageRendererProp) ||
+                    !messageRendererProp.TryGetInt32(out var messageRendererGeneration) ||
+                    messageRendererGeneration != _rendererInstanceGeneration)
+                {
+                    return;
+                }
+
                 if (!root.TryGetProperty("type", out var typeProp)) return;
                 var type = typeProp.GetString();
 

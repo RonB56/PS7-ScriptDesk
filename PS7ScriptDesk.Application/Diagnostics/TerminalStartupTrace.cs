@@ -18,10 +18,8 @@ public static class TerminalStartupTrace
     private static readonly object Gate = new();
     private static readonly Stopwatch Elapsed = Stopwatch.StartNew();
     private static readonly string AttemptId = Guid.NewGuid().ToString("N");
-    private static readonly string TraceDirectory = Path.Combine(ApplicationBranding.LocalApplicationDataRoot, "DeveloperDebugging");
-    private static readonly string TracePath = Path.Combine(
-        TraceDirectory,
-        $"TerminalStartupTrace_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss_fff}_{AttemptId}.log");
+    private static readonly string TracePath = CreateTracePath();
+    private static readonly string TraceDirectory = Path.GetDirectoryName(TracePath)!;
     private static Func<(bool IsUiThread, int? DispatcherThreadId)>? _uiSnapshotProvider;
     private static int _started;
     private static int _firstRead;
@@ -30,6 +28,14 @@ public static class TerminalStartupTrace
 
     public static string StartupAttemptId => AttemptId;
     public static string CurrentTracePath => TracePath;
+
+    private static string CreateTracePath()
+    {
+        var traceDirectory = Path.Combine(ApplicationBranding.LocalApplicationDataRoot, "DeveloperDebugging");
+        return Path.Combine(
+            traceDirectory,
+            $"TerminalStartupTrace_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss_fff}_{AttemptId}.log");
+    }
 
     public static void ConfigureUiThreadSnapshotProvider(Func<(bool IsUiThread, int? DispatcherThreadId)> provider)
         => _uiSnapshotProvider = provider;

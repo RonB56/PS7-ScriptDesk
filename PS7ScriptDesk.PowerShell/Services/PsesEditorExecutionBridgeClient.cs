@@ -7,6 +7,7 @@ namespace PS7ScriptDesk.PowerShell.Services;
 internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
 {
     private const int MaximumMessageLength = 4 * 1024 * 1024;
+    private static readonly TimeSpan PostCancellationSettlementTimeout = TimeSpan.FromSeconds(5);
     private readonly NamedPipeClientStream _pipe;
     private readonly StreamReader _reader;
     private readonly StreamWriter _writer;
@@ -20,6 +21,7 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
     private readonly int _processId;
     private ActiveRequestIdentity? _activeRequest;
     private Task<bool>? _activeCancellationDispatchTask;
+    private CancellationTokenSource? _activeCancellationSettlementTimeout;
     private int _disposed;
     private int _faulted;
 
@@ -85,12 +87,56 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
         return ExecuteCoreAsync(requestId, sessionGeneration, scriptPath, "File", cancellationToken);
     }
 
+    public async Task<BridgeExecutionReadinessSnapshot> GetExecutionReadinessAsync(
+        long sessionGeneration, CancellationToken cancellationToken)
+    {
+        await _requestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            var requestId = Guid.NewGuid().ToString("N");
+            await WriteMessageAsync(new BridgeMessage
+            {
+                Operation = "readiness",
+                RequestId = requestId,
+                ProcessId = _processId,
+                Generation = _bridgeGeneration,
+                HostInstanceId = _hostInstanceId,
+                RunspaceInstanceId = _runspaceInstanceId,
+                SessionGeneration = sessionGeneration,
+                ProtocolVersion = 1
+            }, cancellationToken).ConfigureAwait(false);
+
+            using var response = JsonDocument.Parse(await ReadBoundedLineAsync(_reader, cancellationToken).ConfigureAwait(false));
+            var root = response.RootElement;
+            if (root.GetProperty("Operation").GetString() != "readiness" ||
+                root.GetProperty("RequestId").GetString() != requestId)
+                throw new InvalidDataException("The PSES bridge returned a readiness snapshot for a different request.");
+            ValidateIdentity(root, sessionGeneration);
+            return new(
+                root.GetProperty("Status").GetString() == "Ready",
+                root.GetProperty("DebugServerGeneration").GetInt64(),
+                root.GetProperty("DebuggerContextActive").GetBoolean(),
+                root.GetProperty("DebugExecutionActive").GetBoolean(),
+                root.GetProperty("DebuggerStopped").GetBoolean(),
+                root.GetProperty("DebugServerActive").GetBoolean(),
+                root.GetProperty("ForegroundExecutionActive").GetBoolean());
+        }
+        catch
+        {
+            FaultConnection();
+            throw;
+        }
+        finally { _requestGate.Release(); }
+    }
+
     private async Task<BridgeExecutionResult> ExecuteCoreAsync(Guid requestId, long sessionGeneration,
         string script, string scope, CancellationToken cancellationToken)
     {
         if (requestId == Guid.Empty) throw new ArgumentException("A request identity is required.", nameof(requestId));
         ArgumentNullException.ThrowIfNull(script);
         await _requestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var settlementTimeout = new CancellationTokenSource();
         ActiveRequestIdentity? activeRequest = null;
         try
         {
@@ -102,6 +148,7 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
                 if (_activeRequest is not null)
                     throw new InvalidOperationException("A PSES bridge request identity is already active.");
                 _activeCancellationDispatchTask = null;
+                _activeCancellationSettlementTimeout = settlementTimeout;
                 Volatile.Write(ref _activeRequest, publishedRequest);
             }
             var request = new BridgeMessage
@@ -111,18 +158,30 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
                 Scope = scope, Script = script, SessionGeneration = sessionGeneration,
                 ProtocolVersion = 1
             };
-            await WriteMessageAsync(request, cancellationToken).ConfigureAwait(false);
+            // Once the request identity is published, cancellation is handled by the correlated
+            // cancel message below. Cancelling a partially flushed execute frame can fault the
+            // protocol stream before the provider has a chance to acknowledge cancellation.
+            await WriteMessageAsync(request, _lifetime.Token).ConfigureAwait(false);
+
+            var cancellationAcknowledged = false;
+            using var waitToken = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, settlementTimeout.Token);
             using var cancelRegistration = cancellationToken.Register(static state =>
             {
                 var tuple = ((PsesEditorExecutionBridgeClient Client, ActiveRequestIdentity Identity))state!;
-                _ = tuple.Client.StartCancellationDispatch(tuple.Identity);
+                tuple.Client.StartCancellationDispatch(tuple.Identity);
             }, (this, publishedRequest));
-
-            var cancellationAcknowledged = false;
-            using var waitToken = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             while (true)
             {
-                var line = await ReadBoundedLineAsync(_reader, waitToken.Token).ConfigureAwait(false);
+                string line;
+                try
+                {
+                    line = await ReadBoundedLineAsync(_reader, waitToken.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested && settlementTimeout.IsCancellationRequested && !_lifetime.IsCancellationRequested)
+                {
+                    throw new EditorBridgeSettlementException(
+                        "The PSES bridge did not confirm terminal request settlement within the bounded cancellation window.", ex);
+                }
                 using var response = JsonDocument.Parse(line);
                 var root = response.RootElement;
                 var operation = root.TryGetProperty("Operation", out var responseOperation) ? responseOperation.GetString() : null;
@@ -160,6 +219,7 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
                 {
                     Volatile.Write(ref _activeRequest, null);
                     _activeCancellationDispatchTask = null;
+                    _activeCancellationSettlementTimeout = null;
                 }
             }
             completedIdentity?.Settled.TrySetResult(true);
@@ -183,6 +243,8 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
         lock (_activeRequestSync)
         {
             if (!ReferenceEquals(_activeRequest, identity)) return Task.FromResult(false);
+            try { _activeCancellationSettlementTimeout?.CancelAfter(PostCancellationSettlementTimeout); }
+            catch (ObjectDisposedException) { }
             return _activeCancellationDispatchTask ??= SendCancelBestEffortAsync(identity, duringDispose: false);
         }
     }
@@ -324,3 +386,8 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
 
 internal enum BridgeExecutionStatus { Completed, Cancelled, Rejected, Failed }
 internal sealed record BridgeExecutionResult(BridgeExecutionStatus Status, bool CancellationAcknowledged, string? Error);
+internal sealed record BridgeExecutionReadinessSnapshot(bool IsReady, long DebugServerGeneration,
+    bool DebuggerContextActive, bool DebugExecutionActive, bool DebuggerStopped,
+    bool DebugServerActive, bool ForegroundExecutionActive);
+internal sealed class EditorBridgeSettlementException(string message, Exception innerException)
+    : IOException(message, innerException);

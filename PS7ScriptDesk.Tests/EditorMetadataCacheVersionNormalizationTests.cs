@@ -119,6 +119,43 @@ public sealed class EditorMetadataCacheVersionNormalizationTests
         Assert.NotEmpty(Directory.EnumerateDirectories(quarantineRoot));
     }
 
+    [Fact]
+    public void SnapshotAndManifestMustBelongToSameGeneration()
+    {
+        using var cache = CreateTemporaryCacheRoot();
+        const string runtimePath = @"C:\synthetic\pwsh.exe";
+        const string psHome = @"C:\synthetic";
+        EditorMetadataCacheStore.SaveSnapshot(runtimePath, CreateHealthySnapshot(), "7.7.0", "Core", "x64", psHome, "synthetic-fingerprint");
+        var directory = EditorMetadataCacheStore.GetCacheDirectory(runtimePath, "7.7", "Core", "x64", psHome);
+        var snapshotPath = Path.Combine(directory, "metadata-cache.bin");
+        using (var append = new FileStream(snapshotPath, FileMode.Append, FileAccess.Write, FileShare.None))
+            append.WriteByte(0x7f);
+
+        Assert.False(EditorMetadataCacheStore.TryLoadSnapshot(
+            runtimePath, "7.7", "Core", "x64", psHome,
+            out _, out _, out _, out _));
+    }
+
+    [Fact]
+    public void MalformedCollectionCountIsRejectedBeforeAllocation()
+    {
+        using var cache = CreateTemporaryCacheRoot();
+        const string runtimePath = @"C:\synthetic\pwsh.exe";
+        const string psHome = @"C:\synthetic";
+        EditorMetadataCacheStore.SaveSnapshot(runtimePath, CreateHealthySnapshot(), "7.7.0", "Core", "x64", psHome, "synthetic-fingerprint");
+        var directory = EditorMetadataCacheStore.GetCacheDirectory(runtimePath, "7.7", "Core", "x64", psHome);
+        using (var stream = File.Create(Path.Combine(directory, "metadata-cache.bin")))
+        using (var writer = new BinaryWriter(stream))
+        {
+            writer.Write(1);
+            writer.Write(int.MaxValue);
+        }
+
+        Assert.False(EditorMetadataCacheStore.TryLoadSnapshot(
+            runtimePath, "7.7", "Core", "x64", psHome,
+            out _, out _, out _, out _));
+    }
+
     private static string BuildIdentity(string version) => EditorMetadataCacheStore.BuildRuntimeCacheIdentity(
         @"C:\synthetic\pwsh.exe", version, "Core", "x64", @"C:\synthetic");
 

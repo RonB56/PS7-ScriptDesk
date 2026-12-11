@@ -2,7 +2,9 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using PS7ScriptDesk.Application.Diagnostics;
 using PS7ScriptDesk.Application.Interfaces;
+using PS7ScriptDesk.Application.Services;
 using PS7ScriptDesk.Domain.Models;
 using PS7ScriptDesk.PowerShell.Services;
 using PS7ScriptDesk.Shell.Debug;
@@ -12,6 +14,234 @@ namespace PS7ScriptDesk.Tests;
 [Collection(PsesOwnedSessionEnvironmentCollection.Name)]
 public sealed class AzPsesDapProductionIntegrationTests
 {
+    [Fact(Timeout = 150_000)]
+    public async Task SameFileBreakpoint_StopRunDebugAgainAndNaturalRun_PreservesAuthoritativeSession()
+    {
+        var runtime = FindRuntime() ?? throw new InvalidOperationException("An explicit production PowerShell runtime is required.");
+        var root = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT")
+            ?? throw new InvalidOperationException("The production PSES root is required.");
+        Assert.True(File.Exists(Path.Combine(root, "PowerShellEditorServices", "Start-EditorServices.ps1")));
+        var fixtureRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_FIXTURE_DIRECTORY")
+            ?? throw new InvalidOperationException("A task-local fixture directory is required.");
+        Assert.True(Path.IsPathFullyQualified(fixtureRoot));
+        var directory = Directory.CreateDirectory(Path.Combine(fixtureRoot, $"r8-same-file-{Guid.NewGuid():N}"));
+        var scriptPath = Path.Combine(directory.FullName, "r8-debug.ps1");
+        var script = "function Get-R8DebugValue {\n" +
+            "    param([int]$InputValue)\n" +
+            "    $result = $InputValue * 2\n" +
+            "    return $result\n" +
+            "}\n\n" +
+            "$testValue = 21\n" +
+            "Write-Host 'R8_DEBUG_START'\n" +
+            "$answer = Get-R8DebugValue -InputValue $testValue\n" +
+            "Write-Host \"R8_DEBUG_RESULT=$answer\"\n" +
+            "Write-Host 'R8_DEBUG_END'\n";
+        await File.WriteAllTextAsync(scriptPath, script);
+        var breakpointDefinition = new DebugBreakpointInfo(scriptPath, 3);
+        var output = new ConcurrentQueue<string>();
+        var completionEvents = new ConcurrentQueue<Guid>();
+        _ = EnableProductionDeveloperDiagnostics();
+        using var service = new PsesOwnedInteractiveSessionService();
+        var evidence = new List<object>();
+        try
+        {
+            service.SetRuntimeSessionIdentity(Guid.NewGuid(), generation: 1);
+            await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), directory.FullName)
+                .WaitAsync(TimeSpan.FromSeconds(45));
+            var processId = service.ProcessId ?? throw new InvalidOperationException("No authoritative PowerShell PID.");
+            var terminalGeneration = service.SessionGeneration;
+            var identityPath = Path.Combine(directory.FullName, "runtime-identity.json");
+            var identityScript =
+                "$assemblies = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -like 'Microsoft.PowerShell.EditorServices*' } | ForEach-Object { " +
+                "[pscustomobject]@{ Name = $_.GetName().Name; Version = $_.GetName().Version.ToString(); Location = $_.Location; SHA256 = (Get-FileHash -LiteralPath $_.Location -Algorithm SHA256).Hash } }); " +
+                "$identity = [pscustomobject]@{ PowerShellVersion = $PSVersionTable.PSVersion.ToString(); ExecutablePath = (Get-Process -Id $PID).Path; " +
+                "ProcessId = $PID; HostInstanceId = $Host.InstanceId.ToString(); RunspaceInstanceId = [runspace]::DefaultRunspace.InstanceId.ToString(); Assemblies = $assemblies }; " +
+                "$identity | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath " + QuoteForPowerShell(identityPath) +
+                "; Write-Output 'R8_IDENTITY_READY'";
+            var identityCommand = await service.ExecuteConsoleCommandAsync(identityScript, record => output.Enqueue(record.Text))
+                .WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(LiveConsoleCommandOutcome.Submitted, identityCommand.Outcome);
+            await WaitForAsync(() => File.Exists(identityPath) && TerminalContainsMarkerLine(output, "R8_IDENTITY_READY"),
+                TimeSpan.FromSeconds(15));
+            using (var identityDocument = JsonDocument.Parse(await File.ReadAllTextAsync(identityPath)))
+            {
+                var identity = identityDocument.RootElement;
+                Assert.Equal("7.7.1", identity.GetProperty("PowerShellVersion").GetString());
+                Assert.Equal(runtime.ExecutablePath, identity.GetProperty("ExecutablePath").GetString(), ignoreCase: true);
+                Assert.Equal(processId, identity.GetProperty("ProcessId").GetInt32());
+                Assert.NotEqual(Guid.Empty, Guid.Parse(identity.GetProperty("HostInstanceId").GetString()!));
+                Assert.NotEqual(Guid.Empty, Guid.Parse(identity.GetProperty("RunspaceInstanceId").GetString()!));
+                Assert.NotEmpty(identity.GetProperty("Assemblies").EnumerateArray());
+                evidence.Add(new { stage = "actual-runtime-identity", identity = identity.Clone() });
+            }
+            var gate = new EditorExecutionFeatureGate(true);
+            var adapter = new AuthoritativeSessionStructuredExecutionAdapter(service, gate);
+            var backend = new AuthoritativeSessionStructuredExecutionBackend(adapter);
+            var coordinator = new EditorExecutionCoordinator(new IEditorExecutionBackend[] { backend }, gate,
+                ExecutionBackendAvailability.Available, new PowerShellExecutionRequestClassifier());
+            coordinator.EventPublished += value =>
+            {
+                if (value.Kind == EditorExecutionEventKind.Completed) completionEvents.Enqueue(value.RequestId);
+            };
+
+            async Task RunSameFileAsync(string stage)
+            {
+                var request = new EditorExecutionRequest(Guid.NewGuid(), service.SessionGeneration,
+                    EditorExecutionMode.ScriptCall, "r8-debug.ps1", script, SavedScriptPath: scriptPath,
+                    IsSavedClean: true, WorkingDirectory: directory.FullName, ExecuteInCurrentScope: false);
+                var before = CountTerminalMarkerLines(output, "R8_DEBUG_END");
+                var outputCountBefore = output.Count;
+                var result = await coordinator.ExecuteAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+                await WaitForAsync(() => CountTerminalMarkerLines(output, "R8_DEBUG_END") > before, TimeSpan.FromSeconds(10));
+                var completionCount = completionEvents.Count(id => id == request.RequestId);
+                var unexpectedPromptCount = output.Skip(outputCountBefore)
+                    .Count(text => text.Contains("[DBG]", StringComparison.Ordinal));
+                evidence.Add(new { stage, result = result.Status.ToString(),
+                    completionCount, endCount = CountTerminalMarkerLines(output, "R8_DEBUG_END"),
+                    unexpectedPromptCount, processId = service.ProcessId, terminalGeneration = service.SessionGeneration });
+                Assert.Equal(EditorExecutionStatus.Completed, result.Status);
+                Assert.Equal(1, completionCount);
+                Assert.Equal(1, CountTerminalMarkerLines(output, "R8_DEBUG_END") - before);
+                Assert.True(TerminalContainsMarkerLine(output, "R8_DEBUG_RESULT=42"));
+                Assert.Equal(processId, service.ProcessId);
+                Assert.Equal(terminalGeneration, service.SessionGeneration);
+                Assert.Equal(0, unexpectedPromptCount);
+            }
+
+            async Task VerifyInventoryEmptyAsync(string stage)
+            {
+                var marker = $"R8_BP_COUNT_{stage}=";
+                var requestId = Guid.NewGuid();
+                var completion = new TaskCompletionSource<LiveConsoleCommandCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnCompleted(LiveConsoleCommandCompletion value)
+                {
+                    if (value.RequestId == requestId) completion.TrySetResult(value);
+                }
+                service.InteractiveCommandCompleted += OnCompleted;
+                try
+                {
+                    var command = await service.ExecuteConsoleCommandAsync(
+                        $"Write-Output ('{marker}' + @(Get-PSBreakpoint).Count)", record => output.Enqueue(record.Text), requestId)
+                        .WaitAsync(TimeSpan.FromSeconds(15));
+                    Assert.Equal(LiveConsoleCommandOutcome.Submitted, command.Outcome);
+                    await WaitForAsync(() => TerminalContainsMarkerLine(output, marker + "0"), TimeSpan.FromSeconds(10));
+                    await completion.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    evidence.Add(new { stage, breakpointInventory = 0, processId = service.ProcessId });
+                }
+                finally
+                {
+                    service.InteractiveCommandCompleted -= OnCompleted;
+                }
+            }
+
+            await RunSameFileAsync("before-debug-with-editor-definition");
+            using (var debugger = new PsesDapDebugSession(service))
+            {
+                await debugger.StartAsync(runtime, scriptPath, new[] { breakpointDefinition });
+                await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused, TimeSpan.FromSeconds(30));
+                Assert.Equal(DebuggerPauseReason.Breakpoint, debugger.CurrentPauseReason);
+                var endBeforeStop = CountTerminalMarkerLines(output, "R8_DEBUG_END");
+                Assert.True(await debugger.StopAsync().WaitAsync(TimeSpan.FromSeconds(20)));
+                Assert.Equal(endBeforeStop, CountTerminalMarkerLines(output, "R8_DEBUG_END"));
+                Assert.Equal(DebuggerLifecycleObservation.Terminated, service.GetDebuggerOwnershipSnapshot().State);
+            }
+            await VerifyInventoryEmptyAsync("after-stop");
+            await RunSameFileAsync("after-stop");
+
+            using (var debugger = new PsesDapDebugSession(service))
+            {
+                var recorder = new EventRecorder(debugger).Attach();
+                await debugger.StartAsync(runtime, scriptPath, new[] { breakpointDefinition });
+                await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused, TimeSpan.FromSeconds(30));
+                Assert.Equal(DebuggerPauseReason.Breakpoint, debugger.CurrentPauseReason);
+                await debugger.ContinueAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await recorder.WaitForSessionEndedAsync();
+                Assert.True(await debugger.StopAsync().WaitAsync(TimeSpan.FromSeconds(20)));
+            }
+            await VerifyInventoryEmptyAsync("after-natural-completion");
+            await RunSameFileAsync("after-natural-completion");
+            Assert.Equal(processId, service.ProcessId);
+            Assert.True(await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+        }
+        finally
+        {
+            var evidencePath = ResolveProductionEvidencePath(nameof(SameFileBreakpoint_StopRunDebugAgainAndNaturalRun_PreservesAuthoritativeSession));
+            if (!string.IsNullOrWhiteSpace(evidencePath))
+                File.WriteAllText(evidencePath, JsonSerializer.Serialize(new
+                {
+                    test = nameof(SameFileBreakpoint_StopRunDebugAgainAndNaturalRun_PreservesAuthoritativeSession),
+                    runtimePath = runtime.ExecutablePath, stages = evidence, processIdAfter = service.ProcessId,
+                    terminalGenerationAfter = service.SessionGeneration
+                }, new JsonSerializerOptions { WriteIndented = true }));
+            try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
+            try { directory.Delete(recursive: true); } catch { }
+        }
+    }
+
+    [Fact(Timeout = 90_000)]
+    public async Task IdleShutdown_AdmitsExitAndStopsOwnedProcessWithoutFallback()
+    {
+        var runtime = FindRuntime() ?? throw new InvalidOperationException("An explicit production PowerShell runtime is required.");
+        var root = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT")
+            ?? throw new InvalidOperationException("The production PSES root is required.");
+        Assert.True(File.Exists(Path.Combine(root, "PowerShellEditorServices", "Start-EditorServices.ps1")));
+        var fixtureRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_FIXTURE_DIRECTORY")
+            ?? throw new InvalidOperationException("A task-local fixture directory is required.");
+        var directory = Directory.CreateDirectory(Path.Combine(fixtureRoot, $"r8-idle-shutdown-{Guid.NewGuid():N}"));
+        var diagnosticDirectory = EnableProductionDeveloperDiagnostics();
+        var diagnosticLog = Path.Combine(diagnosticDirectory!, "developer-diagnostics-readable.log");
+        var priorLineCount = File.Exists(diagnosticLog) ? File.ReadAllLines(diagnosticLog).Length : 0;
+        var output = new ConcurrentQueue<string>();
+        using var service = new PsesOwnedInteractiveSessionService();
+        int? processId = null;
+        bool? shutdownResult = null;
+        string[] shutdownLines = [];
+        try
+        {
+            service.SetRuntimeSessionIdentity(Guid.NewGuid(), generation: 1);
+            await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), directory.FullName)
+                .WaitAsync(TimeSpan.FromSeconds(45));
+            processId = service.ProcessId ?? throw new InvalidOperationException("No authoritative PowerShell PID.");
+            using var ownedProcess = Process.GetProcessById(processId.Value);
+            await WaitForAsync(() => service.IsInputWritable, TimeSpan.FromSeconds(10));
+            shutdownResult = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            await ownedProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitForAsync(() => File.Exists(diagnosticLog) &&
+                ReadSharedText(diagnosticLog).Contains("Graceful owned-process wait completed.", StringComparison.Ordinal),
+                TimeSpan.FromSeconds(5));
+            shutdownLines = ReadSharedText(diagnosticLog).Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries)
+                .Skip(priorLineCount).ToArray();
+            Assert.True(shutdownResult.Value);
+            Assert.Equal(PsesShutdownDisposition.Graceful, service.LastShutdownDisposition);
+            Assert.True(ownedProcess.HasExited);
+            Assert.False(service.IsSessionRunning);
+            Assert.Contains(shutdownLines, line => line.Contains("Authoritative LSP shutdown initiated for the current owned session.", StringComparison.Ordinal));
+            Assert.DoesNotContain(shutdownLines, line => line.Contains("EXIT_COMMAND_WRITE_", StringComparison.Ordinal));
+            Assert.Contains(shutdownLines, line => line.Contains("Admitting the generation-bound synthetic keypress required to release PSES ReadKey during graceful shutdown.", StringComparison.Ordinal));
+            Assert.Contains(shutdownLines, line => line.Contains("Authoritative LSP shutdown and exit messages were flushed.", StringComparison.Ordinal));
+            Assert.Contains(shutdownLines, line => line.Contains("LspExitSignalObserved", StringComparison.Ordinal));
+            Assert.Contains(shutdownLines, line => line.Contains("Generation-bound outer PowerShell exit command was flushed after LSP shutdown.", StringComparison.Ordinal));
+            Assert.Contains(shutdownLines, line => line.Contains("\"shutdownDisposition\": \"Graceful\"", StringComparison.Ordinal));
+            Assert.Contains(shutdownLines, line => line.Contains("Graceful owned-process wait completed.", StringComparison.Ordinal));
+            Assert.DoesNotContain(shutdownLines, line => line.Contains("fallback termination", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            var evidencePath = ResolveProductionEvidencePath(nameof(IdleShutdown_AdmitsExitAndStopsOwnedProcessWithoutFallback));
+            if (!string.IsNullOrWhiteSpace(evidencePath))
+                File.WriteAllText(evidencePath, JsonSerializer.Serialize(new
+                {
+                    test = nameof(IdleShutdown_AdmitsExitAndStopsOwnedProcessWithoutFallback),
+                    runtimePath = runtime.ExecutablePath, processId, shutdownResult,
+                    shutdownMessages = shutdownLines.Where(line => line.Contains("SHUTDOWN", StringComparison.OrdinalIgnoreCase) ||
+                        line.Contains("EXIT_COMMAND", StringComparison.Ordinal) || line.Contains("synthetic keypress", StringComparison.OrdinalIgnoreCase) ||
+                        line.Contains("Graceful owned-process", StringComparison.Ordinal)).ToArray()
+                }, new JsonSerializerOptions { WriteIndented = true }));
+            try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
+            try { directory.Delete(recursive: true); } catch { }
+        }
+    }
+
     [Fact(Timeout = 90_000)]
     public async Task DebugStop_RecoversPromptAndPreservesAuthoritativeSession()
     {
@@ -30,6 +260,11 @@ public sealed class AzPsesDapProductionIntegrationTests
         var stopAcknowledged = false;
         var promptRecovered = false;
         var followupExecuted = false;
+        var runtimeIdentityValid = false;
+        bool? shutdownResult = null;
+        string? shutdownException = null;
+        bool? fallbackShutdownResult = null;
+        string? fallbackShutdownException = null;
         var promptObservationCount = 0;
         var output = new ConcurrentQueue<string>();
         var stateToken = Guid.NewGuid().ToString("N");
@@ -38,12 +273,19 @@ public sealed class AzPsesDapProductionIntegrationTests
         var followupPath = Path.Combine(directory.FullName, "followup-state.txt");
         var scriptPath = Path.Combine(directory.FullName, "debug-stop.ps1");
 
+        var diagnosticsSessionDirectory = EnableProductionDeveloperDiagnostics();
         using var service = new PsesOwnedInteractiveSessionService();
         service.PromptReadyObserved += (_, _) => Interlocked.Increment(ref promptObservationCount);
         try
         {
+            service.SetRuntimeSessionIdentity(Guid.NewGuid(), generation: 1);
             await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), directory.FullName)
                 .WaitAsync(TimeSpan.FromSeconds(45));
+            var initialOwnership = service.GetDebuggerOwnershipSnapshot();
+            Assert.True(initialOwnership.IsValid, "The direct production fixture must establish authoritative runtime identity before starting PSES.");
+            Assert.NotEqual(Guid.Empty, initialOwnership.RuntimeSessionId);
+            Assert.Equal(1L, initialOwnership.RuntimeGeneration);
+            runtimeIdentityValid = initialOwnership.IsValid && initialOwnership.RuntimeSessionId != Guid.Empty && initialOwnership.RuntimeGeneration == 1;
             processIdBefore = service.ProcessId ?? throw new InvalidOperationException("The authoritative PSES process ID was not available.");
             generationBefore = service.SessionGeneration;
             await File.WriteAllLinesAsync(scriptPath, new[]
@@ -90,11 +332,20 @@ public sealed class AzPsesDapProductionIntegrationTests
             await WaitForAsync(() => File.Exists(followupPath), TimeSpan.FromSeconds(10));
             Assert.Equal(stateToken, (await File.ReadAllTextAsync(followupPath)).Trim());
             followupExecuted = true;
+
+            try { shutdownResult = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
+            catch (Exception ex) { shutdownException = ex.GetType().Name; throw; }
+            Assert.True(shutdownResult.Value, "The authoritative PSES session must report successful shutdown.");
+            Assert.False(service.IsSessionRunning, "The authoritative PSES process must exit after shutdown.");
         }
         finally
         {
-            try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
-            var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_EVIDENCE_PATH");
+            if (shutdownResult != true)
+            {
+                try { fallbackShutdownResult = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (Exception ex) { fallbackShutdownException = ex.GetType().Name; }
+            }
+            var evidencePath = ResolveProductionEvidencePath(nameof(DebugStop_RecoversPromptAndPreservesAuthoritativeSession));
             if (!string.IsNullOrWhiteSpace(evidencePath))
             {
                 File.WriteAllText(evidencePath, JsonSerializer.Serialize(new
@@ -104,13 +355,19 @@ public sealed class AzPsesDapProductionIntegrationTests
                     stopAcknowledged,
                     promptRecovered,
                     followupExecuted,
+                    runtimeIdentityValid,
                     processIdBefore,
                     processIdAfter = service.ProcessId,
                     generationBefore,
                     generationAfter = service.SessionGeneration,
                     continuationExecuted = File.Exists(continuationPath),
                     stateToken,
-                    shutdownObserved = !service.IsSessionRunning
+                    shutdownResult,
+                    shutdownException,
+                    fallbackShutdownResult,
+                    fallbackShutdownException,
+                    diagnosticsSessionDirectory,
+                    shutdownObserved = shutdownResult == true && !service.IsSessionRunning
                 }, new JsonSerializerOptions { WriteIndented = true }));
             }
             try { directory.Delete(recursive: true); } catch { }
@@ -130,10 +387,14 @@ public sealed class AzPsesDapProductionIntegrationTests
             throw new InvalidOperationException("AZ production integration requires a repository-local PS7SCRIPTDESK_AZ_FIXTURE_DIRECTORY.");
         Directory.CreateDirectory(fixtureRoot);
         var directory = Directory.CreateDirectory(Path.Combine(fixtureRoot, $"run-{Guid.NewGuid():N}"));
-        var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_EVIDENCE_PATH");
+            var evidencePath = ResolveProductionEvidencePath(nameof(AuthoritativePsesSession_PreservesMigratedDebuggerBehaviorAcrossDap));
         var output = new ConcurrentQueue<string>();
         var failures = new ConcurrentQueue<string>();
         var completedScenarios = new ConcurrentQueue<string>();
+        var debuggerCycleResults = new ConcurrentQueue<object>();
+        var debuggerOutcomeResults = new ConcurrentQueue<object>();
+        var editorRouteResults = new ConcurrentQueue<object>();
+        EditorExecutionCoordinator? editorCoordinator = null;
         var processId = 0;
         var sessionGeneration = 0;
         var debugServicePipePublished = false;
@@ -145,6 +406,17 @@ public sealed class AzPsesDapProductionIntegrationTests
         var secondDebuggerSessionId = Guid.Empty;
         var exceptionDebuggerSessionId = Guid.Empty;
         var shutdownObserved = false;
+        bool? shutdownResult = null;
+        string? shutdownException = null;
+        bool? fallbackShutdownResult = null;
+        string? fallbackShutdownException = null;
+        var persistentSessionStateVerified = false;
+        var ctrlCCancelled = false;
+        var postCtrlCExecutionVerified = false;
+        var coordinatedConsoleCommandCancelled = false;
+        var coordinatedConsoleFollowupVerified = false;
+        var structuredEditorExecutionCancelled = false;
+        var structuredEditorFollowupVerified = false;
         var firstSessionCompletionObserved = false;
         var firstSessionTeardownObserved = false;
         var hostReadyAfterFirstSession = false;
@@ -157,15 +429,40 @@ public sealed class AzPsesDapProductionIntegrationTests
         var terminalPromptObservationCount = 0;
         var promptObservationsBeforeCompletion = 0;
 
+        var diagnosticsSessionDirectory = EnableProductionDeveloperDiagnostics();
         using var service = new PsesOwnedInteractiveSessionService();
         try
         {
+            // The production coordinator assigns this identity before starting its
+            // authoritative console service. This fixture starts the service directly,
+            // so supply the same runtime identity contract explicitly.
+            service.SetRuntimeSessionIdentity(Guid.NewGuid(), generation: 1);
             await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), directory.FullName).WaitAsync(TimeSpan.FromSeconds(45));
             Assert.True(service.IsSessionRunning);
             Assert.NotNull(service.ProcessId);
+            var initialRuntimeOwnership = service.GetDebuggerOwnershipSnapshot();
+            Assert.True(initialRuntimeOwnership.IsValid, "The production fixture must expose a valid runtime identity after initialization.");
+            Assert.NotEqual(Guid.Empty, initialRuntimeOwnership.RuntimeSessionId);
+            Assert.Equal(1L, initialRuntimeOwnership.RuntimeGeneration);
+            Assert.Equal(service.SessionGeneration, initialRuntimeOwnership.TerminalGeneration);
+            Assert.Equal(service.ProcessId, initialRuntimeOwnership.ProcessId);
+            var editorFeatureGate = new EditorExecutionFeatureGate(true);
+            var editorAdapter = new AuthoritativeSessionStructuredExecutionAdapter(service, editorFeatureGate);
+            var editorBackend = new AuthoritativeSessionStructuredExecutionBackend(editorAdapter);
+            editorCoordinator = new EditorExecutionCoordinator(
+                new IEditorExecutionBackend[] { editorBackend },
+                editorFeatureGate,
+                ExecutionBackendAvailability.Available,
+                new PowerShellExecutionRequestClassifier());
             processId = service.ProcessId!.Value;
             sessionGeneration = service.SessionGeneration;
             debugServicePipePublished = !string.IsNullOrWhiteSpace(service.DebugServicePipeName);
+            var escapedFixturePath = directory.FullName.Replace("'", "''", StringComparison.Ordinal);
+            await service.WriteRawInputAsync(
+                "$global:AzScriptDeskState = 'persisted'; function global:Get-AzScriptDeskState { $global:AzScriptDeskState }; " +
+                $"Set-Location -LiteralPath '{escapedFixturePath}'; Write-Output 'AZ_PERSISTENT_STATE_READY'\r")
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitForAsync(() => TerminalContainsMarkerLine(output, "AZ_PERSISTENT_STATE_READY"), TimeSpan.FromSeconds(15));
             service.PromptReadyObserved += (generation, _) =>
             {
                 if (generation == sessionGeneration) Interlocked.Increment(ref terminalPromptObservationCount);
@@ -182,25 +479,191 @@ public sealed class AzPsesDapProductionIntegrationTests
                 unreachedScenarios.Enqueue("handled/unhandled exception classification and explicit Stop were not run because the production endpoint did not establish eligibility for another DAP session after MainWindow teardown");
             }
 
-            var shutdownSucceeded = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20));
-            shutdownObserved = shutdownSucceeded && !service.IsSessionRunning;
+            var persistentCheck = $"Write-Output ('AZ_PERSISTENT_STATE|' + $global:AzScriptDeskState + '|' + (Get-AzScriptDeskState) + '|' + $PID)\r";
+            await service.WriteRawInputAsync(persistentCheck).WaitAsync(TimeSpan.FromSeconds(10));
+            var persistentMarker = $"AZ_PERSISTENT_STATE|persisted|persisted|{processId}";
+            await WaitForAsync(() => output.Any(value => value.Contains(persistentMarker, StringComparison.OrdinalIgnoreCase)), TimeSpan.FromSeconds(15));
+            persistentSessionStateVerified = output.Any(value => value.Contains(persistentMarker, StringComparison.OrdinalIgnoreCase)) &&
+                string.Equals(service.CurrentWorkingDirectory, directory.FullName, StringComparison.OrdinalIgnoreCase) &&
+                service.ProcessId == processId && service.SessionGeneration == sessionGeneration;
+            Check(persistentSessionStateVerified,
+                "persistent PowerShell variable, function, working directory and process identity survive all debugger cycles");
+
+            var rawInterruptMarker = "AZ_RAW_INTERRUPT_STARTED_" + Guid.NewGuid().ToString("N");
+            var promptBeforeRawInterrupt = Volatile.Read(ref terminalPromptObservationCount);
+            await service.WriteRawInputAsync($"Write-Output '{rawInterruptMarker}'; Start-Sleep -Seconds 30\r").WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitForAsync(() => TerminalContainsMarkerLine(output, rawInterruptMarker), TimeSpan.FromSeconds(15));
+            Check(Volatile.Read(ref terminalPromptObservationCount) == promptBeforeRawInterrupt,
+                "raw terminal marker is observed before prompt recovery, while the sleep remains active");
+            await service.WriteRawInputAsync("\u0003").WaitAsync(TimeSpan.FromSeconds(10));
+            ctrlCCancelled = await TryWaitForAsync(
+                () => Volatile.Read(ref terminalPromptObservationCount) > promptBeforeRawInterrupt,
+                TimeSpan.FromSeconds(20));
+            Check(ctrlCCancelled, "Ctrl+C cancellation returns to a post-interrupt prompt");
+            await service.WriteRawInputAsync("Write-Output 'AZ_AFTER_INTERRUPT'\r").WaitAsync(TimeSpan.FromSeconds(10));
+            postCtrlCExecutionVerified = await TryWaitForAsync(
+                () => TerminalContainsMarkerLine(output, "AZ_AFTER_INTERRUPT"), TimeSpan.FromSeconds(15));
+            Check(postCtrlCExecutionVerified, "the authoritative interactive session accepts a command after Ctrl+C");
+            await TryVerifyEditorExecutionRoutesAsync("after-raw-terminal-ctrlc");
+
+            try
+            {
+                var coordinatedMarker = "AZ_COORDINATED_INTERRUPT_STARTED_" + Guid.NewGuid().ToString("N");
+                var coordinatedRequestId = Guid.NewGuid();
+                var coordinatedCompletion = new TaskCompletionSource<LiveConsoleCommandCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnCoordinatedCompleted(LiveConsoleCommandCompletion value)
+                {
+                    if (value.RequestId == coordinatedRequestId) coordinatedCompletion.TrySetResult(value);
+                }
+                service.InteractiveCommandCompleted += OnCoordinatedCompleted;
+                try
+                {
+                    var coordinatedSubmission = await service.ExecuteConsoleCommandAsync(
+                        $"Write-Output '{coordinatedMarker}'; Start-Sleep -Seconds 30",
+                        record => output.Enqueue(record.Text), coordinatedRequestId).WaitAsync(TimeSpan.FromSeconds(10));
+                    Check(coordinatedSubmission.Outcome == LiveConsoleCommandOutcome.Submitted,
+                        "coordinated console command admission returns Submitted before prompt completion");
+                    await WaitForAsync(() => TerminalContainsMarkerLine(output, coordinatedMarker) && service.IsCommandInProgress,
+                        TimeSpan.FromSeconds(15));
+                    var coordinatedInterruptResult = await service.StopConsoleAsync(record => output.Enqueue(record.Text))
+                        .WaitAsync(TimeSpan.FromSeconds(20));
+                    var coordinatedCommandResult = await coordinatedCompletion.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                    coordinatedConsoleCommandCancelled = coordinatedInterruptResult &&
+                        coordinatedCommandResult.Outcome == LiveConsoleCommandOutcome.Interrupted;
+                    Check(coordinatedConsoleCommandCancelled,
+                        "coordinated console-command interruption settles the reserved command as interrupted");
+                }
+                finally
+                {
+                    service.InteractiveCommandCompleted -= OnCoordinatedCompleted;
+                }
+
+                var coordinatedFollowupMarker = "AZ_AFTER_COORDINATED_INTERRUPT_" + Guid.NewGuid().ToString("N");
+                var coordinatedFollowupId = Guid.NewGuid();
+                var coordinatedFollowupCompletion = new TaskCompletionSource<LiveConsoleCommandCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnCoordinatedFollowupCompleted(LiveConsoleCommandCompletion value)
+                {
+                    if (value.RequestId == coordinatedFollowupId) coordinatedFollowupCompletion.TrySetResult(value);
+                }
+                service.InteractiveCommandCompleted += OnCoordinatedFollowupCompleted;
+                try
+                {
+                    var coordinatedFollowup = await service.ExecuteConsoleCommandAsync(
+                        $"Write-Output '{coordinatedFollowupMarker}'", record => output.Enqueue(record.Text), coordinatedFollowupId)
+                        .WaitAsync(TimeSpan.FromSeconds(20));
+                    Check(coordinatedFollowup.Outcome == LiveConsoleCommandOutcome.Submitted,
+                        "coordinated console follow-up admission returns Submitted");
+                    var completion = await coordinatedFollowupCompletion.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                    coordinatedConsoleFollowupVerified = completion.Outcome == LiveConsoleCommandOutcome.PromptObserved &&
+                        await TryWaitForAsync(() => TerminalContainsMarkerLine(output, coordinatedFollowupMarker), TimeSpan.FromSeconds(15));
+                    Check(coordinatedConsoleFollowupVerified, "a coordinated console command succeeds after coordinated interruption");
+                }
+                finally
+                {
+                    service.InteractiveCommandCompleted -= OnCoordinatedFollowupCompleted;
+                }
+                await TryVerifyEditorExecutionRoutesAsync("after-coordinated-console-interrupt");
+            }
+            catch (Exception ex)
+            {
+                Check(false, $"coordinated console interruption scenario completed: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            try
+            {
+            var structuredRequestId = Guid.NewGuid();
+            var structuredStartMarker = "AZ_STRUCTURED_INTERRUPT_STARTED_" + Guid.NewGuid().ToString("N");
+            var structuredSentinel = Path.Combine(directory.FullName, "structured-interrupt-continued.txt");
+            var structuredPromptReady = new TaskCompletionSource<StructuredPromptReadyObservation>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnStructuredPromptReady(StructuredPromptReadyObservation observation)
+            {
+                if (observation.RequestId == structuredRequestId)
+                    structuredPromptReady.TrySetResult(observation);
+            }
+            service.StructuredPromptReadyObserved += OnStructuredPromptReady;
+            try
+            {
+                using var structuredCancellation = new CancellationTokenSource();
+                var structuredScript = $"Write-Output '{structuredStartMarker}'; Start-Sleep -Seconds 30; [IO.File]::WriteAllText('{structuredSentinel.Replace("'", "''", StringComparison.Ordinal)}', 'continued')";
+                var structuredExecution = service.ExecuteStructuredScriptAsync(
+                    structuredRequestId, service.SessionGeneration, "R7 structured interrupt fixture", structuredScript,
+                    executeInCurrentScope: false, record => output.Enqueue(record.Text), structuredCancellation.Token);
+                await WaitForAsync(() => output.Any(text => text.Contains(structuredStartMarker, StringComparison.Ordinal)), TimeSpan.FromSeconds(15));
+                var structuredOwnership = service.GetDebuggerOwnershipSnapshot();
+                var structuredInterruptSent = await service.InterruptStructuredExecutionAsync(
+                    structuredRequestId,
+                    structuredOwnership.RuntimeSessionId,
+                    structuredOwnership.RuntimeGeneration ?? throw new InvalidOperationException("Runtime generation was unavailable during structured interruption."),
+                    service.SessionGeneration,
+                    service.ProcessId ?? throw new InvalidOperationException("Process identity was unavailable during structured interruption."),
+                    structuredCancellation.Cancel).WaitAsync(TimeSpan.FromSeconds(10));
+                var structuredResult = await structuredExecution.WaitAsync(TimeSpan.FromSeconds(30));
+                var structuredPrompt = await structuredPromptReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                structuredEditorExecutionCancelled = structuredInterruptSent &&
+                    structuredResult.Status == EditorExecutionStatus.Cancelled && structuredResult.CompletionObserved &&
+                    structuredPrompt.ProcessId == processId && structuredPrompt.TerminalGeneration == service.SessionGeneration &&
+                    !File.Exists(structuredSentinel);
+                Check(structuredEditorExecutionCancelled,
+                    "structured editor execution cancellation settles at the prompt without running the continuation sentinel");
+            }
+            finally
+            {
+                service.StructuredPromptReadyObserved -= OnStructuredPromptReady;
+            }
+            var structuredFollowupMarker = "AZ_AFTER_STRUCTURED_INTERRUPT_" + Guid.NewGuid().ToString("N");
+            var structuredFollowup = await service.ExecuteStructuredScriptAsync(
+                Guid.NewGuid(), service.SessionGeneration, "R7 structured interrupt follow-up",
+                $"Write-Output '{structuredFollowupMarker}'", executeInCurrentScope: false,
+                record => output.Enqueue(record.Text)).WaitAsync(TimeSpan.FromSeconds(30));
+            structuredEditorFollowupVerified = structuredFollowup.Status == EditorExecutionStatus.Completed &&
+                structuredFollowup.CompletionObserved;
+            await WaitForAsync(() => output.Any(text => text.Contains(structuredFollowupMarker, StringComparison.Ordinal)), TimeSpan.FromSeconds(15));
+            Check(structuredEditorFollowupVerified,
+                "structured editor execution succeeds after structured cancellation");
+            await TryVerifyEditorExecutionRoutesAsync("after-structured-editor-cancel");
+            }
+            catch (Exception ex)
+            {
+                Check(false, $"structured editor cancellation scenario completed: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            try { shutdownResult = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20)); }
+            catch (Exception ex) { shutdownException = ex.GetType().Name; throw; }
+            shutdownObserved = shutdownResult == true && !service.IsSessionRunning;
             Check(shutdownObserved, "authoritative PSES process shuts down cleanly after the bounded integration scenario");
             Assert.True(failures.IsEmpty, "Production DAP replacement contract failures:\n" + string.Join("\n", failures));
-            Assert.Equal(laterSessionAllowed ? 4 : secondSessionStarted ? 2 : 1, completedScenarios.Count);
+            Assert.Equal(4, completedScenarios.Count);
+            Assert.Equal(5, debuggerCycleResults.Count);
+            Assert.Equal(2, debuggerOutcomeResults.Count);
+            Assert.Equal(18, editorRouteResults.Count);
         }
         finally
         {
             if (!shutdownObserved)
             {
-                try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20)); } catch { }
+                try { fallbackShutdownResult = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20)); }
+                catch (Exception ex) { fallbackShutdownException = ex.GetType().Name; }
             }
+            editorCoordinator?.Dispose();
             if (!string.IsNullOrWhiteSpace(evidencePath))
             {
                 File.WriteAllText(evidencePath, JsonSerializer.Serialize(new
                 {
                     test = nameof(AuthoritativePsesSession_PreservesMigratedDebuggerBehaviorAcrossDap),
-                    passed = failures.IsEmpty && completedScenarios.Count == (laterSessionAllowed ? 4 : secondSessionStarted ? 2 : 1),
+                    passed = failures.IsEmpty && completedScenarios.Count == 4 && debuggerCycleResults.Count == 5 && debuggerOutcomeResults.Count == 2 && editorRouteResults.Count == 18 &&
+                        ctrlCCancelled && postCtrlCExecutionVerified && coordinatedConsoleCommandCancelled &&
+                        coordinatedConsoleFollowupVerified && structuredEditorExecutionCancelled &&
+                        structuredEditorFollowupVerified && shutdownObserved,
+                    resultStatus = failures.IsEmpty && completedScenarios.Count == 4 && debuggerCycleResults.Count == 5 && debuggerOutcomeResults.Count == 2 && editorRouteResults.Count == 18 &&
+                        ctrlCCancelled && postCtrlCExecutionVerified && coordinatedConsoleCommandCancelled &&
+                        coordinatedConsoleFollowupVerified && structuredEditorExecutionCancelled &&
+                        structuredEditorFollowupVerified && shutdownObserved
+                            ? "PASS"
+                            : failures.IsEmpty ? "NOT RUN" : "FAIL",
                     scenariosCompleted = completedScenarios.ToArray(),
+                    debuggerCycles = debuggerCycleResults.ToArray(),
+                    debuggerOutcomes = debuggerOutcomeResults.ToArray(),
+                    productionEditorRoutes = editorRouteResults.ToArray(),
                     contractFailures = failures.ToArray(),
                     psesRoot = root,
                     powershellVersion = runtime.VersionText,
@@ -225,9 +688,24 @@ public sealed class AzPsesDapProductionIntegrationTests
                     promptObservationsBeforeCompletion,
                     fixtureEvidence = fixtureEvidence.ToArray(),
                     unreachedScenarios = unreachedScenarios.ToArray(),
+                    editorRunFile = editorRouteResults.Count >= 12 ? "Production EditorExecutionCoordinator Run File route executed after debugger completion, exception, Stop, raw Ctrl+C, coordinated console interruption, and structured cancellation." : "NOT RUN",
+                    editorRunSelection = editorRouteResults.Count >= 18 ? "Production EditorExecutionCoordinator Run Selection route executed after debugger completion, exception, Stop, raw Ctrl+C, coordinated console interruption, and structured cancellation." : "NOT RUN",
+                    coordinatedClearConsole = "NOT RUN: this PSES/DAP service harness cannot invoke MainWindowViewModel coordinated Clear Console; see OWNER_UAT.md.",
                     postDebugHostOutputObserved = TerminalContainsMarkerLine(output, "AZ_POST_DEBUG|HOST_CONTINUITY"),
                     processRunningAfterShutdown = service.IsSessionRunning,
-                    shutdownObserved
+                    persistentSessionStateVerified,
+                    ctrlCCancelled,
+                    postCtrlCExecutionVerified,
+                    coordinatedConsoleCommandCancelled,
+                    coordinatedConsoleFollowupVerified,
+                    structuredEditorExecutionCancelled,
+                    structuredEditorFollowupVerified,
+                    shutdownObserved,
+                    shutdownResult,
+                    shutdownException,
+                    fallbackShutdownResult,
+                    fallbackShutdownException,
+                    diagnosticsSessionDirectory
                 }, new JsonSerializerOptions { WriteIndented = true }));
             }
             try { directory.Delete(recursive: true); } catch { }
@@ -339,7 +817,11 @@ public sealed class AzPsesDapProductionIntegrationTests
                 Check(staleInspection.Availability == DebuggerVariableAvailability.Stale,
                     "inspection identity from an earlier pause is rejected as stale");
             }
-            Check(recorder.Locations.Any(location => location.LineNumber == 6 && Path.GetFullPath(location.ScriptPath ?? string.Empty).Equals(Path.GetFullPath(script), StringComparison.OrdinalIgnoreCase)),
+            var stepOutSourceLocationObserved = await TryWaitForAsync(() => recorder.TypedEvents.Any(value =>
+                value.Category == DebuggerEventCategory.Step && value.IsNavigable && value.LineNumber == 6 &&
+                Path.GetFullPath(value.FilePath ?? string.Empty).Equals(Path.GetFullPath(script), StringComparison.OrdinalIgnoreCase)),
+                TimeSpan.FromSeconds(10));
+            Check(stepOutSourceLocationObserved,
                 "Step Out publishes the caller's source location");
 
             var callerPauseGeneration = debugger.PauseGeneration;
@@ -369,14 +851,33 @@ public sealed class AzPsesDapProductionIntegrationTests
             debugger.Dispose();
             firstSessionTeardownObserved = firstTeardown;
             Check(firstSessionTeardownObserved, "first DAP session follows production disconnect and disposal teardown");
+            var firstOwnershipAfterSettlement = firstEndpoint?.GetDebuggerOwnershipSnapshot();
+            Check(firstOwnershipAfterSettlement is { IsValid: true, State: DebuggerLifecycleObservation.Terminated },
+                "first natural-completion debugger cycle settles authoritative ownership");
+            debuggerCycleResults.Enqueue(new
+            {
+                cycle = 1,
+                completion = "natural",
+                debuggerSessionId = debugger.SessionId,
+                stopSucceeded = firstTeardown,
+                ownership = firstOwnershipAfterSettlement?.State.ToString(),
+                ownershipValid = firstOwnershipAfterSettlement?.IsValid,
+                processId = service.ProcessId,
+                sessionGeneration = service.SessionGeneration
+            });
 
-            await WaitForAsync(() => Volatile.Read(ref terminalPromptObservationCount) > promptObservationsBeforeCompletion && service.IsInputWritable,
-                TimeSpan.FromSeconds(15));
             hostReadyAfterFirstSession = Volatile.Read(ref terminalPromptObservationCount) > promptObservationsBeforeCompletion && service.IsInputWritable;
             Check(hostReadyAfterFirstSession, "authoritative interactive host reports writable readiness after first teardown");
-            await service.WriteRawInputAsync("Write-Output 'AZ_POST_DEBUG_FIRST|HOST_READY'\r").WaitAsync(TimeSpan.FromSeconds(10));
-            await WaitForAsync(() => TerminalContainsMarkerLine(output, "AZ_POST_DEBUG_FIRST|HOST_READY"), TimeSpan.FromSeconds(15));
-            postFirstSessionCommandObserved = TerminalContainsMarkerLine(output, "AZ_POST_DEBUG_FIRST|HOST_READY");
+            try
+            {
+                await service.WriteRawInputAsync("Write-Output 'AZ_POST_DEBUG_FIRST|HOST_READY'\r").WaitAsync(TimeSpan.FromSeconds(10));
+                await WaitForAsync(() => TerminalContainsMarkerLine(output, "AZ_POST_DEBUG_FIRST|HOST_READY"), TimeSpan.FromSeconds(15));
+                postFirstSessionCommandObserved = TerminalContainsMarkerLine(output, "AZ_POST_DEBUG_FIRST|HOST_READY");
+            }
+            catch (Exception ex)
+            {
+                failures.Enqueue($"post-debug interactive command could not be observed: {ex.GetType().Name}");
+            }
             Check(postFirstSessionCommandObserved, "interactive command succeeds through the authoritative terminal after first teardown");
 
             var nextEndpoint = service as IAuthoritativePsesDebugEndpoint;
@@ -405,9 +906,21 @@ public sealed class AzPsesDapProductionIntegrationTests
                     "second DAP session preserves authoritative PSES process and generation continuity");
                 Check(TerminalContainsMarkerLine(output, "AZ_SECOND_DAP_SESSION"),
                     "second-session script output reaches the authoritative interactive terminal");
-                await second.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var secondTeardown = await second.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Check(secondTeardown, "second DAP session teardown succeeds");
                 second.Dispose();
                 var postSecondOwnership = nextEndpoint.GetDebuggerOwnershipSnapshot();
+                debuggerCycleResults.Enqueue(new
+                {
+                    cycle = 2,
+                    completion = "natural",
+                    debuggerSessionId = second.SessionId,
+                    stopSucceeded = secondTeardown,
+                    ownership = postSecondOwnership.State.ToString(),
+                    ownershipValid = postSecondOwnership.IsValid,
+                    processId = service.ProcessId,
+                    sessionGeneration = service.SessionGeneration
+                });
                 laterSessionAllowed = postSecondOwnership.IsValid &&
                     postSecondOwnership.State is DebuggerLifecycleObservation.None or DebuggerLifecycleObservation.Terminated;
                 completedScenarios.Enqueue("second DAP session identity, host continuity and terminal output");
@@ -415,6 +928,7 @@ public sealed class AzPsesDapProductionIntegrationTests
                     unreachedScenarios.Enqueue($"later DAP exception/Stop scenarios were not started; post-second-session ownership was {postSecondOwnership.State} (valid={postSecondOwnership.IsValid})");
             }
             completedScenarios.Enqueue("breakpoint, frame inspection, source mapping, Step Out/Over, event delivery, output and normal completion");
+            await VerifyEditorExecutionRoutesAsync("natural-completion");
         }
 
         async Task VerifyHandledAndUnhandledExceptionsAsync()
@@ -428,7 +942,77 @@ public sealed class AzPsesDapProductionIntegrationTests
                 await recorder.WaitForSessionEndedAsync();
                 Check(handled.TerminationInfo?.Reason == DebugTerminationReason.NormalCompletion, "handled exception completes normally");
                 Check(!recorder.TypedEvents.Any(value => value.Category == DebuggerEventCategory.Exception), "handled exception is not published as terminating");
-                Check(recorder.Output.Any(value => value.Contains("AZ_HANDLED", StringComparison.Ordinal)), "handled exception output is preserved");
+                Check(CountTerminalMarkerLines(output, "AZ_HANDLED") == 1,
+                    "handled exception script output appears exactly once on the authoritative terminal channel");
+                Check(!recorder.Output.Any(value => value.Contains("AZ_HANDLED", StringComparison.Ordinal)),
+                    "handled exception script output is not duplicated through DAP output events");
+                var settled = await handled.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Check(settled, "handled exception debugger cycle settles successfully");
+                var ownership = ((IAuthoritativePsesDebugEndpoint)service).GetDebuggerOwnershipSnapshot();
+                Check(ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
+                    "handled exception cycle releases debugger ownership only after settlement");
+                debuggerCycleResults.Enqueue(new { cycle = 3, completion = "natural-handled-exception", debuggerSessionId = handled.SessionId, stopSucceeded = settled, ownership = ownership.State.ToString(), ownershipValid = ownership.IsValid, processId = service.ProcessId, sessionGeneration = service.SessionGeneration });
+            }
+
+            var nonTerminatingPath = Path.Combine(directory.FullName, "non-terminating-error.ps1");
+            var nonTerminatingMarker = "AZ_AFTER_NONTERMINATING_ERROR";
+            await File.WriteAllTextAsync(nonTerminatingPath,
+                "Write-Error 'AZ_NONTERMINATING' -ErrorAction Continue; Write-Output '" + nonTerminatingMarker + "'" + Environment.NewLine);
+            using (var nonTerminating = new PsesDapDebugSession(service))
+            {
+                var recorder = new EventRecorder(nonTerminating).Attach();
+                await nonTerminating.StartAsync(runtime, nonTerminatingPath, Array.Empty<DebugBreakpointInfo>());
+                await recorder.WaitForSessionEndedAsync();
+                Check(nonTerminating.TerminationInfo?.Reason == DebugTerminationReason.NormalCompletion,
+                    "ordinary non-terminating error preserves normal debugger completion");
+                Check(!recorder.TypedEvents.Any(value => value.Category == DebuggerEventCategory.Exception),
+                    "ordinary non-terminating error does not publish a terminating-exception event");
+                Check(CountTerminalMarkerLines(output, nonTerminatingMarker) == 1,
+                    "script execution continues to its marker after a non-terminating error");
+                var settled = await nonTerminating.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var ownership = ((IAuthoritativePsesDebugEndpoint)service).GetDebuggerOwnershipSnapshot();
+                Check(settled && ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
+                    "non-terminating error execution settles and releases debugger ownership");
+                debuggerOutcomeResults.Enqueue(new
+                {
+                    outcome = "non-terminating-error-continued",
+                    terminationReason = nonTerminating.TerminationInfo?.Reason.ToString(),
+                    stopSucceeded = settled,
+                    ownership = ownership.State.ToString(),
+                    ownershipValid = ownership.IsValid,
+                    markerCount = CountTerminalMarkerLines(output, nonTerminatingMarker)
+                });
+            }
+
+            var errorActionStopPath = Path.Combine(directory.FullName, "error-action-stop.ps1");
+            var errorActionStopAfterMarker = "AZ_AFTER_ERROR_ACTION_STOP";
+            await File.WriteAllTextAsync(errorActionStopPath,
+                "Write-Error 'AZ_ERROR_ACTION_STOP' -ErrorAction Stop; Write-Output '" + errorActionStopAfterMarker + "'" + Environment.NewLine);
+            using (var errorActionStop = new PsesDapDebugSession(service))
+            {
+                var recorder = new EventRecorder(errorActionStop).Attach();
+                await errorActionStop.StartAsync(runtime, errorActionStopPath, Array.Empty<DebugBreakpointInfo>());
+                await recorder.WaitForSessionEndedAsync();
+                Check(errorActionStop.TerminationInfo?.Reason == DebugTerminationReason.TerminatingException,
+                    "ErrorAction Stop is reported as an authoritative terminating execution outcome");
+                Check(recorder.TypedEvents.Any(value => value.Category == DebuggerEventCategory.Exception &&
+                    value.DisplayText.Contains("AZ_ERROR_ACTION_STOP", StringComparison.Ordinal)),
+                    "ErrorAction Stop publishes a correlated debugger exception diagnostic");
+                Check(!output.Any(value => value.Contains(errorActionStopAfterMarker, StringComparison.Ordinal)),
+                    "execution does not continue past an ErrorAction Stop failure");
+                var settled = await errorActionStop.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var ownership = ((IAuthoritativePsesDebugEndpoint)service).GetDebuggerOwnershipSnapshot();
+                Check(settled && ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
+                    "ErrorAction Stop execution settles and releases debugger ownership");
+                debuggerOutcomeResults.Enqueue(new
+                {
+                    outcome = "error-action-stop",
+                    terminationReason = errorActionStop.TerminationInfo?.Reason.ToString(),
+                    stopSucceeded = settled,
+                    ownership = ownership.State.ToString(),
+                    ownershipValid = ownership.IsValid,
+                    continuationObserved = output.Any(value => value.Contains(errorActionStopAfterMarker, StringComparison.Ordinal))
+                });
             }
 
             var unhandledPath = Path.Combine(directory.FullName, "unhandled-exception.ps1");
@@ -445,6 +1029,13 @@ public sealed class AzPsesDapProductionIntegrationTests
                     "unhandled exception carries its diagnostic event");
                 Check(unhandled.SessionId != firstDebuggerSessionId && unhandled.SessionId != secondDebuggerSessionId, "repeated debug sessions receive distinct identities");
                 Check(recorder.TypedEvents.All(value => value.SessionId == unhandled.SessionId), "repeated-session events use only the new identity");
+                var settled = await unhandled.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Check(settled, "unhandled exception debugger cycle settles successfully");
+                var ownership = ((IAuthoritativePsesDebugEndpoint)service).GetDebuggerOwnershipSnapshot();
+                Check(ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
+                    "unhandled exception cycle releases debugger ownership only after settlement");
+                debuggerCycleResults.Enqueue(new { cycle = 4, completion = "natural-unhandled-exception", debuggerSessionId = unhandled.SessionId, stopSucceeded = settled, ownership = ownership.State.ToString(), ownershipValid = ownership.IsValid, processId = service.ProcessId, sessionGeneration = service.SessionGeneration });
+                await VerifyEditorExecutionRoutesAsync("unhandled-exception");
             }
             completedScenarios.Enqueue("handled and unhandled exception behavior plus repeated DAP session identity");
         }
@@ -460,7 +1051,8 @@ public sealed class AzPsesDapProductionIntegrationTests
             debugger.SessionEnded += () => Interlocked.Increment(ref endedObserverCalls);
             await debugger.StartAsync(runtime, script, new[] { new DebugBreakpointInfo(script, 1) });
             await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused, TimeSpan.FromSeconds(30));
-            Check(await debugger.StopAsync().WaitAsync(TimeSpan.FromSeconds(20)), "explicit Stop succeeds");
+            var explicitStopSucceeded = await debugger.StopAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            Check(explicitStopSucceeded, "explicit Stop succeeds");
             await recorder.WaitForSessionEndedAsync();
             Check(debugger.TerminationInfo?.Reason == DebugTerminationReason.UserStop && debugger.TerminationInfo.WasUserRequested,
                 "explicit Stop is classified as user requested");
@@ -468,6 +1060,11 @@ public sealed class AzPsesDapProductionIntegrationTests
             Check(Volatile.Read(ref endedObserverCalls) > 0,
                 "a throwing SessionEnded subscriber does not block later subscribers");
             Check(service.IsSessionRunning, "stopping DAP leaves the authoritative PSES process alive");
+            var ownership = ((IAuthoritativePsesDebugEndpoint)service).GetDebuggerOwnershipSnapshot();
+            Check(ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
+                "explicit-stop debugger cycle releases ownership after provider and transport settlement");
+            debuggerCycleResults.Enqueue(new { cycle = 5, completion = "explicit-stop", debuggerSessionId = debugger.SessionId, stopSucceeded = explicitStopSucceeded, ownership = ownership.State.ToString(), ownershipValid = ownership.IsValid, processId = service.ProcessId, sessionGeneration = service.SessionGeneration });
+            await VerifyEditorExecutionRoutesAsync("breakpoint-stop");
             await service.WriteRawInputAsync("Write-Output 'AZ_POST_DEBUG|HOST_CONTINUITY'\r").WaitAsync(TimeSpan.FromSeconds(10));
             await WaitForAsync(() => TerminalContainsMarkerLine(output, "AZ_POST_DEBUG|HOST_CONTINUITY"), TimeSpan.FromSeconds(15));
             completedScenarios.Enqueue("intentional stop, terminal notification, and interactive host continuity");
@@ -476,6 +1073,126 @@ public sealed class AzPsesDapProductionIntegrationTests
         void Check(bool condition, string description)
         {
             if (!condition) failures.Enqueue(description);
+        }
+
+        async Task<bool> TryWaitForAsync(Func<bool> condition, TimeSpan timeout)
+        {
+            try
+            {
+                await WaitForAsync(condition, timeout);
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        async Task TryVerifyEditorExecutionRoutesAsync(string stage)
+        {
+            try
+            {
+                await VerifyEditorExecutionRoutesAsync(stage);
+            }
+            catch (Exception ex)
+            {
+                Check(false, $"editor execution routes after {stage} completed: {ex.GetType().Name}");
+            }
+        }
+
+        async Task VerifyEditorExecutionRoutesAsync(string stage)
+        {
+            var coordinator = editorCoordinator;
+            if (coordinator is null)
+            {
+                Check(false, $"{stage}: production EditorExecutionCoordinator was not composed");
+                return;
+            }
+
+            var savedPath = Path.Combine(directory.FullName, $"{stage}-saved-runfile.ps1");
+            var savedMarker = $"AZ_EDITOR_SAVED_{stage}_{Guid.NewGuid():N}";
+            var savedScript = $"Write-Output '{savedMarker}'";
+            await File.WriteAllTextAsync(savedPath, savedScript + Environment.NewLine);
+            await ExecuteEditorRequestAsync(new EditorExecutionRequest(
+                Guid.NewGuid(), service.SessionGeneration, EditorExecutionMode.ScriptCall,
+                Path.GetFileName(savedPath), savedScript,
+                SavedScriptPath: savedPath,
+                IsSavedClean: true,
+                WorkingDirectory: directory.FullName,
+                ExecuteInCurrentScope: false), savedMarker, $"{stage} saved Run File");
+
+            var dirtyPath = Path.Combine(directory.FullName, $"{stage}-dirty-runfile.ps1");
+            var diskMarker = $"AZ_EDITOR_DISK_{stage}_{Guid.NewGuid():N}";
+            var dirtyBufferMarker = $"AZ_EDITOR_DIRTY_BUFFER_{stage}_{Guid.NewGuid():N}";
+            await File.WriteAllTextAsync(dirtyPath, $"Write-Output '{diskMarker}'" + Environment.NewLine);
+            await ExecuteEditorRequestAsync(new EditorExecutionRequest(
+                Guid.NewGuid(), service.SessionGeneration, EditorExecutionMode.ScriptCall,
+                Path.GetFileName(dirtyPath), $"Write-Output '{dirtyBufferMarker}'",
+                SavedScriptPath: dirtyPath,
+                IsSavedClean: false,
+                WorkingDirectory: directory.FullName,
+                ExecuteInCurrentScope: false), dirtyBufferMarker, $"{stage} dirty-buffer Run File");
+            Check(!output.Any(value => value.Contains(diskMarker, StringComparison.Ordinal)),
+                $"{stage}: dirty Run File executes current editor buffer instead of stale disk contents");
+
+            var selectionMarker = $"AZ_EDITOR_SELECTION_{stage}_{Guid.NewGuid():N}";
+            await ExecuteEditorRequestAsync(new EditorExecutionRequest(
+                Guid.NewGuid(), service.SessionGeneration, EditorExecutionMode.RunSelection,
+                $"{stage} selection", $"$global:IFAA_R7_Selection = '{selectionMarker}'; Write-Output $global:IFAA_R7_Selection",
+                SavedScriptPath: savedPath,
+                IsSavedClean: false,
+                WorkingDirectory: directory.FullName,
+                ExecuteInCurrentScope: true), selectionMarker, $"{stage} Run Selection");
+        }
+
+        async Task ExecuteEditorRequestAsync(EditorExecutionRequest request, string marker, string description)
+        {
+            var completionEvents = 0;
+            void Observe(EditorExecutionEvent value)
+            {
+                if (value.RequestId == request.RequestId && value.Kind == EditorExecutionEventKind.Completed)
+                    Interlocked.Increment(ref completionEvents);
+            }
+
+            var coordinator = editorCoordinator;
+            if (coordinator is null)
+            {
+                Check(false, $"{description}: coordinator is unavailable");
+                return;
+            }
+
+            coordinator.EventPublished += Observe;
+            EditorExecutionResult result;
+            try
+            {
+                result = await coordinator.ExecuteAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            finally
+            {
+                coordinator.EventPublished -= Observe;
+            }
+
+            var outputMarkerCount = CountTerminalMarkerLines(output, marker);
+            var resultMarkerCount = result.Outputs.Count(value => value.Payload.Contains(marker, StringComparison.Ordinal));
+            Check(result.Status == EditorExecutionStatus.Completed && result.RequestId == request.RequestId &&
+                result.SessionGeneration == service.SessionGeneration &&
+                result.BackendId == EditorExecutionCoordinator.StructuredBackendId,
+                $"{description}: production editor coordinator reports a completed authoritative PSES execution");
+            Check(completionEvents == 1, $"{description}: exactly one correlated editor completion event is published");
+            Check(outputMarkerCount == 1,
+                $"{description}: marker output appears exactly once on the authoritative terminal stream");
+            editorRouteResults.Enqueue(new
+            {
+                stage = description,
+                requestId = request.RequestId,
+                mode = request.Mode.ToString(),
+                isSavedClean = request.IsSavedClean,
+                status = result.Status.ToString(),
+                backend = result.BackendId,
+                completionEventCount = completionEvents,
+                terminalMarkerCount = outputMarkerCount,
+                resultMarkerCount
+            });
         }
     }
 
@@ -487,10 +1204,13 @@ public sealed class AzPsesDapProductionIntegrationTests
         };
 
     private static bool HasDisplayValue(DebuggerVariableInspectionResult result, string name, params string[] acceptedDisplayValues)
-        => result.Variables.Any(variable => variable.Name == name && acceptedDisplayValues.Contains(variable.Value, StringComparer.Ordinal));
+        => result.Variables.Any(variable => NormalizeVariableName(variable.Name) == name && acceptedDisplayValues.Contains(variable.Value, StringComparer.Ordinal));
 
     private static bool HasName(DebuggerVariableInspectionResult result, string name)
-        => result.Variables.Any(variable => variable.Name == name);
+        => result.Variables.Any(variable => NormalizeVariableName(variable.Name) == name);
+
+    private static string NormalizeVariableName(string name)
+        => name.StartsWith('$') ? name[1..] : name;
 
     private static object CreateFixtureInspectionEvidence(DebugCallStackFrame frame, DebuggerVariableInspectionResult result)
     {
@@ -500,11 +1220,11 @@ public sealed class AzPsesDapProductionIntegrationTests
             "ParamOuter", "LocalOuter", "ArrayOuter", "ObjectOuter", "AfterInner"
         };
         var selected = result.Variables
-            .Where(variable => fixtureNames.Contains(variable.Name))
+            .Where(variable => fixtureNames.Contains(NormalizeVariableName(variable.Name)))
             .Take(12)
             .Select(variable => new
             {
-                variable.Name,
+                Name = NormalizeVariableName(variable.Name),
                 variable.Type,
                 Value = variable.Value.Length <= 120 ? variable.Value : variable.Value[..120],
                 variable.Scope,
@@ -516,22 +1236,63 @@ public sealed class AzPsesDapProductionIntegrationTests
         return new
         {
             frame.FunctionName,
+            availability = result.Availability.ToString(),
+            unavailableReason = result.Reason,
             providerFrameId = frame.ProviderFrameId,
             frame.FrameId,
             frame.ThreadId,
             sourceFile = Path.GetFileName(frame.ScriptName),
             frame.LineNumber,
-            scopeNames = selected.Select(variable => variable.Scope).Distinct(StringComparer.Ordinal).Take(8).ToArray(),
+            scopeNames = result.Variables.Select(variable => variable.Scope).Distinct(StringComparer.Ordinal).Take(8).ToArray(),
+            matchingFixtureNames = result.Variables.Where(variable => fixtureNames.Contains(NormalizeVariableName(variable.Name))).Select(variable => NormalizeVariableName(variable.Name)).Distinct(StringComparer.Ordinal).Take(16).ToArray(),
             variables = selected,
             rawDapVariablesReferenceIdsAvailable = false
         };
     }
 
     private static bool TerminalContainsMarkerLine(IEnumerable<string> output, string marker)
+        => CountTerminalMarkerLines(output, marker) > 0;
+
+    private static int CountTerminalMarkerLines(IEnumerable<string> output, string marker)
     {
         var terminalText = Regex.Replace(string.Concat(output), "\\x1B\\[[0-?]*[ -/]*[@-~]", string.Empty);
         return terminalText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-            .Any(line => string.Equals(line.Trim(), marker, StringComparison.Ordinal));
+            .Count(line => string.Equals(line.Trim(), marker, StringComparison.Ordinal));
+    }
+
+    private static string? ResolveProductionEvidencePath(string testName)
+    {
+        var configuredPath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_EVIDENCE_PATH");
+        if (string.IsNullOrWhiteSpace(configuredPath))
+        {
+            return null;
+        }
+
+        if (!Path.IsPathFullyQualified(configuredPath))
+        {
+            throw new InvalidOperationException("Production PSES evidence path must be fully qualified.");
+        }
+
+        return Directory.Exists(configuredPath)
+            ? Path.Combine(configuredPath, $"{testName}.json")
+            : configuredPath;
+    }
+
+    private static string? EnableProductionDeveloperDiagnostics()
+    {
+        // DeveloperDiagnostics resolves its root from ApplicationBranding.LocalApplicationDataRoot,
+        // not the test process's LOCALAPPDATA environment override. Read and verify that actual
+        // authorized destination instead of asserting against an ineffective override.
+        var actualRoot = Path.GetFullPath(DeveloperDiagnostics.DeveloperDebuggingSessionsDirectory);
+        if (!Path.IsPathFullyQualified(actualRoot))
+            throw new InvalidOperationException("The production DeveloperDebugging destination must be fully qualified.");
+        DeveloperDiagnostics.Enable(reason: "IFAA-REVIEW-02-R7 production integration diagnostics");
+        var currentDirectory = DeveloperDiagnostics.CurrentSessionDirectory;
+        var expectedPrefix = Path.TrimEndingDirectorySeparator(actualRoot) + Path.DirectorySeparatorChar;
+        if (string.IsNullOrWhiteSpace(currentDirectory) ||
+            !Path.GetFullPath(currentDirectory).StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("DeveloperDebugging did not create its session beneath the actual authorized destination.");
+        return currentDirectory;
     }
 
     private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout)
@@ -546,11 +1307,21 @@ public sealed class AzPsesDapProductionIntegrationTests
         Assert.True(condition(), "The expected production PSES/DAP state was not observed before the timeout.");
     }
 
+    private static string ReadSharedText(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
     private static PowerShellRuntimeInfo? FindRuntime()
     {
-        var path = Environment.GetEnvironmentVariable("PS7SCRIPT_DESK_TEST_PWSH") ?? @"C:\Program Files\PowerShell\7\pwsh.exe";
-        if (!File.Exists(path)) return null;
-        return new PowerShellRuntimeInfo("AZ PowerShell", "Core", "7.x", new Version(7, 0), "x64", path, "Phase2C-AZ", true, false, true, true);
+        var path = Environment.GetEnvironmentVariable("PS7SCRIPT_DESK_TEST_PWSH");
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        var version = FileVersionInfo.GetVersionInfo(path);
+        var actualVersion = new Version(version.ProductMajorPart, version.ProductMinorPart, version.ProductBuildPart);
+        return new PowerShellRuntimeInfo($"AZ PowerShell {actualVersion}", "Core", actualVersion.ToString(),
+            actualVersion, "x64", path, "Phase2C-AZ", true, false, true, true);
     }
 
     private static string QuoteForPowerShell(string value)

@@ -13,6 +13,7 @@ using Microsoft.PowerShell.EditorServices.Logging;
 using Microsoft.PowerShell.EditorServices.Services;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Context;
+using Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Host;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Runspace;
@@ -69,6 +70,12 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
         /// Gets or sets the script execution mode, either "DotSource" or "Call".
         /// </summary>
         public string ExecuteMode { get; set; }
+
+        /// <summary>Enables the correlated debugger completion contract used by PS7 ScriptDesk.</summary>
+        public bool ScriptDeskCompletionContract { get; set; }
+
+        /// <summary>Correlates provider completion events to the requesting ScriptDesk debugger session.</summary>
+        public string ScriptDeskSessionId { get; set; }
 
         /// <summary>
         /// Gets or sets optional environment variables to pass to the debuggee. The string valued
@@ -231,6 +238,12 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
             // Store the launch parameters so that they can be used later
             _debugStateService.NoDebug = request.NoDebug;
             _debugStateService.ScriptToLaunch = GetLaunchScript(request);
+            _debugStateService.ScriptDeskCompletionContract = request.ScriptDeskCompletionContract &&
+                !request.CreateTemporaryIntegratedConsole && !_runspaceContext.CurrentRunspace.IsOnRemoteMachine &&
+                Guid.TryParseExact(request.ScriptDeskSessionId, "N", out _);
+            _debugStateService.ScriptDeskSessionId = _debugStateService.ScriptDeskCompletionContract
+                ? request.ScriptDeskSessionId
+                : null;
             _debugStateService.Arguments = request.Args;
             _debugStateService.IsUsingTempIntegratedConsole = request.CreateTemporaryIntegratedConsole;
             _debugStateService.ExecuteMode = request.ExecuteMode;
@@ -248,6 +261,8 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
 
         public async Task<AttachResponse> Handle(PsesAttachRequestArguments request, CancellationToken cancellationToken)
         {
+            _debugStateService.ScriptDeskCompletionContract = false;
+            _debugStateService.ScriptDeskSessionId = null;
             // We want to set this as early as possible to avoid an early `StopDebugging` call in
             // DoOneRepl. There's too many places to reset this if it fails so we're wrapping the
             // entire method in a try here to reset it if failed.
@@ -363,9 +378,20 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
             await _breakpointService.RemoveAllBreakpointsAsync().ConfigureAwait(continueOnCapturedContext: false);
 
             _debugStateService.WaitingForAttach = true;
-            Task nonAwaitedTask = _executionService
-                .ExecutePSCommandAsync(debugRunspaceCmd, CancellationToken.None, PowerShellExecutionOptions.ImmediateInteractive)
-                .ContinueWith(OnExecutionCompletedAsync, TaskScheduler.Default);
+            PowerShellDebugContext debugContext = ((PsesInternalHost)_executionService).DebugContext;
+            debugContext.SetDebugExecutionActive(true);
+            Task nonAwaitedTask;
+            try
+            {
+                nonAwaitedTask = _executionService
+                    .ExecutePSCommandAsync(debugRunspaceCmd, CancellationToken.None, PowerShellExecutionOptions.ImmediateInteractive)
+                    .ContinueWith(OnExecutionCompletedAsync, TaskScheduler.Default);
+            }
+            catch
+            {
+                debugContext.CompleteDebugExecution();
+                throw;
+            }
 
             _debugStateService.ServerStarted.TrySetResult(true);
 
@@ -523,7 +549,8 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
             }
 
             _debugService.IsClientAttached = false;
-            _debugAdapterServer.SendNotification(EventNames.Terminated);
+            try { _debugAdapterServer.SendNotification(EventNames.Terminated); }
+            finally { ((PsesInternalHost)_executionService).DebugContext.CompleteDebugExecution(); }
         }
 
         private string GetLaunchScript(PsesLaunchRequestArguments request)

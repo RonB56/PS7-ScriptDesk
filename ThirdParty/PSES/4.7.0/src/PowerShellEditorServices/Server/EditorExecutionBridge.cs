@@ -10,6 +10,7 @@ using System.Linq;
 using System.Management.Automation;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Host;
 using Newtonsoft.Json;
@@ -83,7 +84,9 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 // A single named-pipe stream is never reused after disconnect or protocol
                 // failure. Any in-flight request becomes uncertain and is actively stopped.
                 foreach (ActiveRequest active in _activeRequests.Values)
+                {
                     active.RequestCancellation();
+                }
                 _pipe?.Dispose();
             }
         }
@@ -162,7 +165,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 }
                 else if (request.Operation == "cancel")
                 {
-                    if (!IsValidCancel(request)) throw new InvalidDataException("Invalid editor bridge cancellation identity.");
+                    if (!IsValidCancel(request))
+                    {
+                        throw new InvalidDataException("Invalid editor bridge cancellation identity.");
+                    }
                     if (_activeRequests.TryGetValue(request.RequestId ?? string.Empty, out ActiveRequest active))
                     {
                         await active.RequestCancellationAsync(request.SessionGeneration, () => WriteAsync(new BridgeResponse
@@ -183,12 +189,43 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 }
                 else if (request.Operation == "execute")
                 {
-                    var settlement = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    TaskCompletionSource<bool> settlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
                     if (string.IsNullOrWhiteSpace(request.RequestId) || !_executionTasks.TryAdd(request.RequestId, settlement.Task))
                     {
                         throw new InvalidDataException("Duplicate editor bridge request task identity.");
                     }
                     _ = RunTrackedRequestAsync(request, settlement, cancellationToken);
+                }
+                else if (request.Operation == "readiness")
+                {
+                    if (!IsValidReadiness(request))
+                    {
+                        throw new InvalidDataException("Invalid editor bridge readiness identity.");
+                    }
+
+                    PowerShellDebugContext debugger = _host.DebugContext;
+                    bool debuggerStopped = debugger.IsStopped || _host.Runspace.Debugger.InBreakpoint;
+                    bool bridgeExecutionActive = _activeRequests.Count != 0 || _executionTasks.Values.Any(task => !task.IsCompleted);
+                    bool ready = !debugger.IsActive && !debugger.IsDebugExecutionActive && !debuggerStopped &&
+                        debugger.IsDebugServerActive && debugger.AreDebugBreakpointsSettled && !bridgeExecutionActive;
+                    await WriteAsync(new BridgeResponse
+                    {
+                        Operation = "readiness",
+                        RequestId = request.RequestId,
+                        Status = ready ? "Ready" : "NotReady",
+                        DebugServerGeneration = debugger.DebugServerGeneration,
+                        DebuggerContextActive = debugger.IsActive,
+                        DebugExecutionActive = debugger.IsDebugExecutionActive,
+                        DebuggerStopped = debuggerStopped,
+                        DebugServerActive = debugger.IsDebugServerActive,
+                        ForegroundExecutionActive = debugger.IsDebugExecutionActive || bridgeExecutionActive,
+                        ProcessId = Process.GetCurrentProcess().Id,
+                        Generation = _generation,
+                        HostInstanceId = _host.InstanceId,
+                        RunspaceInstanceId = _host.Runspace.InstanceId,
+                        SessionGeneration = request.SessionGeneration,
+                        ProtocolVersion = ProtocolVersion,
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -235,7 +272,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 return;
             }
 
-            var requestCancellation = new ActiveRequest(request.SessionGeneration, lifetimeToken);
+            ActiveRequest requestCancellation = new(request.SessionGeneration, lifetimeToken);
             if (!_activeRequests.TryAdd(request.RequestId, requestCancellation))
             {
                 _executionAdmission.Release();
@@ -257,7 +294,8 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     WriteInputToHost = false,
                     WriteOutputToHost = true,
                     AddToHistory = false,
-                    ThrowOnError = true,
+                    ThrowOnError = false,
+                    ThrowOnTerminatingError = true,
                 };
 
                 await _host.ExecutePSCommandAsync(command, requestCancellation.Token, options).ConfigureAwait(false);
@@ -297,7 +335,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
             }
             finally
             {
-                if (request.RequestId is not null) _executionTasks.TryRemove(request.RequestId, out _);
+                if (request.RequestId is not null)
+                {
+                    _executionTasks.TryRemove(request.RequestId, out _);
+                }
                 settlement.TrySetResult(true);
             }
         }
@@ -323,6 +364,16 @@ namespace Microsoft.PowerShell.EditorServices.Server
             && request.RunspaceInstanceId == _host.Runspace.InstanceId
             && request.SessionGeneration > 0
             && request.ProtocolVersion == ProtocolVersion;
+
+        private bool IsValidReadiness(BridgeRequest request) =>
+            !string.IsNullOrWhiteSpace(request.RequestId)
+            && request.ProcessId == Process.GetCurrentProcess().Id
+            && string.Equals(request.Generation, _generation, StringComparison.Ordinal)
+            && request.HostInstanceId == _host.InstanceId
+            && request.RunspaceInstanceId == _host.Runspace.InstanceId
+            && request.SessionGeneration > 0
+            && request.ProtocolVersion == ProtocolVersion
+            && request.Operation == "readiness";
 
         private static async Task<string> ReadBoundedLineAsync(StreamReader reader, CancellationToken cancellationToken)
         {
@@ -430,7 +481,11 @@ namespace Microsoft.PowerShell.EditorServices.Server
             if (_listenerTask is not null)
             {
 #pragma warning disable VSTHRD003 // This listener task is started by StartAsync and owned by this bridge.
-                try { await WaitBoundedAsync(_listenerTask, TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+                // This disposal runs before PSES signals completion to the outer process.
+                // Keep its listener wait shorter than ScriptDesk's five-second process-exit
+                // grace period; if a pipe read does not unwind promptly, the already-closed
+                // bridge remains disposed logically and its in-use resources stay alive.
+                try { await WaitBoundedAsync(_listenerTask, TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); }
                 catch (TimeoutException) { }
                 catch (OperationCanceledException) { }
                 catch (IOException) { }
@@ -497,7 +552,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
             {
                 lock (_sync)
                 {
-                    if (_disposed) return;
+                    if (_disposed)
+                    {
+                        return;
+                    }
                     try { _source.Cancel(); }
                     catch (ObjectDisposedException) { }
                 }
@@ -509,8 +567,13 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 lock (_sync)
                 {
                     if (sessionGeneration != _sessionGeneration)
+                    {
                         throw new InvalidDataException("The editor bridge cancellation session generation did not match its request.");
-                    if (_settled || _disposed) return;
+                    }
+                    if (_settled || _disposed)
+                    {
+                        return;
+                    }
                     RequestCancellation();
                     acknowledgment = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     _pendingAcknowledgment = acknowledgment.Task;
@@ -534,7 +597,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
             {
                 lock (_sync)
                 {
-                    if (_disposed) return;
+                    if (_disposed)
+                    {
+                        return;
+                    }
                     _disposed = true;
                     _source.Dispose();
                 }
@@ -553,6 +619,12 @@ namespace Microsoft.PowerShell.EditorServices.Server
             public Guid RunspaceInstanceId { get; set; }
             public long SessionGeneration { get; set; }
             public int ProtocolVersion { get; set; }
+            public long DebugServerGeneration { get; set; }
+            public bool DebuggerContextActive { get; set; }
+            public bool DebugExecutionActive { get; set; }
+            public bool DebuggerStopped { get; set; }
+            public bool DebugServerActive { get; set; }
+            public bool ForegroundExecutionActive { get; set; }
         }
     }
 }

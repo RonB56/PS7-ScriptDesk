@@ -3,6 +3,7 @@
 
 using System.Management.Automation;
 using System.Management.Automation.Language;
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -10,6 +11,7 @@ using Microsoft.PowerShell.EditorServices.Services;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution;
+using Microsoft.PowerShell.EditorServices.Services.PowerShell.Host;
 using Microsoft.PowerShell.EditorServices.Services.TextDocument;
 using Microsoft.PowerShell.EditorServices.Utility;
 using OmniSharp.Extensions.DebugAdapter.Protocol.Events;
@@ -33,6 +35,7 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
             ThrowOnError = false,
             AddToHistory = true,
         };
+        private const string ScriptDeskCompletionEvent = "ps7scriptdesk/debugExecutionCompleted";
 
         private readonly ILogger _logger;
         private readonly IDebugAdapterServerFacade _debugAdapterServer;
@@ -71,6 +74,7 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
 
             if (!string.IsNullOrEmpty(_debugStateService.ScriptToLaunch))
             {
+                _debugStateService.ExecutionCompleted = false;
                 // NOTE: This is an unawaited task because responding to "configuration done" means
                 // setting up the debugger, and in our case that means starting the script but not
                 // waiting for it to finish.
@@ -103,6 +107,7 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
         internal async Task LaunchScriptAsync(string scriptToLaunch)
         {
             PSCommand command;
+            PowerShellDebugContext debugContext = ((PsesInternalHost)_executionService).DebugContext;
             if (System.IO.File.Exists(scriptToLaunch))
             {
                 // For a saved file we just execute its path (after escaping it), with the configured operator
@@ -150,12 +155,72 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
                 }
             }
 
-            await _executionService.ExecutePSCommandAsync(
-                command,
-                CancellationToken.None,
-                s_debuggerExecutionOptions).ConfigureAwait(false);
+            debugContext.SetDebugExecutionActive(true);
+            string executionId = Guid.NewGuid().ToString("N");
+            string completionOutcome = "completed";
+            RuntimeException terminatingException = null;
+            Exception providerException = null;
+            try
+            {
+                await _executionService.ExecutePSCommandAsync(
+                    command,
+                    CancellationToken.None,
+                    _debugStateService.ScriptDeskCompletionContract
+                        ? s_debuggerExecutionOptions with { ThrowOnTerminatingError = true }
+                        : s_debuggerExecutionOptions).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (_debugStateService.ScriptDeskCompletionContract)
+            {
+                completionOutcome = "cancelled";
+                providerException = ex;
+            }
+            catch (RuntimeException ex) when (_debugStateService.ScriptDeskCompletionContract)
+            {
+                completionOutcome = "terminatingException";
+                terminatingException = ex;
+            }
+            catch (Exception ex) when (_debugStateService.ScriptDeskCompletionContract)
+            {
+                completionOutcome = "providerFailure";
+                providerException = ex;
+                _logger.LogError(ex, "ScriptDesk debugger execution failed before provider settlement.");
+            }
+            finally
+            {
+                try { debugContext.CompleteDebugExecution(); }
+                finally { _debugStateService.ExecutionCompleted = true; }
+            }
+
+            if (_debugStateService.ScriptDeskCompletionContract)
+            {
+                _debugAdapterServer?.SendNotification(ScriptDeskCompletionEvent, new
+                {
+                    sessionId = _debugStateService.ScriptDeskSessionId,
+                    executionId,
+                    outcome = completionOutcome,
+                    exception = terminatingException is null ? null : CreateExceptionDetails(terminatingException),
+                    failureType = providerException?.GetType().FullName
+                });
+            }
 
             _debugAdapterServer?.SendNotification(EventNames.Terminated);
+        }
+
+        private static object CreateExceptionDetails(RuntimeException exception)
+        {
+            ErrorRecord record = exception.ErrorRecord;
+            InvocationInfo invocation = record?.InvocationInfo;
+            return new
+            {
+                exceptionType = record?.Exception?.GetType().FullName ?? exception.GetType().FullName,
+                message = record?.Exception?.Message ?? exception.Message,
+                fullyQualifiedErrorId = record?.FullyQualifiedErrorId,
+                category = record?.CategoryInfo.Category.ToString(),
+                scriptPath = invocation?.ScriptName,
+                lineNumber = invocation?.ScriptLineNumber > 0 ? invocation.ScriptLineNumber : (int?)null,
+                columnNumber = invocation?.OffsetInLine > 0 ? invocation.OffsetInLine : (int?)null,
+                invocationName = invocation?.InvocationName
+            };
         }
     }
 }

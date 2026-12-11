@@ -279,9 +279,47 @@ namespace PS7ScriptDesk.Shell.Controls
                     }
                     else
                     {
-                        batch.Append(chunk, 0, available);
-                        _pendingChunks.First!.Value = chunk[available..];
+                        var take = available;
+                        if (take > 0 && char.IsHighSurrogate(chunk[take - 1]) &&
+                            take < chunk.Length && char.IsLowSurrogate(chunk[take]))
+                        {
+                            take--;
+                        }
+
+                        if (take == 0 && batch.Length == 0 && available == 1 &&
+                            chunk.Length >= 2 && char.IsHighSurrogate(chunk[0]) && char.IsLowSurrogate(chunk[1]))
+                        {
+                            take = 2;
+                        }
+
+                        if (take == 0)
+                        {
+                            break;
+                        }
+
+                        batch.Append(chunk, 0, take);
+                        _pendingChunks.First!.Value = chunk[take..];
                     }
+                }
+
+                if (batch.Length > 0 && char.IsHighSurrogate(batch[^1]) &&
+                    _pendingChunks.First is { } nextChunk && nextChunk.Value.Length > 0 &&
+                    char.IsLowSurrogate(nextChunk.Value[0]))
+                {
+                    batch.Append(nextChunk.Value[0]);
+                    if (nextChunk.Value.Length == 1)
+                    {
+                        _pendingChunks.RemoveFirst();
+                    }
+                    else
+                    {
+                        nextChunk.Value = nextChunk.Value[1..];
+                    }
+                }
+
+                if (batch.Length == 0)
+                {
+                    return null;
                 }
 
                 if (_activeGeneration is not { } generation)
@@ -512,6 +550,23 @@ namespace PS7ScriptDesk.Shell.Controls
                 if (data.Length > _maximumCharacters)
                 {
                     data = data[^_maximumCharacters..];
+                    if (data.Length > 0 && char.IsLowSurrogate(data[0]))
+                    {
+                        data = data[1..];
+                    }
+                }
+
+                if (_chunks.Last is { } previous && previous.Value.Length > 0 && data.Length > 0 &&
+                    char.IsHighSurrogate(previous.Value[^1]) && char.IsLowSurrogate(data[0]))
+                {
+                    previous.Value += data[0];
+                    _characterCount++;
+                    data = data[1..];
+                }
+
+                if (data.Length == 0)
+                {
+                    return true;
                 }
 
                 _chunks.AddLast(data);
@@ -527,8 +582,15 @@ namespace PS7ScriptDesk.Shell.Controls
                     }
                     else
                     {
-                        _chunks.First.Value = first[excess..];
-                        _characterCount -= excess;
+                        var remove = excess;
+                        if (remove < first.Length && char.IsLowSurrogate(first[remove]) && remove > 0 &&
+                            char.IsHighSurrogate(first[remove - 1]))
+                        {
+                            remove++;
+                        }
+
+                        _chunks.First.Value = first[remove..];
+                        _characterCount -= remove;
                     }
                 }
 

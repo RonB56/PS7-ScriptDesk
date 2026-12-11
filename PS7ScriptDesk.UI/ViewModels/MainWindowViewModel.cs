@@ -182,6 +182,8 @@ namespace PS7ScriptDesk.UI.ViewModels
         private readonly Dictionary<string, PendingRecoveryWrite> _pendingRecoveryWrites = new(StringComparer.Ordinal);
         private readonly IReadOnlyList<DocumentRecoveryCandidate> _startupRecoveryCandidates;
         private bool _startupRecoveryProcessed;
+        private readonly object _pendingRecoveryWritesSync = new();
+        private int _disposeStarted;
         private string? _selectedRuntimeExecutablePathToRestore;
         private string? _selectedTabFilePathToRestore;
         private int _untitledCounter = 1;
@@ -1835,6 +1837,9 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+                return;
+
             _interactiveTerminalCoordinator.StateChanged -= OnInteractiveTerminalStateChanged;
             _liveConsoleService.InteractiveCommandCompleted -= OnInteractiveCommandCompleted;
             if (_gitWorkspaceCoordinator is not null)
@@ -1846,7 +1851,39 @@ namespace PS7ScriptDesk.UI.ViewModels
             }
             if (_structuredPromptReadinessSource is not null)
                 _structuredPromptReadinessSource.StructuredPromptReadyObserved -= OnStructuredPromptReadyObserved;
+
+            CancelForShutdown(_runtimeLaunchVerificationCancellationTokenSource);
+            CancelForShutdown(_structuredExecutionCancellation);
+            CancelForShutdown(_workspaceFilterDelayCancellationTokenSource);
+            CancelForShutdown(_workspaceReloadCancellationTokenSource);
+            CancelForShutdown(_gitRefreshCancellationTokenSource);
+            foreach (var cancellation in _diffRefreshCancellations.Values.ToArray()) CancelForShutdown(cancellation);
+            foreach (var cancellation in _historyRefreshCancellations.Values.ToArray()) CancelForShutdown(cancellation);
+
+            _progressTimer?.Stop();
+            _progressTimer?.Dispose();
+            _progressTimer = null;
+            _executionStopwatch?.Stop();
+
+            PendingRecoveryWrite[] pendingRecoveryWrites;
+            lock (_pendingRecoveryWritesSync)
+            {
+                pendingRecoveryWrites = _pendingRecoveryWrites.Values.ToArray();
+                _pendingRecoveryWrites.Clear();
+            }
+            foreach (var pendingWrite in pendingRecoveryWrites)
+            {
+                StopRecoveryWriteTimer(pendingWrite);
+                lock (pendingWrite.PersistenceGate) { }
+            }
+
             _executionCoordinator?.Dispose();
+        }
+
+        private static void CancelForShutdown(CancellationTokenSource? cancellation)
+        {
+            try { cancellation?.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
 
         private void GitWorkspaceCoordinator_RefreshRequested(object? sender, EventArgs e)
@@ -2591,8 +2628,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 foreach (EditorTabViewModel tab in e.OldItems)
                 {
                     tab.PropertyChanged -= EditorTab_PropertyChanged;
-                    CancelPendingRecoveryWrite(tab.RecoveryId);
-                    _documentRecoveryService.DiscardRecovery(tab.RecoveryId);
+                    DiscardRecoverySafely(tab.RecoveryId);
                 }
             }
 
@@ -2637,8 +2673,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
             if (!tab.IsDirty)
             {
-                CancelPendingRecoveryWrite(tab.RecoveryId);
-                _documentRecoveryService.DiscardRecovery(tab.RecoveryId);
+                DiscardRecoverySafely(tab.RecoveryId);
                 return;
             }
 
@@ -2648,30 +2683,23 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return;
             }
 
-            CancelPendingRecoveryWrite(tab.RecoveryId);
-            var pendingWrite = new PendingRecoveryWrite(snapshot);
+            PendingRecoveryWrite? previousWrite;
+            PendingRecoveryWrite pendingWrite;
+            lock (_pendingRecoveryWritesSync)
+            {
+                _pendingRecoveryWrites.TryGetValue(tab.RecoveryId, out previousWrite);
+                pendingWrite = new PendingRecoveryWrite(snapshot, previousWrite?.PersistenceGate);
+                _pendingRecoveryWrites[tab.RecoveryId] = pendingWrite;
+            }
+            StopRecoveryWriteTimer(previousWrite);
             var interval = Math.Max(250, _documentRecoveryService.RecoveryWriteDelay.TotalMilliseconds);
             var timer = new System.Timers.Timer(interval)
             {
                 AutoReset = false,
                 Enabled = false
             };
-            timer.Elapsed += (_, _) =>
-            {
-                try
-                {
-                    if (pendingWrite.TryClaimSave())
-                    {
-                        _documentRecoveryService.SaveSnapshot(snapshot.ToRecoverySnapshot());
-                    }
-                }
-                finally
-                {
-                    CancelPendingRecoveryWrite(snapshot.RecoveryId);
-                }
-            };
+            timer.Elapsed += (_, _) => PersistPendingRecoveryWrite(pendingWrite);
             pendingWrite.Timer = timer;
-            _pendingRecoveryWrites[tab.RecoveryId] = pendingWrite;
             timer.Start();
 
             DeveloperDiagnostics.LogInfo(
@@ -2701,24 +2729,44 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return false;
             }
 
-            if (_pendingRecoveryWrites.TryGetValue(tab.RecoveryId, out var pendingWrite) && !pendingWrite.TryClaimSave())
+            PendingRecoveryWrite? pendingWrite;
+            PendingRecoveryWrite? previousWrite = null;
+            Task<bool>? waitForWrite = null;
+            lock (_pendingRecoveryWritesSync)
             {
-                DeveloperDiagnostics.LogDecision(
-                    "CrashRecovery",
-                    "RecoverySnapshotFlush",
-                    "Recovery snapshot flush observed an already-running scheduled write; duplicate persistence was suppressed.",
-                    "AlreadyInProgress",
-                    new Dictionary<string, object?>
+                _pendingRecoveryWrites.TryGetValue(tab.RecoveryId, out pendingWrite);
+                if (pendingWrite is not null && pendingWrite.Snapshot.TextSnapshot.Revision == snapshot.TextSnapshot.Revision)
+                {
+                    if (!pendingWrite.TryClaimSave())
                     {
-                        ["recoveryId"] = tab.RecoveryId,
-                        ["reason"] = reason,
-                        ["contentLength"] = snapshot.TextSnapshot.TextLength
-                    });
-                return true;
+                        DeveloperDiagnostics.LogDecision(
+                            "CrashRecovery",
+                            "RecoverySnapshotFlush",
+                            "Recovery snapshot flush is waiting for the scheduled write of the same document revision.",
+                            "AwaitSameRevision",
+                            new Dictionary<string, object?>
+                            {
+                                ["recoveryId"] = tab.RecoveryId,
+                                ["reason"] = reason,
+                                ["revision"] = snapshot.TextSnapshot.Revision
+                            });
+                        waitForWrite = pendingWrite.Completion.Task;
+                    }
+                }
+                else
+                {
+                    previousWrite = pendingWrite;
+                    pendingWrite = new PendingRecoveryWrite(snapshot, previousWrite?.PersistenceGate);
+                    _pendingRecoveryWrites[tab.RecoveryId] = pendingWrite;
+                    pendingWrite.TryClaimSave();
+                }
             }
 
-            CancelPendingRecoveryWrite(tab.RecoveryId);
-            var saved = _documentRecoveryService.SaveSnapshot(snapshot.ToRecoverySnapshot());
+            if (waitForWrite is not null)
+                return waitForWrite.GetAwaiter().GetResult();
+
+            StopRecoveryWriteTimer(previousWrite);
+            var saved = PersistClaimedRecoveryWrite(pendingWrite);
             DeveloperDiagnostics.LogDecision(
                 "CrashRecovery",
                 "RecoverySnapshotFlush",
@@ -2756,8 +2804,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private void ClearRecoveryStateForTab(EditorTabViewModel tab, string reason)
         {
-            CancelPendingRecoveryWrite(tab.RecoveryId);
-            _documentRecoveryService.DiscardRecovery(tab.RecoveryId);
+            DiscardRecoverySafely(tab.RecoveryId);
             tab.ClearRecoveryNotice();
             DeveloperDiagnostics.LogInfo(
                 "CrashRecovery",
@@ -2770,15 +2817,80 @@ namespace PS7ScriptDesk.UI.ViewModels
                 });
         }
 
-        private void CancelPendingRecoveryWrite(string recoveryId)
+        private void PersistPendingRecoveryWrite(PendingRecoveryWrite pendingWrite)
         {
-            if (!_pendingRecoveryWrites.Remove(recoveryId, out var pendingWrite))
-            {
+            if (!pendingWrite.TryClaimSave())
                 return;
+
+            PersistClaimedRecoveryWrite(pendingWrite);
+        }
+
+        private bool PersistClaimedRecoveryWrite(PendingRecoveryWrite pendingWrite)
+        {
+            var saved = false;
+            try
+            {
+                lock (pendingWrite.PersistenceGate)
+                {
+                    lock (_pendingRecoveryWritesSync)
+                    {
+                        if (!_pendingRecoveryWrites.TryGetValue(pendingWrite.Snapshot.RecoveryId, out var current) ||
+                            !ReferenceEquals(current, pendingWrite))
+                        {
+                            pendingWrite.Completion.TrySetResult(false);
+                            return false;
+                        }
+                    }
+
+                    saved = _documentRecoveryService.SaveSnapshot(pendingWrite.Snapshot.ToRecoverySnapshot());
+                }
+            }
+            catch (Exception ex)
+            {
+                DeveloperDiagnostics.LogException("CrashRecovery", ex, "Recovery snapshot persistence failed.", new Dictionary<string, object?>
+                {
+                    ["recoveryId"] = pendingWrite.Snapshot.RecoveryId,
+                    ["revision"] = pendingWrite.Snapshot.TextSnapshot.Revision
+                });
+            }
+            finally
+            {
+                lock (_pendingRecoveryWritesSync)
+                {
+                    if (_pendingRecoveryWrites.TryGetValue(pendingWrite.Snapshot.RecoveryId, out var current) &&
+                        ReferenceEquals(current, pendingWrite))
+                        _pendingRecoveryWrites.Remove(pendingWrite.Snapshot.RecoveryId);
+                }
+                pendingWrite.Completion.TrySetResult(saved);
+                StopRecoveryWriteTimer(pendingWrite);
             }
 
-            pendingWrite.Timer?.Stop();
-            pendingWrite.Timer?.Dispose();
+            return saved;
+        }
+
+        private void DiscardRecoverySafely(string recoveryId)
+        {
+            PendingRecoveryWrite? pendingWrite;
+            lock (_pendingRecoveryWritesSync)
+            {
+                _pendingRecoveryWrites.Remove(recoveryId, out pendingWrite);
+            }
+
+            StopRecoveryWriteTimer(pendingWrite);
+            var persistenceGate = pendingWrite?.PersistenceGate ?? new object();
+            lock (persistenceGate)
+            {
+                _documentRecoveryService.DiscardRecovery(recoveryId);
+            }
+        }
+
+        private static void StopRecoveryWriteTimer(PendingRecoveryWrite? pendingWrite)
+        {
+            if (pendingWrite?.Timer is not { } timer)
+                return;
+
+            timer.Stop();
+            timer.Dispose();
         }
 
         public async Task<bool> ShutdownTerminalAsync(CancellationToken cancellationToken = default)
@@ -5420,10 +5532,10 @@ namespace PS7ScriptDesk.UI.ViewModels
             _activeInternalTerminalCommandRequestId = null;
             _activeInternalTerminalCommandGeneration = 0;
             _activeInternalTerminalCommandProcessId = null;
-            if (generation == _liveConsoleService.CurrentSessionGeneration)
-                _interactiveTerminalCoordinator.TryReplaceGeneration(generation, nextState, reason);
             if (clearRunning)
                 IsExecutionRunning = false;
+            if (generation == _liveConsoleService.CurrentSessionGeneration)
+                _interactiveTerminalCoordinator.TryReplaceGeneration(generation, nextState, reason);
             RefreshCommandStates();
             return ended;
         }
@@ -6005,6 +6117,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                     ["outcome"] = result.Outcome.ToString(),
                     ["contentOmitted"] = true
                 });
+                _ = ObserveClearConsoleSettlementAsync(clearRequestId, generation, result.ProcessId, clearTimer);
             }
             catch (Exception ex)
             {
@@ -6020,6 +6133,34 @@ namespace PS7ScriptDesk.UI.ViewModels
                 });
                 PostToUi(() => StatusText = "Terminal clear failed; existing output was preserved. Use Reset Console if the session is unavailable.");
             }
+        }
+
+        private async Task ObserveClearConsoleSettlementAsync(Guid requestId, int generation, int? processId, System.Diagnostics.Stopwatch timer)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(12)).ConfigureAwait(false);
+            PostToUi(() =>
+            {
+                if (_activeInternalTerminalCommandRequestId != requestId ||
+                    _activeInternalTerminalCommandGeneration != generation ||
+                    _activeInternalTerminalCommandProcessId != processId)
+                    return;
+                StatusText = "Clear Console completion could not be confirmed. Runtime recovery is required; use Reset Console before running another command.";
+                EndInternalTerminalCommand(
+                    requestId,
+                    InteractiveTerminalState.RecoveryRequired,
+                    "Clear Console completion was not confirmed before the settlement deadline.",
+                    clearRunning: true);
+                DeveloperDiagnostics.LogWarning("Terminal", "Clear Console settlement deadline elapsed without matching prompt evidence; the terminal entered recovery-required state.", new Dictionary<string, object?>
+                {
+                    ["requestId"] = requestId,
+                    ["terminalGeneration"] = generation,
+                    ["processId"] = processId,
+                    ["elapsedMilliseconds"] = timer.Elapsed.TotalMilliseconds,
+                    ["completionEstablished"] = false,
+                    ["terminalState"] = InteractiveTerminalState.RecoveryRequired.ToString(),
+                    ["contentOmitted"] = true
+                });
+            });
         }
 
         private async Task OnRefreshRuntimesAsync()
@@ -9106,10 +9247,12 @@ namespace PS7ScriptDesk.UI.ViewModels
             }
             finally
             {
+                // Clear the recovery gate before queuing UI presentation work so
+                // an immediate subsequent process exit starts a fresh recovery.
+                Interlocked.Exchange(ref _resetConsoleInProgress, 0);
                 _consoleRecoveryGate.Release();
                 PostToUi(() =>
                 {
-                    Interlocked.Exchange(ref _resetConsoleInProgress, 0);
                     IsStopInProgress = false;
                     ReconcileDeferredResetPromptObservation();
                     RefreshCommandStates();
@@ -10126,14 +10269,19 @@ namespace PS7ScriptDesk.UI.ViewModels
         {
             private int _saveClaimed;
 
-            public PendingRecoveryWrite(PendingRecoverySnapshot snapshot)
+            public PendingRecoveryWrite(PendingRecoverySnapshot snapshot, object? persistenceGate = null)
             {
                 Snapshot = snapshot;
+                PersistenceGate = persistenceGate ?? new object();
             }
 
             public PendingRecoverySnapshot Snapshot { get; }
 
             public System.Timers.Timer? Timer { get; set; }
+
+            public object PersistenceGate { get; }
+
+            public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
             public bool TryClaimSave()
                 => Interlocked.CompareExchange(ref _saveClaimed, 1, 0) == 0;

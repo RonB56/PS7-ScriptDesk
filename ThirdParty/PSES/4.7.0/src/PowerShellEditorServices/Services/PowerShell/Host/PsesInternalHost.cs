@@ -84,6 +84,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private readonly CancellationContext _cancellationContext;
 
+        private readonly object _consoleCommandCancellationGate = new();
+
+        private CancellationTokenSource _activeConsoleCommandCancellation;
+
         internal readonly ReadLineProvider _readLineProvider;
 
         private readonly Thread _pipelineThread;
@@ -109,6 +113,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         private bool _skipNextPrompt;
 
         private CancellationToken _readKeyCancellationToken;
+
+        private int _readKeyWakeRequested;
+
+        private int _blockingReadKeyActive;
 
         private bool _resettingRunspace;
 
@@ -234,6 +242,8 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private bool ShouldExitExecutionLoop => _shouldExit || _shuttingDown != 0;
 
+        internal bool IsApplicationShutdownRequested => ShouldExitExecutionLoop;
+
         public override void EnterNestedPrompt() => PushPowerShellAndRunLoop(
             CreateNestedPowerShell(CurrentRunspace),
             PowerShellFrameType.Nested | PowerShellFrameType.Repl);
@@ -358,11 +368,30 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         public void TriggerShutdown()
         {
-            _logger.LogDebug("Shutting down host...");
             if (Interlocked.Exchange(ref _shuttingDown, 1) == 0)
             {
                 _cancellationContext.CancelCurrentTaskStack();
+                if (Volatile.Read(ref _blockingReadKeyActive) != 0)
+                {
+                    RequestReadKeyWakeup();
+                }
             }
+        }
+
+        private void RequestReadKeyWakeup()
+        {
+            // Console.ReadKey is not cancellable. Its token callback normally asks
+            // the client to send a synthetic key, but shutdown can race the gap
+            // between printing a prompt and registering that callback. Request
+            // the same wakeup here and coalesce it with the callback so only one
+            // synthetic key is sent for this ReadKey wait.
+            if (Interlocked.Exchange(ref _readKeyWakeRequested, 1) != 0)
+            {
+                return;
+            }
+
+            _languageServer?.SendNotification("powerShell/sendKeyPress");
+            DebugServer?.SendNotification("powerShell/sendKeyPress");
         }
 
         public void SetExit()
@@ -478,6 +507,29 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         }
 
         public void CancelCurrentTask() => _cancellationContext.CancelCurrentTask();
+
+        public bool TryCancelActiveConsoleCommand()
+        {
+            CancellationTokenSource activeCancellation;
+            lock (_consoleCommandCancellationGate)
+            {
+                activeCancellation = _activeConsoleCommandCancellation;
+                if (activeCancellation is null)
+                {
+                    return false;
+                }
+            }
+
+            try
+            {
+                activeCancellation.Cancel();
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
 
         public void CancelIdleParentTask() => _cancellationContext.CancelIdleParentTask();
 
@@ -885,7 +937,6 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                 return;
             }
 
-            _logger.LogDebug("PSES pipeline thread loop shutting down");
             _stopped.SetResult(true);
         }
 
@@ -1001,6 +1052,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             {
                 string prompt = GetPrompt(cancellationToken);
                 UI.Write(prompt);
+                _languageServer?.SendNotification("scriptDesk/consolePromptReady", new { });
                 string userInput = InvokeReadLine(cancellationToken);
 
                 // If the user input was empty it's because:
@@ -1114,6 +1166,12 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         private void InvokeInput(string input, CancellationToken cancellationToken)
         {
             SetBusy(true);
+            CancellationTokenSource consoleCommandCancellation =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            lock (_consoleCommandCancellationGate)
+            {
+                _activeConsoleCommandCancellation = consoleCommandCancellation;
+            }
 
             try
             {
@@ -1126,7 +1184,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                     InvokePSCommand(
                         new PSCommand().AddScript("$global:__psEditorServices_userInput = $args[0]").AddArgument(input),
                         new PowerShellExecutionOptions { ThrowOnError = false, WriteOutputToHost = false },
-                        cancellationToken);
+                        consoleCommandCancellation.Token);
 
                     // Invoke the PSConsoleHostReadLine wrapper. We don't write the output because it
                     // returns the command line (user input) which would then be duplicate noise. Fortunately
@@ -1134,13 +1192,13 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                     InvokePSCommand(
                         new PSCommand().AddScript("PSConsoleHostReadLine"),
                         new PowerShellExecutionOptions { ThrowOnError = false, WriteOutputToHost = false },
-                        cancellationToken);
+                        consoleCommandCancellation.Token);
 
                     // Reset our global variable.
                     InvokePSCommand(
                         new PSCommand().AddScript("$global:__psEditorServices_userInput = \"\""),
                         new PowerShellExecutionOptions { ThrowOnError = false, WriteOutputToHost = false },
-                        cancellationToken);
+                        consoleCommandCancellation.Token);
                 }
 
                 InvokePSCommand(
@@ -1152,10 +1210,18 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                         WriteOutputToHost = true,
                         FromRepl = true,
                     },
-                    cancellationToken);
+                    consoleCommandCancellation.Token);
             }
             finally
             {
+                lock (_consoleCommandCancellationGate)
+                {
+                    if (ReferenceEquals(_activeConsoleCommandCancellation, consoleCommandCancellation))
+                    {
+                        _activeConsoleCommandCancellation = null;
+                    }
+                }
+                consoleCommandCancellation.Dispose();
                 SetBusy(false);
             }
         }
@@ -1355,28 +1421,26 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             // this call, but the .NET API ReadKey is not cancellable, and is stuck until we send
             // input. This leads to a myriad of problems, but we circumvent them by pretending to
             // press a key, thus allowing ReadKey to return, and us to ignore it.
-            using CancellationTokenRegistration registration = _readKeyCancellationToken.Register(
-                () =>
-                {
-                    // For the regular Extension Terminal, we have an associated language server on
-                    // which we can send a notification, and have the client subscribe an action to
-                    // send a key press.
-                    _languageServer?.SendNotification("powerShell/sendKeyPress");
-
-                    // When temporary Extension Terminals are spawned, there will be no associated
-                    // language server, but instead a debug adaptor server. In this case, the
-                    // notification sent here will come across as a DebugSessionCustomEvent to which
-                    // we can subscribe in the same way.
-                    DebugServer?.SendNotification("powerShell/sendKeyPress");
-                });
-
             // PSReadLine doesn't tell us when CtrlC was sent. So instead we keep track of the last
             // key here. This isn't functionally required, but helps us determine when the prompt
             // needs a newline added
             //
             // TODO: We may want to allow users of PSES to override this method call.
-            _lastKey = System.Console.ReadKey(intercept);
-            return _lastKey.Value;
+            Interlocked.Exchange(ref _blockingReadKeyActive, 1);
+            try
+            {
+                using CancellationTokenRegistration registration = _readKeyCancellationToken.Register(RequestReadKeyWakeup);
+                _lastKey = System.Console.ReadKey(intercept);
+                return _lastKey.Value;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _blockingReadKeyActive, 0);
+                if (Volatile.Read(ref _shuttingDown) == 0)
+                {
+                    Interlocked.Exchange(ref _readKeyWakeRequested, 0);
+                }
+            }
         }
 
         internal ConsoleKeyInfo ReadKey(bool intercept, CancellationToken cancellationToken)
@@ -1407,6 +1471,18 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         }
 
         private readonly object _replFromAnotherThread = new();
+        private int _normalEditorExecutionActive;
+        private int _normalEditorExecutionDebuggerStop;
+
+        internal void BeginNormalEditorExecution()
+        {
+            Volatile.Write(ref _normalEditorExecutionDebuggerStop, 0);
+            Volatile.Write(ref _normalEditorExecutionActive, 1);
+        }
+
+        internal bool NormalEditorExecutionHadDebuggerStop => Volatile.Read(ref _normalEditorExecutionDebuggerStop) != 0;
+
+        internal void EndNormalEditorExecution() => Volatile.Write(ref _normalEditorExecutionActive, 0);
 
         internal void WaitForExternalDebuggerStops()
         {
@@ -1417,6 +1493,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private void OnDebuggerStopped(object sender, DebuggerStopEventArgs debuggerStopEventArgs)
         {
+            if (Volatile.Read(ref _normalEditorExecutionActive) != 0)
+            {
+                // A normal editor request has no DAP owner for a nested debugger REPL.
+                // Stop the affected pipeline; the bridge reports its actual outcome.
+                Volatile.Write(ref _normalEditorExecutionDebuggerStop, 1);
+                debuggerStopEventArgs.ResumeAction = DebuggerResumeAction.Stop;
+                return;
+            }
             // If ErrorActionPreference is set to Break, any engine exception is going to trigger a
             // pipeline stop. Technically this is the same behavior as a standalone PowerShell
             // process, but we use pipeline stops with greater frequency due to features like run

@@ -23,6 +23,8 @@ namespace PS7ScriptDesk.Shell.Editor
         public string RuntimeArchitecture { get; set; } = string.Empty;
         public string RuntimePsHome { get; set; } = string.Empty;
         public string ModuleFingerprintHash { get; set; } = string.Empty;
+        public string SnapshotGenerationId { get; set; } = string.Empty;
+        public string SnapshotSha256 { get; set; } = string.Empty;
         public long BuiltUtcTicks { get; set; }
         public long CreatedUtcTicks { get; set; }
         public int CatalogCount { get; set; }
@@ -110,7 +112,12 @@ namespace PS7ScriptDesk.Shell.Editor
 
     internal static class EditorMetadataCacheStore
     {
-        private const int SnapshotFormatVersion = 1;
+        private const int SnapshotFormatVersion = 2;
+        private const long MaximumSnapshotFileBytes = 128L * 1024 * 1024;
+        private const int MaximumSnapshotStringBytes = 1024 * 1024;
+        private const long MaximumCumulativeStringBytes = 64L * 1024 * 1024;
+        private const int MaximumCumulativeCollectionItems = 500_000;
+        private const int MaximumCollectionItems = 200_000;
         private const string SnapshotFileName = "metadata-cache.bin";
         private const string ManifestFileName = "manifest.json";
         private static readonly AsyncLocal<string?> CacheRootOverride = new();
@@ -222,6 +229,12 @@ namespace PS7ScriptDesk.Shell.Editor
                     return false;
                 }
 
+                if (new FileInfo(manifestPath).Length > 1024 * 1024)
+                {
+                    reason = "Manifest exceeded the maximum supported size.";
+                    return false;
+                }
+
                 var manifestJson = File.ReadAllText(manifestPath, Encoding.UTF8);
                 manifest = JsonSerializer.Deserialize<EditorMetadataCacheManifest>(manifestJson, ManifestSerializerOptions) ?? new EditorMetadataCacheManifest();
                 if (!string.Equals(NormalizeRuntimePath(manifest.RuntimePath), normalizedRuntimePath, StringComparison.OrdinalIgnoreCase))
@@ -231,49 +244,67 @@ namespace PS7ScriptDesk.Shell.Editor
                 }
 
                 using var fileStream = new FileStream(snapshotPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (fileStream.Length > MaximumSnapshotFileBytes)
+                {
+                    reason = "Snapshot exceeded the maximum supported size.";
+                    return false;
+                }
+                var snapshotHash = Convert.ToHexString(SHA256.HashData(fileStream));
+                fileStream.Position = 0;
                 using var reader = new BinaryReader(fileStream, Encoding.UTF8, leaveOpen: false);
+                var readBudget = new CacheReadBudget();
 
                 var formatVersion = reader.ReadInt32();
-                if (formatVersion != SnapshotFormatVersion)
+                if (formatVersion is not (1 or SnapshotFormatVersion))
                 {
                     reason = $"Snapshot format version {formatVersion} does not match expected version {SnapshotFormatVersion}.";
                     return false;
                 }
 
-                var catalogCount = reader.ReadInt32();
+                var snapshotGenerationId = formatVersion >= 2 ? ReadBoundedString(reader, readBudget) : string.Empty;
+                if (formatVersion >= 2 &&
+                    (string.IsNullOrWhiteSpace(snapshotGenerationId) ||
+                     !string.Equals(manifest.SnapshotGenerationId, snapshotGenerationId, StringComparison.Ordinal) ||
+                     !string.Equals(manifest.SnapshotSha256, snapshotHash, StringComparison.OrdinalIgnoreCase)))
+                {
+                    reason = "Manifest and binary snapshot do not identify the same cache generation.";
+                    return false;
+                }
+
+                var catalogCount = ReadBoundedCount(reader, readBudget, MaximumCollectionItems);
                 var commands = new List<PowerShellCommandReference>(catalogCount);
                 for (var index = 0; index < catalogCount; index++)
                 {
                     commands.Add(new PowerShellCommandReference(
-                        reader.ReadString(),
-                        reader.ReadString(),
-                        reader.ReadString(),
+                        ReadBoundedString(reader, readBudget),
+                        ReadBoundedString(reader, readBudget),
+                        ReadBoundedString(reader, readBudget),
                         reader.ReadBoolean(),
-                        reader.ReadString()));
+                        ReadBoundedString(reader, readBudget)));
                 }
 
-                var quickInfoCount = reader.ReadInt32();
+                var quickInfoCount = ReadBoundedCount(reader, readBudget, MaximumCollectionItems);
                 var quickInfos = new Dictionary<string, PowerShellQuickInfo>(quickInfoCount, StringComparer.OrdinalIgnoreCase);
                 for (var index = 0; index < quickInfoCount; index++)
                 {
-                    var key = reader.ReadString();
-                    var title = reader.ReadString();
-                    var kind = reader.ReadString();
-                    var moduleName = reader.ReadString();
-                    var synopsis = reader.ReadString();
-                    var syntax = reader.ReadString();
-                    var parameterCount = reader.ReadInt32();
+                    var key = ReadBoundedString(reader, readBudget);
+                    var title = ReadBoundedString(reader, readBudget);
+                    var kind = ReadBoundedString(reader, readBudget);
+                    var moduleName = ReadBoundedString(reader, readBudget);
+                    var synopsis = ReadBoundedString(reader, readBudget);
+                    var syntax = ReadBoundedString(reader, readBudget);
+                    var parameterCount = ReadBoundedCount(reader, readBudget, MaximumCollectionItems);
                     var parameters = new List<PowerShellParameterQuickInfo>(parameterCount);
                     for (var parameterIndex = 0; parameterIndex < parameterCount; parameterIndex++)
                     {
-                        var name = reader.ReadString();
-                        var typeName = reader.ReadString();
+                        var name = ReadBoundedString(reader, readBudget);
+                        var typeName = ReadBoundedString(reader, readBudget);
                         var mandatory = reader.ReadBoolean();
                         var hasPosition = reader.ReadBoolean();
                         var position = hasPosition ? reader.ReadInt32() : (int?)null;
-                        var aliases = ReadStringList(reader);
-                        var validValues = ReadStringList(reader);
-                        var enumValues = ReadStringList(reader);
+                        var aliases = ReadStringList(reader, readBudget);
+                        var validValues = ReadStringList(reader, readBudget);
+                        var enumValues = ReadStringList(reader, readBudget);
                         var isSwitch = reader.ReadBoolean();
 
                         parameters.Add(new PowerShellParameterQuickInfo(
@@ -288,6 +319,13 @@ namespace PS7ScriptDesk.Shell.Editor
                     }
 
                     quickInfos[key] = new PowerShellQuickInfo(title, kind, moduleName, synopsis, syntax, parameters);
+                }
+
+                if (catalogCount != manifest.CatalogCount || quickInfoCount != manifest.QuickInfoCount ||
+                    fileStream.Position != fileStream.Length)
+                {
+                    reason = "Manifest counts or binary snapshot length are inconsistent.";
+                    return false;
                 }
 
                 snapshot = new EditorMetadataCacheSnapshot(new PowerShellCommandCatalog(commands), quickInfos);
@@ -330,8 +368,9 @@ namespace PS7ScriptDesk.Shell.Editor
 
             var manifestPath = Path.Combine(cacheDirectory, ManifestFileName);
             var snapshotPath = Path.Combine(cacheDirectory, SnapshotFileName);
-            var temporaryManifestPath = manifestPath + ".tmp";
-            var temporarySnapshotPath = snapshotPath + ".tmp";
+            var temporaryManifestPath = manifestPath + $".{Guid.NewGuid():N}.tmp";
+            var temporarySnapshotPath = snapshotPath + $".{Guid.NewGuid():N}.tmp";
+            var snapshotGenerationId = Guid.NewGuid().ToString("N");
 
             var runtimeFileInfo = SafeGetFileInfo(normalizedRuntimePath);
             var manifest = new EditorMetadataCacheManifest
@@ -351,58 +390,75 @@ namespace PS7ScriptDesk.Shell.Editor
             };
             var snapshotHealth = EditorMetadataSnapshotValidator.BuildHealth(snapshot);
 
-            using (var fileStream = new FileStream(temporarySnapshotPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var writer = new BinaryWriter(fileStream, Encoding.UTF8, leaveOpen: false))
+            try
             {
-                writer.Write(SnapshotFormatVersion);
-                writer.Write(snapshot.Catalog.Commands.Count);
-                foreach (var command in snapshot.Catalog.Commands)
+                using (var fileStream = new FileStream(temporarySnapshotPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new BinaryWriter(fileStream, Encoding.UTF8, leaveOpen: false))
                 {
-                    writer.Write(command.Name ?? string.Empty);
-                    writer.Write(command.Kind ?? string.Empty);
-                    writer.Write(command.ModuleName ?? string.Empty);
-                    writer.Write(command.IsAlias);
-                    writer.Write(command.ResolvedCommandName ?? string.Empty);
-                }
-
-                writer.Write(snapshot.QuickInfos.Count);
-                foreach (var pair in snapshot.QuickInfos.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase))
-                {
-                    writer.Write(pair.Key ?? string.Empty);
-
-                    var quickInfo = pair.Value;
-                    writer.Write(quickInfo.Title ?? string.Empty);
-                    writer.Write(quickInfo.Kind ?? string.Empty);
-                    writer.Write(quickInfo.ModuleName ?? string.Empty);
-                    writer.Write(quickInfo.Synopsis ?? string.Empty);
-                    writer.Write(quickInfo.Syntax ?? string.Empty);
-                    writer.Write(quickInfo.Parameters.Count);
-                    foreach (var parameter in quickInfo.Parameters)
+                    writer.Write(SnapshotFormatVersion);
+                    writer.Write(snapshotGenerationId);
+                    writer.Write(snapshot.Catalog.Commands.Count);
+                    foreach (var command in snapshot.Catalog.Commands)
                     {
-                        writer.Write(parameter.Name ?? string.Empty);
-                        writer.Write(parameter.TypeName ?? string.Empty);
-                        writer.Write(parameter.Mandatory);
-                        writer.Write(parameter.Position.HasValue);
-                        if (parameter.Position.HasValue)
-                        {
-                            writer.Write(parameter.Position.Value);
-                        }
+                        writer.Write(command.Name ?? string.Empty);
+                        writer.Write(command.Kind ?? string.Empty);
+                        writer.Write(command.ModuleName ?? string.Empty);
+                        writer.Write(command.IsAlias);
+                        writer.Write(command.ResolvedCommandName ?? string.Empty);
+                    }
 
-                        WriteStringList(writer, parameter.Aliases);
-                        WriteStringList(writer, parameter.ValidValues);
-                        WriteStringList(writer, parameter.EnumValues);
-                        writer.Write(parameter.IsSwitch);
+                    writer.Write(snapshot.QuickInfos.Count);
+                    foreach (var pair in snapshot.QuickInfos.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase))
+                    {
+                        writer.Write(pair.Key ?? string.Empty);
+
+                        var quickInfo = pair.Value;
+                        writer.Write(quickInfo.Title ?? string.Empty);
+                        writer.Write(quickInfo.Kind ?? string.Empty);
+                        writer.Write(quickInfo.ModuleName ?? string.Empty);
+                        writer.Write(quickInfo.Synopsis ?? string.Empty);
+                        writer.Write(quickInfo.Syntax ?? string.Empty);
+                        writer.Write(quickInfo.Parameters.Count);
+                        foreach (var parameter in quickInfo.Parameters)
+                        {
+                            writer.Write(parameter.Name ?? string.Empty);
+                            writer.Write(parameter.TypeName ?? string.Empty);
+                            writer.Write(parameter.Mandatory);
+                            writer.Write(parameter.Position.HasValue);
+                            if (parameter.Position.HasValue)
+                            {
+                                writer.Write(parameter.Position.Value);
+                            }
+
+                            WriteStringList(writer, parameter.Aliases);
+                            WriteStringList(writer, parameter.ValidValues);
+                            WriteStringList(writer, parameter.EnumValues);
+                            writer.Write(parameter.IsSwitch);
+                        }
                     }
                 }
+
+                manifest.SnapshotGenerationId = snapshotGenerationId;
+                manifest.SnapshotSha256 = ComputeFileSha256(temporarySnapshotPath);
+                var manifestJson = JsonSerializer.Serialize(manifest, ManifestSerializerOptions);
+                using (var manifestStream = new FileStream(temporaryManifestPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var manifestWriter = new StreamWriter(manifestStream, new UTF8Encoding(false)))
+                {
+                    manifestWriter.Write(manifestJson);
+                    manifestWriter.Flush();
+                    manifestStream.Flush(flushToDisk: true);
+                }
+
+                ReplaceFileAtomically(temporarySnapshotPath, snapshotPath);
+                ReplaceFileAtomically(temporaryManifestPath, manifestPath);
+                stopwatch.Stop();
+                AppLogger.Info("EditorMetadataCache", $"Saved metadata snapshot in {stopwatch.ElapsedMilliseconds:N0} ms. CacheDirectory='{cacheDirectory}', SnapshotPath='{snapshotPath}', ManifestPath='{manifestPath}'. {EditorMetadataSnapshotValidator.Describe(snapshotHealth)}.");
             }
-
-            var manifestJson = JsonSerializer.Serialize(manifest, ManifestSerializerOptions);
-            File.WriteAllText(temporaryManifestPath, manifestJson, new UTF8Encoding(false));
-
-            ReplaceFileAtomically(temporarySnapshotPath, snapshotPath);
-            ReplaceFileAtomically(temporaryManifestPath, manifestPath);
-            stopwatch.Stop();
-            AppLogger.Info("EditorMetadataCache", $"Saved metadata snapshot in {stopwatch.ElapsedMilliseconds:N0} ms. CacheDirectory='{cacheDirectory}', SnapshotPath='{snapshotPath}', ManifestPath='{manifestPath}'. {EditorMetadataSnapshotValidator.Describe(snapshotHealth)}.");
+            finally
+            {
+                TryDeleteTemporaryFile(temporarySnapshotPath);
+                TryDeleteTemporaryFile(temporaryManifestPath);
+            }
         }
 
         public static string NormalizeRuntimePath(string runtimePath)
@@ -983,16 +1039,75 @@ namespace PS7ScriptDesk.Shell.Editor
             }
         }
 
-        private static List<string> ReadStringList(BinaryReader reader)
+        private static List<string> ReadStringList(BinaryReader reader, CacheReadBudget budget)
         {
-            var count = reader.ReadInt32();
+            var count = ReadBoundedCount(reader, budget, MaximumCollectionItems);
             var items = new List<string>(count);
             for (var index = 0; index < count; index++)
             {
-                items.Add(reader.ReadString());
+                items.Add(ReadBoundedString(reader, budget));
             }
 
             return items;
+        }
+
+        private static int ReadBoundedCount(BinaryReader reader, CacheReadBudget budget, int maximum)
+        {
+            var count = reader.ReadInt32();
+            if (count < 0 || count > maximum || !budget.TryConsumeItems(count))
+                throw new InvalidDataException("Metadata cache collection count exceeded its supported bounds.");
+            return count;
+        }
+
+        private static string ReadBoundedString(BinaryReader reader, CacheReadBudget budget)
+        {
+            var byteLength = reader.Read7BitEncodedInt();
+            if (byteLength < 0 || byteLength > MaximumSnapshotStringBytes ||
+                byteLength > reader.BaseStream.Length - reader.BaseStream.Position ||
+                !budget.TryConsumeStringBytes(byteLength))
+                throw new InvalidDataException("Metadata cache string length exceeded its supported bounds.");
+
+            var bytes = reader.ReadBytes(byteLength);
+            if (bytes.Length != byteLength)
+                throw new EndOfStreamException("Metadata cache string was truncated.");
+            return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes);
+        }
+
+        private static string ComputeFileSha256(string path)
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return Convert.ToHexString(SHA256.HashData(stream));
+        }
+
+        private static void TryDeleteTemporaryFile(string path)
+        {
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                AppLogger.Warning("EditorMetadataCache", $"A metadata cache temporary file could not be removed. FileName='{Path.GetFileName(path)}'. {ex.Message}");
+            }
+        }
+
+        private sealed class CacheReadBudget
+        {
+            private long _stringBytes;
+            private int _collectionItems;
+
+            public bool TryConsumeStringBytes(int byteLength)
+            {
+                if (byteLength < 0 || _stringBytes > MaximumCumulativeStringBytes - byteLength)
+                    return false;
+                _stringBytes += byteLength;
+                return true;
+            }
+
+            public bool TryConsumeItems(int count)
+            {
+                if (count < 0 || _collectionItems > MaximumCumulativeCollectionItems - count)
+                    return false;
+                _collectionItems += count;
+                return true;
+            }
         }
 
         private sealed class CacheRootScope : IDisposable

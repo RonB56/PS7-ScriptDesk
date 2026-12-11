@@ -87,18 +87,30 @@ namespace PS7ScriptDesk.Infrastructure.Services
                         status.Status,
                         status.Description));
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+                catch (JsonException ex)
                 {
                     DeveloperDiagnostics.LogException(
                         "CrashRecovery",
                         ex,
-                        "Recovery artifact could not be read; it will be quarantined without blocking startup.",
+                        "Recovery artifact contains invalid JSON and will be quarantined without blocking startup.",
                         new Dictionary<string, object?>
                         {
                             ["recoveryFileName"] = Path.GetFileName(recoveryFilePath),
                             ["recoveryId"] = model?.RecoveryId
                         });
                     QuarantineInvalidRecoveryFile(recoveryFilePath, "UnreadableOrCorrupt");
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+                {
+                    DeveloperDiagnostics.LogException(
+                        "CrashRecovery",
+                        ex,
+                        "Recovery artifact could not be read because of a filesystem access failure; it was left in place for a later scan.",
+                        new Dictionary<string, object?>
+                        {
+                            ["recoveryFileName"] = Path.GetFileName(recoveryFilePath),
+                            ["recoveryId"] = model?.RecoveryId
+                        });
                 }
             }
 
@@ -124,6 +136,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 return false;
             }
 
+            string? temporaryPath = null;
             try
             {
                 Directory.CreateDirectory(_recoveryStorageDirectory);
@@ -143,7 +156,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 };
 
                 var targetPath = GetRecoveryFilePath(snapshot.RecoveryId);
-                var temporaryPath = Path.Combine(
+                temporaryPath = Path.Combine(
                     _recoveryStorageDirectory,
                     $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
                 var json = JsonSerializer.Serialize(model, SerializerOptions);
@@ -198,6 +211,28 @@ namespace PS7ScriptDesk.Infrastructure.Services
                         ["contentLength"] = snapshot.Content?.Length ?? 0
                     });
                 return false;
+            }
+            finally
+            {
+                if (temporaryPath is not null && File.Exists(temporaryPath))
+                {
+                    try
+                    {
+                        File.Delete(temporaryPath);
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+                    {
+                        DeveloperDiagnostics.LogException(
+                            "CrashRecovery",
+                            ex,
+                            "Temporary recovery snapshot artifact could not be removed after the write attempt.",
+                            new Dictionary<string, object?>
+                            {
+                                ["recoveryId"] = snapshot.RecoveryId,
+                                ["temporaryFileName"] = Path.GetFileName(temporaryPath)
+                            });
+                    }
+                }
             }
         }
 
@@ -261,9 +296,9 @@ namespace PS7ScriptDesk.Infrastructure.Services
                     fileInfo.LastWriteTimeUtc == model.OriginalLastWriteTimeUtc.Value &&
                     fileInfo.Length == model.OriginalLength.Value;
 
-                if (metadataMatches)
+                if (metadataMatches && string.IsNullOrWhiteSpace(model.OriginalContentSha256))
                 {
-                    return new FileStatusEvaluation(DocumentRecoveryFileStatus.OriginalUnchanged, "Original file appears unchanged since the recovery snapshot.");
+                    return new FileStatusEvaluation(DocumentRecoveryFileStatus.OriginalUnchanged, "Original file metadata matches the recovery snapshot; no content hash was available for verification.");
                 }
 
                 if (string.IsNullOrWhiteSpace(model.OriginalContentSha256))
@@ -273,7 +308,9 @@ namespace PS7ScriptDesk.Infrastructure.Services
 
                 var currentHash = ComputeSha256(File.ReadAllText(originalPath));
                 return string.Equals(currentHash, model.OriginalContentSha256, StringComparison.OrdinalIgnoreCase)
-                    ? new FileStatusEvaluation(DocumentRecoveryFileStatus.OriginalUnchanged, "Original file metadata changed, but its content still matches the recovery baseline.")
+                    ? new FileStatusEvaluation(DocumentRecoveryFileStatus.OriginalUnchanged, metadataMatches
+                        ? "Original file metadata and content match the recovery baseline."
+                        : "Original file metadata changed, but its content still matches the recovery baseline.")
                     : new FileStatusEvaluation(DocumentRecoveryFileStatus.OriginalModified, "Original file content changed after the recovery snapshot.");
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)

@@ -3,6 +3,7 @@
 
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -29,6 +30,8 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private DebugAdapterServer _debugAdapterServer;
         private PsesInternalHost _psesHost;
         private bool _startedPses;
+        private bool _breakpointResourcesSettled;
+        private int _disposed;
         private readonly bool _isTemp;
         // FIXME: This was never actually used in the debug server. Since we never have a debug server without an LSP, we could probably remove this and either reuse the MEL from the LSP, or create a new one here. It is probably best to only use this for exceptions that we can't reasonably send via the DAP protocol, which should only be anything before the initialize request.
         protected readonly HostLogger _hostLogger;
@@ -50,6 +53,14 @@ namespace Microsoft.PowerShell.EditorServices.Server
 
         internal IServiceProvider ServiceProvider { get; }
 
+        internal bool IsApplicationShutdownRequested => _psesHost?.IsApplicationShutdownRequested == true;
+
+        internal void NotifyDebugServerListenerReady()
+        {
+            PsesInternalHost host = _psesHost ?? ServiceProvider.GetService<PsesInternalHost>();
+            host?.DebugContext.NotifyDebugServerStarted();
+        }
+
         /// <summary>
         /// Start the debug server listening.
         /// </summary>
@@ -61,8 +72,6 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 // We need to let the PowerShell Context Service know that we are in a debug session
                 // so that it doesn't send the powerShell/startDebugger message.
                 _psesHost = ServiceProvider.GetService<PsesInternalHost>();
-                _psesHost.DebugContext.IsDebugServerActive = true;
-
                 options
                     .WithInput(_inputStream)
                     .WithOutput(_outputStream)
@@ -107,9 +116,8 @@ namespace Microsoft.PowerShell.EditorServices.Server
                                 _psesHost.DebugServer = server;
                             }
 
-                            // Clear any existing breakpoints before proceeding.
-                            BreakpointService breakpointService = server.GetService<BreakpointService>();
-                            await breakpointService.RemoveAllBreakpointsAsync().ConfigureAwait(false);
+                            // Do not clear breakpoints on initialization: the shared host may
+                            // contain breakpoints from interactive activity.
                         }
                         catch (Exception e)
                         {
@@ -142,19 +150,63 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     })
                 ;
             }).ConfigureAwait(false);
+            // Publish endpoint readiness only after the transport has been created.
+            _psesHost.DebugContext.NotifyDebugServerStarted();
         }
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
             // Note that the lifetime of the DebugContext is longer than the debug server;
             // It represents the debugger on the PowerShell process we're in,
             // while a new debug server is spun up for every debugging session
-            _psesHost.DebugContext.IsDebugServerActive = false;
+            if (_psesHost?.DebugContext is { } debugContext)
+            {
+                debugContext.IsDebugServerActive = false;
+            }
+            DebugService debugService = _debugAdapterServer?.GetService<DebugService>();
+            BreakpointService breakpointService = _debugAdapterServer?.GetService<BreakpointService>();
+            debugService?.Dispose();
             _debugAdapterServer?.Dispose();
+            breakpointService?.Dispose();
             _inputStream.Dispose();
             _outputStream.Dispose();
             _serverStopped.TrySetResult(true);
-            // TODO: If the debugger has stopped, should we clear the breakpoints?
+        }
+
+        public async Task SettleBreakpointResourcesAsync()
+        {
+            if (_breakpointResourcesSettled)
+            {
+                return;
+            }
+            if (_psesHost is not null)
+            {
+                await _psesHost.DebugContext.WaitForDebugExecutionSettlementAsync().ConfigureAwait(false);
+            }
+            BreakpointService breakpointService = _debugAdapterServer?.GetService<BreakpointService>();
+            if (breakpointService is not null)
+            {
+                await breakpointService.ReleaseOwnedBreakpointsAsync().ConfigureAwait(false);
+            }
+            if (_psesHost is not null && !_psesHost.DebugContext.AreDebugBreakpointsSettled)
+            {
+                throw new InvalidOperationException("DAP runtime breakpoint resources remain unsettled.");
+            }
+            _breakpointResourcesSettled = true;
+            DebugService debugService = _debugAdapterServer?.GetService<DebugService>();
+            if (debugService is not null)
+            {
+                await debugService.DisposeAsync().ConfigureAwait(false);
+            }
+            if (breakpointService is not null)
+            {
+                await breakpointService.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
         public async Task WaitForShutdown()

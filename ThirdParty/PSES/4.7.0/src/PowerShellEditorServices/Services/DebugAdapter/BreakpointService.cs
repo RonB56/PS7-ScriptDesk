@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Management.Automation;
 using System.Threading;
@@ -16,7 +17,7 @@ using Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility;
 
 namespace Microsoft.PowerShell.EditorServices.Services
 {
-    internal class BreakpointService
+    internal class BreakpointService : IDisposable, IAsyncDisposable
     {
         /// <summary>
         /// Code used on WinPS 5.1 to set breakpoints without Script path validation.
@@ -99,6 +100,16 @@ namespace Microsoft.PowerShell.EditorServices.Services
         private readonly IInternalPowerShellExecutionService _executionService;
         private readonly PsesInternalHost _editorServicesHost;
         private readonly DebugStateService _debugStateService;
+        private readonly SemaphoreSlim _changeGate = new(1, 1);
+        private readonly object _changeGateLifetimeLock = new();
+        private readonly TaskCompletionSource<bool> _changeGateOperationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly HashSet<Breakpoint> _ownedBreakpoints = new();
+        private long _ownerGeneration;
+        private volatile bool _releaseStarted;
+        private int _activeChangeGateOperations;
+        private bool _changeGateClosing;
+        private int _changeGateDisposed;
+        private int _disposed;
 
         // TODO: This needs to be managed per nested session
         internal readonly Dictionary<string, HashSet<Breakpoint>> BreakpointsPerFile = new();
@@ -115,6 +126,60 @@ namespace Microsoft.PowerShell.EditorServices.Services
             _executionService = executionService;
             _editorServicesHost = editorServicesHost;
             _debugStateService = debugStateService;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+            StopAcceptingChangeGateOperations();
+            if (_changeGateOperationsDrained.Task.IsCompleted)
+            {
+                DisposeChangeGate();
+            }
+            else
+            {
+                _ = DisposeChangeGateAfterDrainAsync();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                StopAcceptingChangeGateOperations();
+            }
+
+            await _changeGateOperationsDrained.Task.ConfigureAwait(false);
+            DisposeChangeGate();
+        }
+
+        private void StopAcceptingChangeGateOperations()
+        {
+            lock (_changeGateLifetimeLock)
+            {
+                _changeGateClosing = true;
+                if (_activeChangeGateOperations == 0)
+                {
+                    _changeGateOperationsDrained.TrySetResult(true);
+                }
+            }
+        }
+
+        private async Task DisposeChangeGateAfterDrainAsync()
+        {
+            await _changeGateOperationsDrained.Task.ConfigureAwait(false);
+            DisposeChangeGate();
+        }
+
+        private void DisposeChangeGate()
+        {
+            if (Interlocked.Exchange(ref _changeGateDisposed, 1) == 0)
+            {
+                _changeGate.Dispose();
+            }
         }
 
         public async Task<IReadOnlyList<Breakpoint>> GetBreakpointsAsync()
@@ -136,13 +201,20 @@ namespace Microsoft.PowerShell.EditorServices.Services
 
         public async Task<IReadOnlyList<BreakpointDetails>> SetBreakpointsAsync(IReadOnlyList<BreakpointDetails> breakpoints)
         {
+            await WaitForChangeGateAsync().ConfigureAwait(false);
+            try
+            {
+                if (_releaseStarted)
+                {
+                    throw new InvalidOperationException("The debug session is ending.");
+                }
             if (BreakpointApiUtils.SupportsBreakpointApis(_editorServicesHost.CurrentRunspace))
             {
                 foreach (BreakpointDetails breakpointDetails in breakpoints)
                 {
                     try
                     {
-                        BreakpointApiUtils.SetBreakpoint(_editorServicesHost.Runspace.Debugger, breakpointDetails, _debugStateService.RunspaceId);
+                        TrackOwned(BreakpointApiUtils.SetBreakpoint(_editorServicesHost.Runspace.Debugger, breakpointDetails, _debugStateService.RunspaceId));
                     }
                     catch (InvalidOperationException e)
                     {
@@ -223,6 +295,7 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 int bpIdx = 0;
                 foreach (Breakpoint setBp in setBreakpoints)
                 {
+                    TrackOwned(setBp);
                     BreakpointDetails setBreakpoint = BreakpointDetails.Create(
                         setBp,
                         sourceBreakpoint: breakpoints[bpIdx]);
@@ -231,20 +304,29 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 }
             }
             return configuredBreakpoints;
+            }
+            finally { ReleaseChangeGate(); }
         }
 
         public async Task<IReadOnlyList<CommandBreakpointDetails>> SetCommandBreakpointsAsync(IReadOnlyList<CommandBreakpointDetails> breakpoints)
         {
+            await WaitForChangeGateAsync().ConfigureAwait(false);
+            try
+            {
+                if (_releaseStarted)
+                {
+                    throw new InvalidOperationException("The debug session is ending.");
+                }
             if (BreakpointApiUtils.SupportsBreakpointApis(_editorServicesHost.CurrentRunspace))
             {
                 foreach (CommandBreakpointDetails commandBreakpointDetails in breakpoints)
                 {
                     try
                     {
-                        BreakpointApiUtils.SetBreakpoint(
+                        TrackOwned(BreakpointApiUtils.SetBreakpoint(
                             _editorServicesHost.Runspace.Debugger,
                             commandBreakpointDetails,
-                            _debugStateService.RunspaceId);
+                            _debugStateService.RunspaceId));
                     }
                     catch (InvalidOperationException e)
                     {
@@ -305,82 +387,155 @@ namespace Microsoft.PowerShell.EditorServices.Services
                 IReadOnlyList<Breakpoint> setBreakpoints = await _executionService
                     .ExecutePSCommandAsync<Breakpoint>(psCommand, CancellationToken.None)
                     .ConfigureAwait(false);
+                foreach (Breakpoint breakpoint in setBreakpoints)
+                {
+                    TrackOwned(breakpoint);
+                }
                 configuredBreakpoints.AddRange(setBreakpoints.Select(CommandBreakpointDetails.Create));
             }
             return configuredBreakpoints;
+            }
+            finally { ReleaseChangeGate(); }
+        }
+
+        private void TrackOwned(Breakpoint breakpoint)
+        {
+            if (_ownerGeneration == 0)
+            {
+                _ownerGeneration = _editorServicesHost.DebugContext.DebugServerGeneration;
+            }
+            _ownedBreakpoints.Add(breakpoint);
+            _editorServicesHost.DebugContext.RegisterDebugBreakpoints(_ownerGeneration);
         }
 
         /// <summary>
-        /// Clears all breakpoints in the current session.
+        /// Removes only the runtime breakpoint instances installed by this DAP server.
         /// </summary>
-        public async Task RemoveAllBreakpointsAsync(string scriptPath = null)
+        public Task RemoveAllBreakpointsAsync(string scriptPath = null) => RemoveOwnedBreakpointsAsync(scriptPath, finalRelease: false);
+
+        public Task ReleaseOwnedBreakpointsAsync() => RemoveOwnedBreakpointsAsync(scriptPath: null, finalRelease: true);
+
+        private async Task RemoveOwnedBreakpointsAsync(string scriptPath, bool finalRelease)
         {
+            if (finalRelease)
+            {
+                _releaseStarted = true;
+            }
+            await WaitForChangeGateAsync().ConfigureAwait(false);
             try
             {
-                if (BreakpointApiUtils.SupportsBreakpointApis(_editorServicesHost.CurrentRunspace))
+                await RemoveOwnedCoreAsync(_ownedBreakpoints.Where(bp => scriptPath is null || PathsMatch(scriptPath, bp.Script)).ToArray()).ConfigureAwait(false);
+                if (finalRelease && _ownedBreakpoints.Count == 0 && _ownerGeneration != 0)
                 {
-                    foreach (Breakpoint breakpoint in BreakpointApiUtils.GetBreakpoints(
-                            _editorServicesHost.Runspace.Debugger,
-                            _debugStateService.RunspaceId))
-                    {
-                        if (scriptPath is null || scriptPath == breakpoint.Script)
-                        {
-                            BreakpointApiUtils.RemoveBreakpoint(
-                                _editorServicesHost.Runspace.Debugger,
-                                breakpoint,
-                                _debugStateService.RunspaceId);
-                        }
-                    }
-                    return;
+                    _editorServicesHost.DebugContext.SettleDebugBreakpoints(_ownerGeneration);
                 }
-
-                // Legacy behavior
-                PSCommand psCommand = new PSCommand().AddCommand(@"Microsoft.PowerShell.Utility\Get-PSBreakpoint");
-
-                if (!string.IsNullOrEmpty(scriptPath))
-                {
-                    psCommand.AddParameter("Script", scriptPath);
-                }
-
-                psCommand.AddCommand(@"Microsoft.PowerShell.Utility\Remove-PSBreakpoint");
-                await _executionService.ExecutePSCommandAsync<object>(psCommand, CancellationToken.None).ConfigureAwait(false);
             }
-            catch (Exception e)
+            finally { ReleaseChangeGate(); }
+        }
+
+        private static bool PathsMatch(string left, string right)
+        {
+            if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right))
             {
-                _logger.LogException("Caught exception while clearing breakpoints from session", e);
+                return false;
             }
+            try
+            {
+                if (Path.IsPathRooted(left) && Path.IsPathRooted(right))
+                {
+                    return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { }
+            return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
         }
 
         public async Task RemoveBreakpointsAsync(IEnumerable<Breakpoint> breakpoints)
         {
-            if (BreakpointApiUtils.SupportsBreakpointApis(_editorServicesHost.CurrentRunspace))
+            await WaitForChangeGateAsync().ConfigureAwait(false);
+            try
             {
-                foreach (Breakpoint breakpoint in breakpoints)
-                {
-                    BreakpointApiUtils.RemoveBreakpoint(
-                        _editorServicesHost.Runspace.Debugger,
-                        breakpoint,
-                        _debugStateService.RunspaceId);
+                await RemoveOwnedCoreAsync(breakpoints.Where(_ownedBreakpoints.Contains).ToArray()).ConfigureAwait(false);
+            }
+            finally { ReleaseChangeGate(); }
+        }
 
-                    _ = breakpoint switch
-                    {
-                        CommandBreakpoint commandBreakpoint => CommandBreakpoints.Remove(commandBreakpoint),
-                        LineBreakpoint lineBreakpoint =>
-                            BreakpointsPerFile.TryGetValue(lineBreakpoint.Script, out HashSet<Breakpoint> bps) && bps.Remove(lineBreakpoint),
-                        _ => throw new NotImplementedException("Other breakpoints not supported yet"),
-                    };
+        private async Task WaitForChangeGateAsync()
+        {
+            lock (_changeGateLifetimeLock)
+            {
+                if (_changeGateClosing)
+                {
+                    throw new ObjectDisposedException(nameof(BreakpointService));
                 }
-                return;
+                _activeChangeGateOperations++;
             }
 
-            // Legacy behavior
-            IEnumerable<int> breakpointIds = breakpoints.Select(b => b.Id);
-            if (breakpointIds.Any())
+            try
             {
-                PSCommand psCommand = new PSCommand()
-                    .AddCommand(@"Microsoft.PowerShell.Utility\Remove-PSBreakpoint")
-                    .AddParameter("Id", breakpoints.Select(b => b.Id).ToArray());
-                await _executionService.ExecutePSCommandAsync<object>(psCommand, CancellationToken.None).ConfigureAwait(false);
+                await _changeGate.WaitAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                ExitChangeGateOperation();
+                throw;
+            }
+        }
+
+        private void ReleaseChangeGate()
+        {
+            _changeGate.Release();
+            ExitChangeGateOperation();
+        }
+
+        private void ExitChangeGateOperation()
+        {
+            lock (_changeGateLifetimeLock)
+            {
+                _activeChangeGateOperations--;
+                if (_changeGateClosing && _activeChangeGateOperations == 0)
+                {
+                    _changeGateOperationsDrained.TrySetResult(true);
+                }
+            }
+        }
+
+        private async Task RemoveOwnedCoreAsync(IReadOnlyList<Breakpoint> targets)
+        {
+            foreach (Breakpoint breakpoint in targets)
+            {
+                IReadOnlyList<Breakpoint> before = await GetBreakpointsAsync().ConfigureAwait(false);
+                if (before.Any(candidate => ReferenceEquals(candidate, breakpoint)))
+                {
+                    try
+                    {
+                        if (BreakpointApiUtils.SupportsBreakpointApis(_editorServicesHost.CurrentRunspace))
+                        {
+                            _ = BreakpointApiUtils.RemoveBreakpoint(_editorServicesHost.Runspace.Debugger, breakpoint, _debugStateService.RunspaceId);
+                        }
+                        else
+                        {
+                            await _executionService.ExecutePSCommandAsync<object>(
+                                new PSCommand().AddCommand(@"Microsoft.PowerShell.Utility\Remove-PSBreakpoint").AddParameter("Id", breakpoint.Id),
+                                CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogException("Breakpoint removal raised an exception; verifying runtime inventory", e);
+                    }
+                }
+                IReadOnlyList<Breakpoint> after = await GetBreakpointsAsync().ConfigureAwait(false);
+                if (after.Any(candidate => ReferenceEquals(candidate, breakpoint)))
+                {
+                    throw new InvalidOperationException($"DAP-owned runtime breakpoint {breakpoint.Id} remains installed.");
+                }
+                _ownedBreakpoints.Remove(breakpoint);
+                CommandBreakpoints.Remove(breakpoint);
+                foreach (HashSet<Breakpoint> perFile in BreakpointsPerFile.Values)
+                {
+                    perFile.Remove(breakpoint);
+                }
             }
         }
     }

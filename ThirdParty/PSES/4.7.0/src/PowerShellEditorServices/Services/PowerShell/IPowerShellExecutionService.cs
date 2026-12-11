@@ -54,5 +54,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell
     internal interface IInternalPowerShellExecutionService : IPowerShellExecutionService
     {
         event Action<object, RunspaceChangedEventArgs> RunspaceChanged;
+
+        bool TryCancelActiveConsoleCommand();
     }
 }

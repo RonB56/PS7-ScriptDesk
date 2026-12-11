@@ -126,6 +126,7 @@ public enum InteractiveTerminalState
     InteractiveIdleAtPrompt,
     InteractiveInputEditing,
     InteractiveCommandRunning,
+    RecoveryRequired,
     Stopping
 }
 

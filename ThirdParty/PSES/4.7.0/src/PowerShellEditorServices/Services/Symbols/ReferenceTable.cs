@@ -22,7 +22,7 @@ internal sealed class ReferenceTable
 
     private readonly ConcurrentDictionary<string, ConcurrentBag<SymbolReference>> _symbolReferences = new(StringComparer.OrdinalIgnoreCase);
 
-    private bool _isInited;
+    private bool IsInited { get; set; }
 
     public ReferenceTable(ScriptFile parent) => _parent = parent;
 
@@ -32,7 +32,7 @@ internal sealed class ReferenceTable
     public void TagAsChanged()
     {
         _symbolReferences.Clear();
-        _isInited = false;
+        IsInited = false;
     }
 
     /// <summary>
@@ -40,7 +40,7 @@ internal sealed class ReferenceTable
     /// `_isInited` is to guard against re-scanning files with no command references, but will
     /// generally be less reliable of a check.
     /// </summary>
-    private bool IsInitialized => !_symbolReferences.IsEmpty || _isInited;
+    private bool IsInitialized => !_symbolReferences.IsEmpty || IsInited;
 
     internal IEnumerable<SymbolReference> TryGetReferences(SymbolReference? symbol)
     {
@@ -79,6 +79,7 @@ internal sealed class ReferenceTable
         }
 
         _parent.ScriptAst.Visit(new SymbolVisitor(_parent, AddReference));
+        IsInited = true;
     }
 
     private AstVisitAction AddReference(SymbolReference symbol)

@@ -392,6 +392,57 @@ public sealed class DocumentRecoveryWorkflowTests : IDisposable
     }
 
     [Fact]
+    public void TemporaryRecoveryReadFailure_LeavesArtifactForLaterScan()
+    {
+        var service = CreateRecoveryService();
+        Assert.True(service.SaveSnapshot(new DocumentRecoverySnapshot(
+            "temporarily-locked", null, "Untitled.ps1", "recoverable", DateTime.UtcNow,
+            null, null, null, true)));
+        var recoveryFile = Assert.Single(Directory.EnumerateFiles(_recoveryDirectory, "*.ps7recovery.json"));
+
+        using (new FileStream(recoveryFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Empty(service.GetRecoverableDocuments());
+            Assert.True(File.Exists(recoveryFile));
+            Assert.Empty(Directory.EnumerateFiles(_recoveryDirectory, "*.corrupt"));
+        }
+
+        Assert.Equal("recoverable", Assert.Single(service.GetRecoverableDocuments()).Content);
+    }
+
+    [Fact]
+    public void RecoverySaveFailure_CleansUpTemporaryWriteArtifact()
+    {
+        const string recoveryId = "blocked-target";
+        var fileName = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(recoveryId))).ToLowerInvariant() + ".ps7recovery.json";
+        Directory.CreateDirectory(_recoveryDirectory);
+        Directory.CreateDirectory(Path.Combine(_recoveryDirectory, fileName));
+        var service = CreateRecoveryService();
+
+        Assert.False(service.SaveSnapshot(new DocumentRecoverySnapshot(
+            recoveryId, null, "Untitled.ps1", "content", DateTime.UtcNow,
+            null, null, null, true)));
+
+        Assert.Empty(Directory.EnumerateFiles(_recoveryDirectory, "*.tmp", SearchOption.TopDirectoryOnly));
+    }
+
+    [Fact]
+    public void SameLengthOriginalEditWithRestoredTimestamp_IsReportedModified()
+    {
+        var originalPath = CreateFile("timestamp-preserved.ps1", "before");
+        var originalTimestamp = File.GetLastWriteTimeUtc(originalPath);
+        var service = CreateRecoveryService();
+        Assert.True(service.SaveSnapshot(CreateSnapshot("timestamp-preserved", originalPath, "timestamp-preserved.ps1", "recovered")));
+
+        File.WriteAllText(originalPath, "change");
+        File.SetLastWriteTimeUtc(originalPath, originalTimestamp);
+
+        var candidate = Assert.Single(service.GetRecoverableDocuments());
+        Assert.Equal(DocumentRecoveryFileStatus.OriginalModified, candidate.OriginalFileStatus);
+    }
+
+    [Fact]
     public void RecoveryWriteFailure_DoesNotCrashOrBlockEditing()
     {
         var service = new FailingRecoveryService(_recoveryDirectory);
@@ -406,7 +457,7 @@ public sealed class DocumentRecoveryWorkflowTests : IDisposable
     }
 
     [Fact]
-    public async Task RecoveryTimerAlreadySaving_DoesNotDuplicateExplicitFlush()
+    public async Task RecoveryTimerAlreadySaving_ExplicitFlushAwaitsItsPersistenceOutcome()
     {
         var service = new BlockingRecoveryService(_recoveryDirectory);
         var (viewModel, _) = CreateViewModel(service);
@@ -414,13 +465,40 @@ public sealed class DocumentRecoveryWorkflowTests : IDisposable
         viewModel.SelectedTab!.Content = "timer overlap";
         Assert.True(service.FirstSaveEntered.Wait(TimeSpan.FromSeconds(5)));
 
-        var flushTask = Task.Run(viewModel.FlushPendingRecoveryWrites);
-        await flushTask.WaitAsync(TimeSpan.FromSeconds(5));
+        using var flushStarted = new ManualResetEventSlim();
+        var flushTask = Task.Run(() =>
+        {
+            flushStarted.Set();
+            viewModel.FlushPendingRecoveryWrites();
+        });
+        Assert.True(flushStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.False(flushTask.IsCompleted);
         Assert.Equal(1, Volatile.Read(ref service.SaveAttempts));
         service.ReleaseFirstSave.Set();
+        await flushTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(service.FirstSaveFinished.Wait(TimeSpan.FromSeconds(5)));
 
         Assert.Equal(1, service.SaveAttempts);
+    }
+
+    [Fact]
+    public async Task OlderRecoveryWriteCompletion_DoesNotRemoveNewerScheduledWrite()
+    {
+        var service = new BlockingRecoveryService(_recoveryDirectory);
+        var (viewModel, _) = CreateViewModel(service);
+        var tab = viewModel.SelectedTab!;
+
+        tab.Content = "older revision";
+        Assert.True(service.FirstSaveEntered.Wait(TimeSpan.FromSeconds(5)));
+        tab.Content = "newer revision";
+        service.ReleaseFirstSave.Set();
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (Volatile.Read(ref service.SaveAttempts) < 2 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+
+        Assert.Equal(2, Volatile.Read(ref service.SaveAttempts));
+        Assert.Equal("newer revision", service.LatestSnapshot?.Content);
     }
 
     [Fact]
@@ -574,6 +652,10 @@ public sealed class DocumentRecoveryWorkflowTests : IDisposable
 
         public int SaveAttempts;
 
+        private DocumentRecoverySnapshot? _latestSnapshot;
+
+        public DocumentRecoverySnapshot? LatestSnapshot => Volatile.Read(ref _latestSnapshot);
+
         public IReadOnlyList<DocumentRecoveryCandidate> GetRecoverableDocuments()
             => Array.Empty<DocumentRecoveryCandidate>();
 
@@ -587,6 +669,7 @@ public sealed class DocumentRecoveryWorkflowTests : IDisposable
                 FirstSaveFinished.Set();
             }
 
+            Volatile.Write(ref _latestSnapshot, snapshot);
             return true;
         }
 

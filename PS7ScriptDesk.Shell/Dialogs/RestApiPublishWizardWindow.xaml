@@ -23,6 +23,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -40,7 +41,39 @@
                    x:Name="ValidationText"
                    Style="{StaticResource WizardValidationTextStyle}" />
 
-        <Grid Grid.Row="2" Margin="0,16,0,0">
+        <Border x:Name="OperationProgressPanel"
+                Grid.Row="2"
+                Margin="0,10,0,0"
+                Padding="10,6"
+                Visibility="Collapsed"
+                BorderBrush="{DynamicResource Theme.Border.Subtle}"
+                BorderThickness="1"
+                AutomationProperties.Name="API operation progress">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock x:Name="OperationProgressText"
+                               Foreground="{DynamicResource Theme.Text.Primary}"
+                               TextWrapping="Wrap" />
+                    <ProgressBar x:Name="OperationProgressBar"
+                                 Height="4"
+                                 Margin="0,5,0,0"
+                                 IsIndeterminate="True"
+                                 AutomationProperties.Name="API operation is running" />
+                </StackPanel>
+                <TextBlock x:Name="OperationElapsedText"
+                           Grid.Column="1"
+                           Margin="12,0,0,0"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource Theme.Text.Secondary}"
+                           AutomationProperties.Name="Elapsed operation time" />
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="3" Margin="0,16,0,0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="190" />
                 <ColumnDefinition Width="*" />
@@ -474,7 +507,7 @@
             </Border>
         </Grid>
 
-        <Border Grid.Row="3" Style="{DynamicResource WizardFooterStyle}">
+        <Border Grid.Row="4" Style="{DynamicResource WizardFooterStyle}">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button x:Name="BackButton" Content="Back" Style="{StaticResource WizardSecondaryButtonStyle}" Margin="0,0,8,0" Click="BackButton_Click" IsEnabled="False" />
                 <Button x:Name="NextButton" Content="Next" Style="{StaticResource WizardPrimaryButtonStyle}" Margin="0,0,8,0" Click="NextButton_Click" IsDefault="True" />

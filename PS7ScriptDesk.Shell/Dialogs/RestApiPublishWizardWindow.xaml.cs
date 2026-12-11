@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using PS7ScriptDesk.Application.Diagnostics;
 using PS7ScriptDesk.Application.Interfaces;
 using PS7ScriptDesk.Application.Services;
@@ -40,6 +41,8 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
     private bool _legacyAuthenticationWarning;
     private bool _isLocalTestBusy;
     private bool _isBuildPublishBusy;
+    private readonly DispatcherTimer _operationElapsedTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private Stopwatch? _operationElapsedStopwatch;
     private string _localTestHostStatusText = "Local API test host is not running.";
     private string _localTestConsoleStatusText = "Test idle.";
     private Guid _activeConsoleSessionId;
@@ -68,6 +71,7 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
         try
         {
             InitializeComponent();
+            _operationElapsedTimer.Tick += OperationElapsedTimer_Tick;
             EnsureInitialPageSelection(Pages, SectionList);
             SourceText.Text = $"Source script: {_request.SourceScriptPath}";
             LoadConfiguration();
@@ -351,8 +355,10 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
         }
 
         SetLocalTestBusy(true);
+        StartOperationProgress(restart ? "Restarting the local API test host…" : "Starting the local API test host…");
         try
         {
+            await Dispatcher.Yield(DispatcherPriority.Render);
             var request = new ApiLocalTestHostRequest(
                 _request.SourceScriptPath,
                 _configuration,
@@ -385,6 +391,7 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
         }
         finally
         {
+            StopOperationProgress();
             SetLocalTestBusy(false);
         }
     }
@@ -397,8 +404,10 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
         }
 
         SetLocalTestBusy(true);
+        StartOperationProgress("Stopping the local API test host…");
         try
         {
+            await Dispatcher.Yield(DispatcherPriority.Render);
             await _localTestHostService.StopAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
@@ -412,6 +421,7 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
         }
         finally
         {
+            StopOperationProgress();
             SetLocalTestBusy(false);
         }
     }
@@ -535,6 +545,37 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
         PublishApiButton.IsEnabled = !isBusy && !_isBuildPublishBusy;
         TargetArchitectureBox.IsEnabled = !isBusy && !_isBuildPublishBusy;
         ApplyLocalTestStatus(_localTestHostService.CurrentStatus);
+    }
+
+    private void StartOperationProgress(string message)
+    {
+        _operationElapsedStopwatch = Stopwatch.StartNew();
+        OperationProgressText.Text = message;
+        OperationElapsedText.Text = "00:00";
+        OperationProgressPanel.Visibility = Visibility.Visible;
+        _operationElapsedTimer.Start();
+    }
+
+    private void OperationElapsedTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_operationElapsedStopwatch is not { } stopwatch)
+        {
+            return;
+        }
+
+        var elapsed = stopwatch.Elapsed;
+        OperationElapsedText.Text = $"{(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
+    }
+
+    private void StopOperationProgress()
+    {
+        _operationElapsedTimer.Stop();
+        _operationElapsedStopwatch?.Stop();
+        _operationElapsedStopwatch = null;
+        if (OperationProgressPanel is not null)
+        {
+            OperationProgressPanel.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void LocalTestHostService_StatusChanged(object? sender, ApiLocalTestHostStatus status)
@@ -992,6 +1033,10 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
     {
+        _operationElapsedTimer.Stop();
+        _operationElapsedTimer.Tick -= OperationElapsedTimer_Tick;
+        _operationElapsedStopwatch?.Stop();
+        _operationElapsedStopwatch = null;
         CancelBuildPublishOperation();
         _localTestConsoleService.Cancel();
         _localTestHostService.StatusChanged -= LocalTestHostService_StatusChanged;
@@ -1073,11 +1118,13 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
         using var cancellation = new CancellationTokenSource();
         _buildPublishCancellation = cancellation;
         SetBuildPublishBusy(true);
+        StartOperationProgress($"{actionName} is running…");
         RefreshBuildPublishStatus($"{actionName} started.");
         var progress = new Progress<ApiBuildPublishProgressUpdate>(update => RefreshBuildPublishStatus(update.StatusMessage));
 
         try
         {
+            await Dispatcher.Yield(DispatcherPriority.Render);
             var result = await Task.Run(
                 () => operation(request, cancellation.Token, progress),
                 cancellation.Token).ConfigureAwait(true);
@@ -1107,6 +1154,7 @@ public partial class RestApiPublishWizardWindow : Window, INotifyPropertyChanged
                 _buildPublishCancellation = null;
             }
 
+            StopOperationProgress();
             SetBuildPublishBusy(false);
         }
     }

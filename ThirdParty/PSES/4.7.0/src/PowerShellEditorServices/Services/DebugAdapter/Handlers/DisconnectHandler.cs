@@ -54,7 +54,6 @@ namespace Microsoft.PowerShell.EditorServices.Handlers
 
             if (!_debugStateService.ExecutionCompleted)
             {
-                _debugStateService.ExecutionCompleted = true;
                 _debugService.Abort();
 
                 if (!_debugStateService.IsAttachSession && !_debugStateService.IsUsingTempIntegratedConsole)

@@ -52,6 +52,31 @@ public sealed class TerminalOutputBridgeTests
     }
 
     [Fact]
+    public void FlowController_DoesNotSplitSupplementaryUnicodeCharactersAtBatchBoundaries()
+    {
+        var withinChunk = new TerminalOutputFlowController(maximumPendingCharacters: 8, maximumBatchCharacters: 1);
+        withinChunk.ActivateGeneration(1);
+        withinChunk.Enqueue(1, "😀x");
+        withinChunk.SetRendererReady();
+
+        var first = Assert.IsType<TerminalOutputBatch>(withinChunk.TryBeginDelivery());
+        Assert.Equal("😀", first.Data);
+        withinChunk.Acknowledge(1, first.Sequence);
+        var second = Assert.IsType<TerminalOutputBatch>(withinChunk.TryBeginDelivery());
+        Assert.Equal("x", second.Data);
+
+        var acrossChunks = new TerminalOutputFlowController(maximumPendingCharacters: 8, maximumBatchCharacters: 1);
+        acrossChunks.ActivateGeneration(2);
+        acrossChunks.Enqueue(2, "\uD83D");
+        acrossChunks.Enqueue(2, "\uDE00");
+        acrossChunks.SetRendererReady();
+
+        var combined = Assert.IsType<TerminalOutputBatch>(acrossChunks.TryBeginDelivery());
+        Assert.Equal("😀", combined.Data);
+        Assert.Equal(2, combined.Data.Length);
+    }
+
+    [Fact]
     public async Task FlowController_AwaitsCapacityAndKeepsSubsequentOutputOrdered()
     {
         var controller = new TerminalOutputFlowController(
@@ -314,6 +339,21 @@ public sealed class TerminalOutputBridgeTests
         Assert.Empty(history.Snapshot(4));
         Assert.True(history.Append(4, "new"));
         Assert.Equal(new[] { "new" }, history.Snapshot(4));
+    }
+
+    [Fact]
+    public void PersistentOutputHistory_TrimsAndJoinsSupplementaryCharactersWithoutOrphans()
+    {
+        var history = new TerminalPersistentOutputHistory(maximumCharacters: 2);
+        history.ActivateGeneration(6);
+        Assert.True(history.Append(6, "\uD83D"));
+        Assert.True(history.Append(6, "\uDE00"));
+        Assert.Equal("😀", string.Concat(history.Snapshot(6)));
+
+        Assert.True(history.Append(6, "x"));
+        var retained = string.Concat(history.Snapshot(6));
+        Assert.Equal("x", retained);
+        Assert.DoesNotContain(retained, char.IsSurrogate);
     }
 
     [Fact]

@@ -40,9 +40,9 @@ public sealed class IntelliSenseParameterProjectionTests
     }
 
     [Fact]
-    public void ReproductionCommandKeepsRawCommonParametersInTheDisplayedCompletionList()
+    public async Task ReproductionCommandKeepsRawCommonParametersInTheDisplayedCompletionList()
     {
-        WpfTestDispatcher.Run(() =>
+        await WpfTestDispatcher.RunAsync(async () =>
         {
             const string script = "Get-ChildItem -Path C:\\ -Recurse -Force";
             var editor = new TextEditor { Document = new ICSharpCode.AvalonEdit.Document.TextDocument(script) };
@@ -55,19 +55,25 @@ public sealed class IntelliSenseParameterProjectionTests
             using var service = new PowerShellIntelliSenseService(new FixedCompletionProvider(
                 new AuthoritativeCompletionResult(editor.CaretOffset, 0, rawItems)));
 
-            var window = service.ShowCompletionAsync(editor, pwshExecutablePath: "pwsh.exe", includeEngine: true, engineWaitMilliseconds: 100)
-                .GetAwaiter().GetResult();
+            var window = await service.ShowCompletionAsync(editor, pwshExecutablePath: "pwsh.exe", includeEngine: true, engineWaitMilliseconds: 100);
 
             Assert.NotNull(window);
-            var displayed = window!.CompletionList.CompletionData
-                .Cast<PowerShellCompletionData>()
-                .Select(item => item.Text)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            Assert.Contains("-ErrorAction", displayed);
-            Assert.Contains("-WarningAction", displayed);
-            Assert.Contains("-Force", displayed);
-            Assert.DoesNotContain("-Path", displayed);
-            Assert.DoesNotContain("-Recurse", displayed);
+            try
+            {
+                var displayed = window!.CompletionList.CompletionData
+                    .Cast<PowerShellCompletionData>()
+                    .Select(item => item.Text)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                Assert.Contains("-ErrorAction", displayed);
+                Assert.Contains("-WarningAction", displayed);
+                Assert.Contains("-Force", displayed);
+                Assert.DoesNotContain("-Path", displayed);
+                Assert.DoesNotContain("-Recurse", displayed);
+            }
+            finally
+            {
+                window?.Close();
+            }
         });
     }
 

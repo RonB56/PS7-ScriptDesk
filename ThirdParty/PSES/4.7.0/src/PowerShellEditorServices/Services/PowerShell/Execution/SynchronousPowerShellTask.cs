@@ -127,6 +127,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
             cancellationToken.Register(CancelNormalExecution);
 
             Collection<TResult> result = null;
+            if (PowerShellExecutionOptions.IsEditorBridgeRequest)
+            {
+                _psesHost.BeginNormalEditorExecution();
+            }
             try
             {
                 PSInvocationSettings invocationSettings = new()
@@ -141,6 +145,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
 
                 result = _pwsh.InvokeCommand<TResult>(_psCommand, invocationSettings);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (PowerShellExecutionOptions.IsEditorBridgeRequest && _psesHost.NormalEditorExecutionHadDebuggerStop)
+                {
+                    throw new InvalidOperationException("Unexpected debugger stop interrupted normal editor execution.");
+                }
             }
             // Allow terminate exceptions to propagate for flow control.
             catch (TerminateException)
@@ -182,10 +190,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
                         // Keep terminating editor-script errors visible through the
                         // PSES terminal host while preserving ThrowOnError's failed
                         // completion status for the authenticated bridge response.
-                        var invocationInfo = e.ErrorRecord?.InvocationInfo;
-                        var sourcePath = invocationInfo?.ScriptName;
+                        InvocationInfo invocationInfo = e.ErrorRecord?.InvocationInfo;
+                        string sourcePath = invocationInfo?.ScriptName;
 
-                        var errorText = e.ErrorRecord?.ToString() ?? e.Message;
+                        string errorText = e.ErrorRecord?.ToString() ?? e.Message;
                         if (!string.IsNullOrWhiteSpace(sourcePath) && invocationInfo is not null)
                         {
                             errorText += Environment.NewLine + $"At {sourcePath}:{invocationInfo.ScriptLineNumber}";
@@ -194,6 +202,20 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
                         _psesHost.UI.WriteErrorLine(errorText);
                     }
 
+                    throw;
+                }
+
+                if (PowerShellExecutionOptions.ThrowOnTerminatingError)
+                {
+                    InvocationInfo invocationInfo = e.ErrorRecord?.InvocationInfo;
+                    string sourcePath = invocationInfo?.ScriptName;
+                    string errorText = e.ErrorRecord?.ToString() ?? e.Message;
+                    if (!string.IsNullOrWhiteSpace(sourcePath) && invocationInfo is not null)
+                    {
+                        errorText += Environment.NewLine + $"At {sourcePath}:{invocationInfo.ScriptLineNumber}";
+                    }
+
+                    _psesHost.UI.WriteErrorLine(errorText);
                     throw;
                 }
 
@@ -212,6 +234,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
             }
             finally
             {
+                if (PowerShellExecutionOptions.IsEditorBridgeRequest)
+                {
+                    _psesHost.EndNormalEditorExecution();
+                }
                 if (_pwsh.HadErrors)
                 {
                     _pwsh.Streams.Error.Clear();

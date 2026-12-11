@@ -28,6 +28,12 @@ internal static class WpfTestDispatcher
         GetHost().Run(action);
     }
 
+    public static Task RunAsync(Func<Task> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        return GetHost().RunAsync(action);
+    }
+
     public static void Stop()
     {
         WpfDispatcherHost? host;
@@ -87,6 +93,14 @@ internal static class WpfTestDispatcher
                 catch (Exception exception) { failure = exception; }
             });
             if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
+        }
+
+        public Task RunAsync(Func<Task> action)
+        {
+            lock (_lifecycleGate) ObjectDisposedException.ThrowIf(_disposed, this);
+            Task? operation = null;
+            Dispatcher.Invoke((Action)(() => operation = action()));
+            return operation ?? Task.CompletedTask;
         }
 
         public void Dispose()

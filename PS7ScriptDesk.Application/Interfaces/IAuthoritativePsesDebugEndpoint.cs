@@ -1,3 +1,6 @@
+using System.Threading;
+using System.Threading.Tasks;
+
 namespace PS7ScriptDesk.Application.Interfaces;
 
 public enum DebuggerLifecycleObservation
@@ -61,6 +64,12 @@ public static class DebuggerOwnershipTransitionPolicy
             !MatchesCurrentIdentity(current, runtimeSessionId, runtimeGeneration, terminalGeneration, processId))
             return false;
 
+        if (state == current.State)
+            return true;
+
+        if (!IsAllowedTransition(current.State, state))
+            return false;
+
         next = current with
         {
             ProcessId = processId,
@@ -69,6 +78,28 @@ public static class DebuggerOwnershipTransitionPolicy
         };
         return true;
     }
+
+    private static bool IsAllowedTransition(DebuggerLifecycleObservation current, DebuggerLifecycleObservation next) =>
+        next == DebuggerLifecycleObservation.Stale && current != DebuggerLifecycleObservation.Terminated ||
+        (current switch
+        {
+            DebuggerLifecycleObservation.Starting => next is DebuggerLifecycleObservation.Running
+                or DebuggerLifecycleObservation.Stopping or DebuggerLifecycleObservation.Unknown,
+            DebuggerLifecycleObservation.Running => next is DebuggerLifecycleObservation.Suspended
+                or DebuggerLifecycleObservation.Stopping or DebuggerLifecycleObservation.Unknown,
+            DebuggerLifecycleObservation.Suspended => next is DebuggerLifecycleObservation.Resuming
+                or DebuggerLifecycleObservation.Running or DebuggerLifecycleObservation.Stopping
+                or DebuggerLifecycleObservation.Unknown,
+            DebuggerLifecycleObservation.Resuming => next is DebuggerLifecycleObservation.Running
+                or DebuggerLifecycleObservation.Suspended or DebuggerLifecycleObservation.Stopping
+                or DebuggerLifecycleObservation.Unknown,
+            DebuggerLifecycleObservation.Stopping => next is DebuggerLifecycleObservation.Terminated
+                or DebuggerLifecycleObservation.Unknown,
+            DebuggerLifecycleObservation.Unknown => next is DebuggerLifecycleObservation.Stopping,
+            DebuggerLifecycleObservation.Terminated => false,
+            DebuggerLifecycleObservation.None or DebuggerLifecycleObservation.Stale => false,
+            _ => false
+        });
 
     private static bool MatchesCurrentIdentity(DebuggerOwnershipSnapshot current, Guid runtimeSessionId,
         long runtimeGeneration, int terminalGeneration, int? processId) =>
@@ -90,3 +121,18 @@ public interface IAuthoritativePsesDebugEndpoint
     /// <summary>Publishes a diagnostic-only DAP lifecycle observation. It cannot mutate execution or readiness state.</summary>
     bool ReportDebuggerLifecycle(Guid debuggerSessionId, DebuggerLifecycleObservation state);
 }
+
+/// <summary>Provides authenticated provider-side proof that debugger ownership has returned to editor execution.</summary>
+public interface IAuthoritativePsesExecutionReadiness
+{
+    Task<AuthoritativePsesExecutionReadinessSnapshot> GetEditorExecutionReadinessAsync(CancellationToken cancellationToken);
+}
+
+public sealed record AuthoritativePsesExecutionReadinessSnapshot(
+    bool IsReady,
+    long DebugServerGeneration,
+    bool DebuggerContextActive,
+    bool DebugExecutionActive,
+    bool DebuggerStopped,
+    bool DebugServerActive,
+    bool ForegroundExecutionActive);

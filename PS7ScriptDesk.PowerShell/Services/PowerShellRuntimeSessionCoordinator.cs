@@ -15,6 +15,7 @@ public sealed class PowerShellRuntimeSessionCoordinator : IPowerShellRuntimeSess
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _executionGate = new(1, 1);
     private readonly object _syncRoot = new();
+    private Task<bool>? _shutdownTask;
     private readonly HashSet<Guid> _admittedStructuredPromptRequests = new();
     private readonly Queue<Guid> _admittedStructuredPromptRequestOrder = new();
     private PowerShellRuntimeSessionSnapshot _snapshot = new(
@@ -166,8 +167,18 @@ public sealed class PowerShellRuntimeSessionCoordinator : IPowerShellRuntimeSess
         }
     }
 
-    public async Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)
+    public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)
     {
+        Task<bool> shutdown;
+        lock (_syncRoot)
+            shutdown = _shutdownTask is { IsCompleted: false } ? _shutdownTask : _shutdownTask = ShutdownCoreAsync();
+        return cancellationToken.CanBeCanceled ? shutdown.WaitAsync(cancellationToken) : shutdown;
+    }
+
+    private async Task<bool> ShutdownCoreAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var cancellationToken = deadline.Token;
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var executionDrained = false;
         var shutdownPending = false;
@@ -180,23 +191,26 @@ public sealed class PowerShellRuntimeSessionCoordinator : IPowerShellRuntimeSess
             Publish(current.State, current.SessionId, current.Generation, current.Runtime, current.FaultMessage,
                 PowerShellRuntimeLifecyclePhase.ResetPending);
             shutdownPending = true;
-            // Do not dispose the authoritative terminal while an execution lease
-            // still owns the execution gate. Disposal used to race the lease's
-            // finally/release path and could leave work running against a torn-down
-            // session or release a disposed semaphore.
+            // Starting terminal shutdown first requests cancellation of the active
+            // bridge operation. Its own bounded drain/owned-process escalation
+            // runs while this coordinator waits for the lease to release.
+            Publish(current.State, current.SessionId, current.Generation, current.Runtime, current.FaultMessage,
+                PowerShellRuntimeLifecyclePhase.Draining);
+            var terminalShutdown = _terminal.ShutdownAsync(CancellationToken.None);
+            _ = terminalShutdown.ContinueWith(
+                task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             if (!_executionGate.Wait(0))
             {
-                Publish(current.State, current.SessionId, current.Generation, current.Runtime, current.FaultMessage,
-                    PowerShellRuntimeLifecyclePhase.Draining);
                 await _executionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             executionDrained = true;
             current = Snapshot;
             Publish(PowerShellRuntimeSessionState.Stopping, current.SessionId, current.Generation, current.Runtime, null,
                 PowerShellRuntimeLifecyclePhase.TerminalShutdown);
-            // Cancellation is honored while waiting for lease ownership. After
-            // committing terminal shutdown, complete the terminal's bounded drain.
-            var clean = await _terminal.ShutdownAsync(CancellationToken.None).ConfigureAwait(false);
+            var clean = await terminalShutdown.WaitAsync(cancellationToken).ConfigureAwait(false);
             Publish(clean ? PowerShellRuntimeSessionState.Stopped : PowerShellRuntimeSessionState.Faulted,
                 clean ? Guid.Empty : current.SessionId, current.Generation, clean ? null : current.Runtime,
                 clean ? null : "Terminal shutdown did not drain all resources.",
@@ -204,10 +218,16 @@ public sealed class PowerShellRuntimeSessionCoordinator : IPowerShellRuntimeSess
             DeveloperDiagnostics.LogInfo("RuntimeBroker", "Authoritative PowerShell runtime shutdown completed.", Metadata());
             return clean;
         }
-        catch (OperationCanceledException) when (shutdownPending && !executionDrained)
+        catch (OperationCanceledException)
         {
-            RestoreStablePhase("Runtime shutdown was cancelled before terminal shutdown committed.");
-            throw;
+            DeveloperDiagnostics.LogWarning("RuntimeBroker", "Bounded authoritative runtime shutdown did not drain within its deadline.", Metadata(new Dictionary<string, object?>
+            {
+                ["shutdownTimeoutMilliseconds"] = 25000,
+                ["executionLeaseDrained"] = executionDrained,
+                ["phase"] = Snapshot.LifecyclePhase.ToString()
+            }));
+            if (shutdownPending) MarkLifecycleFailed("Runtime shutdown exceeded its bounded drain deadline.");
+            return false;
         }
         catch
         {
@@ -347,16 +367,17 @@ public sealed class PowerShellRuntimeSessionCoordinator : IPowerShellRuntimeSess
     public async ValueTask DisposeAsync()
     {
         if (_disposed) return;
-        try { await ShutdownAsync().ConfigureAwait(false); }
-        finally
+        if (!await ShutdownAsync().ConfigureAwait(false))
         {
-            _terminal.TerminalSessionStarted -= OnTerminalStarted;
-            _terminal.TerminalSessionStopping -= OnTerminalStopping;
-            _terminal.SessionTerminated -= OnTerminalTerminated;
-            lock (_syncRoot) _disposed = true;
-            _lifecycleGate.Dispose();
-            _executionGate.Dispose();
+            DeveloperDiagnostics.LogWarning("RuntimeBroker", "Coordinator disposal was deferred because owned terminal shutdown did not settle; lifecycle gates remain available to outstanding leases.", Metadata());
+            return;
         }
+        _terminal.TerminalSessionStarted -= OnTerminalStarted;
+        _terminal.TerminalSessionStopping -= OnTerminalStopping;
+        _terminal.SessionTerminated -= OnTerminalTerminated;
+        lock (_syncRoot) _disposed = true;
+        _lifecycleGate.Dispose();
+        _executionGate.Dispose();
     }
 
     private async Task<PowerShellRuntimeSessionSnapshot> AcquireCoreAsync(PowerShellRuntimeInfo runtime, Action<ExecutionOutputRecord> onOutput, string? startupWorkingDirectory, CancellationToken cancellationToken)

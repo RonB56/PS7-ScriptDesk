@@ -36,6 +36,11 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
         IReadOnlyDictionary<string, object> SessionFileEntries { get; }
     }
 
+    internal interface IDebugListenerReadyTransportConfig
+    {
+        Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated);
+    }
+
     /// <summary>
     /// Configuration for the standard input/output transport.
     /// </summary>
@@ -61,7 +66,7 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
     /// <summary>
     /// Configuration for a full duplex named pipe.
     /// </summary>
-    public sealed class DuplexNamedPipeTransportConfig : ITransportConfig
+    public sealed class DuplexNamedPipeTransportConfig : ITransportConfig, IDebugListenerReadyTransportConfig
     {
         /// <summary>
         /// Create a duplex named pipe transport config with an automatically generated pipe name.
@@ -100,10 +105,16 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
 
         public IReadOnlyDictionary<string, object> SessionFileEntries { get; }
 
-        public async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync()
+        public Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync() => ConnectStreamsAsync(null);
+
+        Task<(Stream inStream, Stream outStream)> IDebugListenerReadyTransportConfig.ConnectStreamsAsync(Action onListenersCreated) =>
+            ConnectStreamsAsync(onListenersCreated);
+
+        private async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated)
         {
             _logger.Log(PsesLogLevel.Trace, "Creating named pipe");
             NamedPipeServerStream namedPipe = NamedPipeUtils.CreateNamedPipe(_pipeName, PipeDirection.InOut);
+            onListenersCreated?.Invoke();
             _logger.Log(PsesLogLevel.Trace, "Waiting for named pipe connection");
             await namedPipe.WaitForConnectionAsync().ConfigureAwait(false);
             _logger.Log(PsesLogLevel.Trace, "Named pipe connected");
@@ -114,7 +125,7 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
     /// <summary>
     /// Configuration for two simplex named pipes.
     /// </summary>
-    public sealed class SimplexNamedPipeTransportConfig : ITransportConfig
+    public sealed class SimplexNamedPipeTransportConfig : ITransportConfig, IDebugListenerReadyTransportConfig
     {
         private const string InPipePrefix = "in";
         private const string OutPipePrefix = "out";
@@ -171,14 +182,20 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
 
         public IReadOnlyDictionary<string, object> SessionFileEntries { get; }
 
-        public async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync()
+        public Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync() => ConnectStreamsAsync(null);
+
+        Task<(Stream inStream, Stream outStream)> IDebugListenerReadyTransportConfig.ConnectStreamsAsync(Action onListenersCreated) =>
+            ConnectStreamsAsync(onListenersCreated);
+
+        private async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated)
         {
             _logger.Log(PsesLogLevel.Trace, "Starting in pipe connection");
             NamedPipeServerStream inPipe = NamedPipeUtils.CreateNamedPipe(_inPipeName, PipeDirection.InOut);
-            Task inPipeConnected = inPipe.WaitForConnectionAsync();
-
             _logger.Log(PsesLogLevel.Trace, "Starting out pipe connection");
             NamedPipeServerStream outPipe = NamedPipeUtils.CreateNamedPipe(_outPipeName, PipeDirection.Out);
+            onListenersCreated?.Invoke();
+
+            Task inPipeConnected = inPipe.WaitForConnectionAsync();
             Task outPipeConnected = outPipe.WaitForConnectionAsync();
 
             _logger.Log(PsesLogLevel.Trace, "Wating for pipe connections");
