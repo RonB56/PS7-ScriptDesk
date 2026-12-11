@@ -8,6 +8,18 @@ namespace PS7ScriptDesk.Tests;
 public sealed class ConPtyCommandLineTests
 {
     [Fact]
+    public void UnknownProcessStateIsNotConfirmedAsExited()
+    {
+        var process = new Process();
+        Assert.False(ConPtyProcess.TryObserveExit(process, out bool exitedBeforeStart));
+        Assert.False(exitedBeforeStart);
+
+        process.Dispose();
+        Assert.False(ConPtyProcess.TryObserveExit(process, out bool exitedAfterDispose));
+        Assert.False(exitedAfterDispose);
+    }
+
+    [Fact]
     public async Task Quote_ArgumentsRoundTripThroughWindowsPowerShellProcessParser()
     {
         var pwsh = @"C:\Program Files\PowerShell\7\pwsh.exe";

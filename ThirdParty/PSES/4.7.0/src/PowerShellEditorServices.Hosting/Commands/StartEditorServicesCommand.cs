@@ -10,6 +10,7 @@ using System.Reflection;
 using SMA = System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using Microsoft.PowerShell.EditorServices.Hosting;
+using Microsoft.PowerShell.EditorServices.Logging;
 using System.Diagnostics;
 using System.Globalization;
 
@@ -237,6 +238,7 @@ namespace Microsoft.PowerShell.EditorServices.Commands
                 _logger.Log(PsesLogLevel.Debug, "Loading EditorServices");
                 // Synchronously start editor services and wait here until it shuts down.
                 psesLoader.LoadAndRunEditorServicesAsync().GetAwaiter().GetResult();
+                HostingR8ShutdownTrace.Write("START_EDITOR_SERVICES_TASK_COMPLETED");
             }
             catch (Exception e)
             {
@@ -257,6 +259,7 @@ namespace Microsoft.PowerShell.EditorServices.Commands
                 {
                     disposableResource.Dispose();
                 }
+                HostingR8ShutdownTrace.Write("START_EDITOR_SERVICES_CMDLET_RETURNED");
             }
         }
 

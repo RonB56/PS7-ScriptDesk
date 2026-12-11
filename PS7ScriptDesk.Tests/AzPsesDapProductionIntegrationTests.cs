@@ -190,27 +190,54 @@ public sealed class AzPsesDapProductionIntegrationTests
         var directory = Directory.CreateDirectory(Path.Combine(fixtureRoot, $"r8-idle-shutdown-{Guid.NewGuid():N}"));
         var diagnosticDirectory = EnableProductionDeveloperDiagnostics();
         var diagnosticLog = Path.Combine(diagnosticDirectory!, "developer-diagnostics-readable.log");
-        var priorLineCount = File.Exists(diagnosticLog) ? File.ReadAllLines(diagnosticLog).Length : 0;
+        var traceId = Guid.NewGuid();
+        var priorTraceId = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_R8_SHUTDOWN_TRACE_ID");
         var output = new ConcurrentQueue<string>();
         using var service = new PsesOwnedInteractiveSessionService();
         int? processId = null;
         bool? shutdownResult = null;
+        bool outerProcessExited = false;
+        string? cleanupError = null;
         string[] shutdownLines = [];
+        string? shutdownTracePath = null;
+        string[] shutdownTraceLines = [];
         try
         {
             service.SetRuntimeSessionIdentity(Guid.NewGuid(), generation: 1);
-            await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), directory.FullName)
-                .WaitAsync(TimeSpan.FromSeconds(45));
+            Environment.SetEnvironmentVariable("PS7SCRIPTDESK_R8_SHUTDOWN_TRACE_ID", traceId.ToString("D"));
+            try
+            {
+                await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), directory.FullName)
+                    .WaitAsync(TimeSpan.FromSeconds(45));
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PS7SCRIPTDESK_R8_SHUTDOWN_TRACE_ID", priorTraceId);
+            }
             processId = service.ProcessId ?? throw new InvalidOperationException("No authoritative PowerShell PID.");
+            var traceDirectory = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_R8_SHUTDOWN_TRACE_DIRECTORY");
+            if (!string.IsNullOrWhiteSpace(traceDirectory))
+                shutdownTracePath = Path.Combine(traceDirectory, $"R8ShutdownTrace_{traceId:N}_{processId.Value}.log");
             using var ownedProcess = Process.GetProcessById(processId.Value);
             await WaitForAsync(() => service.IsInputWritable, TimeSpan.FromSeconds(10));
             shutdownResult = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15));
             await ownedProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            await WaitForAsync(() => File.Exists(diagnosticLog) &&
-                ReadSharedText(diagnosticLog).Contains("Graceful owned-process wait completed.", StringComparison.Ordinal),
+            outerProcessExited = true;
+            string cmdletReturnedMarker = $"PS7SCRIPTDESK_R8_TRACE|{traceId:N}|{processId}|START_EDITOR_SERVICES_CMDLET_RETURNED";
+            await WaitForAsync(() =>
+                    string.Concat(output).Contains(cmdletReturnedMarker, StringComparison.Ordinal) ||
+                    (!string.IsNullOrWhiteSpace(shutdownTracePath) && File.Exists(shutdownTracePath) &&
+                        ReadSharedText(shutdownTracePath).Contains(cmdletReturnedMarker, StringComparison.Ordinal)),
                 TimeSpan.FromSeconds(5));
-            shutdownLines = ReadSharedText(diagnosticLog).Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries)
-                .Skip(priorLineCount).ToArray();
+            shutdownLines = ReadSharedText(diagnosticLog).Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
+            string providerTraceText = string.Concat(output);
+            string fileTraceText = !string.IsNullOrWhiteSpace(shutdownTracePath) && File.Exists(shutdownTracePath)
+                ? ReadSharedText(shutdownTracePath)
+                : string.Empty;
+            string[] traceLines = (providerTraceText + Environment.NewLine + fileTraceText)
+                .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries)
+                .Where(line => line.Contains($"PS7SCRIPTDESK_R8_TRACE|{traceId:N}|{processId}|", StringComparison.Ordinal))
+                .ToArray();
             Assert.True(shutdownResult.Value);
             Assert.Equal(PsesShutdownDisposition.Graceful, service.LastShutdownDisposition);
             Assert.True(ownedProcess.HasExited);
@@ -219,25 +246,48 @@ public sealed class AzPsesDapProductionIntegrationTests
             Assert.DoesNotContain(shutdownLines, line => line.Contains("EXIT_COMMAND_WRITE_", StringComparison.Ordinal));
             Assert.Contains(shutdownLines, line => line.Contains("Admitting the generation-bound synthetic keypress required to release PSES ReadKey during graceful shutdown.", StringComparison.Ordinal));
             Assert.Contains(shutdownLines, line => line.Contains("Authoritative LSP shutdown and exit messages were flushed.", StringComparison.Ordinal));
-            Assert.Contains(shutdownLines, line => line.Contains("LspExitSignalObserved", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|OMNISHARP_EXIT_SIGNAL_OBSERVED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|PSES_HOST_STOP_COMPLETED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|LANGUAGE_SERVER_WAIT_FOR_EXIT_COMPLETED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|EDITOR_BRIDGE_RESOURCES_DISPOSED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|EDITOR_BRIDGE_DISPOSE_RETURNED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|PSES_HOST_SHUTDOWN_COMPLETED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|EDITOR_SERVICES_LANGUAGE_SERVER_WAIT_FOR_SHUTDOWN_COMPLETED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|EDITOR_SERVICES_RUNNER_COMPLETED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|EDITOR_SERVICES_LOADER_COMPLETED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|START_EDITOR_SERVICES_TASK_COMPLETED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|START_EDITOR_SERVICES_CMDLET_RETURNED", StringComparison.Ordinal));
             Assert.Contains(shutdownLines, line => line.Contains("Generation-bound outer PowerShell exit command was flushed after LSP shutdown.", StringComparison.Ordinal));
-            Assert.Contains(shutdownLines, line => line.Contains("\"shutdownDisposition\": \"Graceful\"", StringComparison.Ordinal));
+            Assert.Contains(shutdownLines, line => line.Contains("SHUTDOWN_END.", StringComparison.Ordinal));
             Assert.Contains(shutdownLines, line => line.Contains("Graceful owned-process wait completed.", StringComparison.Ordinal));
             Assert.DoesNotContain(shutdownLines, line => line.Contains("fallback termination", StringComparison.OrdinalIgnoreCase));
         }
         finally
         {
+            try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
+            catch (Exception ex) { cleanupError = ex.ToString(); }
+            if (File.Exists(diagnosticLog))
+                shutdownLines = ReadSharedText(diagnosticLog).Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
+            if (!string.IsNullOrWhiteSpace(shutdownTracePath) && File.Exists(shutdownTracePath))
+                shutdownTraceLines = ReadSharedText(shutdownTracePath).Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
             var evidencePath = ResolveProductionEvidencePath(nameof(IdleShutdown_AdmitsExitAndStopsOwnedProcessWithoutFallback));
             if (!string.IsNullOrWhiteSpace(evidencePath))
                 File.WriteAllText(evidencePath, JsonSerializer.Serialize(new
                 {
                     test = nameof(IdleShutdown_AdmitsExitAndStopsOwnedProcessWithoutFallback),
                     runtimePath = runtime.ExecutablePath, processId, shutdownResult,
+                    outerProcessExited,
+                    cleanupError,
+                    traceId,
+                    shutdownTracePath,
+                    shutdownTrace = shutdownTraceLines,
+                    providerTrace = string.Concat(output),
+                    diagnosticSessionDirectory = diagnosticDirectory,
                     shutdownMessages = shutdownLines.Where(line => line.Contains("SHUTDOWN", StringComparison.OrdinalIgnoreCase) ||
                         line.Contains("EXIT_COMMAND", StringComparison.Ordinal) || line.Contains("synthetic keypress", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("Graceful owned-process", StringComparison.Ordinal)).ToArray()
+                        line.Contains("Graceful owned-process", StringComparison.Ordinal)).ToArray(),
+                    allDiagnosticLines = shutdownLines
                 }, new JsonSerializerOptions { WriteIndented = true }));
-            try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
             try { directory.Delete(recursive: true); } catch { }
         }
     }
@@ -1286,7 +1336,8 @@ public sealed class AzPsesDapProductionIntegrationTests
         var actualRoot = Path.GetFullPath(DeveloperDiagnostics.DeveloperDebuggingSessionsDirectory);
         if (!Path.IsPathFullyQualified(actualRoot))
             throw new InvalidOperationException("The production DeveloperDebugging destination must be fully qualified.");
-        DeveloperDiagnostics.Enable(reason: "IFAA-REVIEW-02-R7 production integration diagnostics");
+        DeveloperDiagnostics.Disable(reason: "Start isolated R8 production integration diagnostic session");
+        DeveloperDiagnostics.Enable(reason: "IFAA-REVIEW-02-R8 production integration diagnostics");
         var currentDirectory = DeveloperDiagnostics.CurrentSessionDirectory;
         var expectedPrefix = Path.TrimEndingDirectorySeparator(actualRoot) + Path.DirectorySeparatorChar;
         if (string.IsNullOrWhiteSpace(currentDirectory) ||

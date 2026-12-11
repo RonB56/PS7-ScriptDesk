@@ -8,6 +8,7 @@ using System.Management.Automation;
 using System.Management.Automation.Remoting;
 using System.Threading;
 using Microsoft.Extensions.Logging;
+using Microsoft.PowerShell.EditorServices.Logging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Context;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Host;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility;
@@ -143,7 +144,9 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
                     invocationSettings.ErrorActionPreference = ActionPreference.Stop;
                 }
 
+                CoreR8ShutdownTrace.Write("PSES_POWERHELL_INVOKE_ENTERED");
                 result = _pwsh.InvokeCommand<TResult>(_psCommand, invocationSettings);
+                CoreR8ShutdownTrace.Write("PSES_POWERHELL_INVOKE_RETURNED");
                 cancellationToken.ThrowIfCancellationRequested();
                 if (PowerShellExecutionOptions.IsEditorBridgeRequest && _psesHost.NormalEditorExecutionHadDebuggerStop)
                 {
@@ -159,6 +162,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
             // effectively means the pipeline was stopped.
             catch (Exception e) when (cancellationToken.IsCancellationRequested || e is PipelineStoppedException || e is PSRemotingDataStructureException)
             {
+                CoreR8ShutdownTrace.Write("PSES_POWERHELL_INVOKE_CANCELLATION_OBSERVED");
                 // ExecuteNormally handles user commands in a debug session. Perhaps we should clean all this up somehow.
                 if (_pwsh.Runspace.Debugger.InBreakpoint)
                 {
@@ -399,6 +403,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
 
         private void CancelNormalExecution()
         {
+            CoreR8ShutdownTrace.Write("PSES_POWERHELL_CANCEL_NORMAL_EXECUTION_ENTERED");
             if (!_pwsh.Runspace.RunspaceStateInfo.IsUsable())
             {
                 return;
@@ -416,6 +421,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
             try
             {
                 _pwsh.Stop();
+                CoreR8ShutdownTrace.Write("PSES_POWERHELL_CANCEL_NORMAL_EXECUTION_STOP_RETURNED");
             }
             catch (NullReferenceException nre)
             {

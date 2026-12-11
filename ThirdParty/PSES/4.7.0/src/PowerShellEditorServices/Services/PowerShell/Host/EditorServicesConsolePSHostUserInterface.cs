@@ -9,6 +9,7 @@ using System.Management.Automation;
 using System.Management.Automation.Host;
 using System.Security;
 using Microsoft.Extensions.Logging;
+using Microsoft.PowerShell.EditorServices.Logging;
 
 namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 {
@@ -66,9 +67,37 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName) => _underlyingHostUI.PromptForCredential(caption, message, userName, targetName);
 
-        public override string ReadLine() => _underlyingHostUI.ReadLine();
+        public override string ReadLine()
+        {
+            CoreR8ShutdownTrace.Write("PSES_HOST_UI_READLINE_ENTERED");
+            try
+            {
+                string result = _underlyingHostUI.ReadLine();
+                CoreR8ShutdownTrace.Write("PSES_HOST_UI_READLINE_RETURNED");
+                return result;
+            }
+            catch (Exception)
+            {
+                CoreR8ShutdownTrace.Write("PSES_HOST_UI_READLINE_FAILED");
+                throw;
+            }
+        }
 
-        public override SecureString ReadLineAsSecureString() => _underlyingHostUI.ReadLineAsSecureString();
+        public override SecureString ReadLineAsSecureString()
+        {
+            CoreR8ShutdownTrace.Write("PSES_HOST_UI_SECURE_READLINE_ENTERED");
+            try
+            {
+                SecureString result = _underlyingHostUI.ReadLineAsSecureString();
+                CoreR8ShutdownTrace.Write("PSES_HOST_UI_SECURE_READLINE_RETURNED");
+                return result;
+            }
+            catch (Exception)
+            {
+                CoreR8ShutdownTrace.Write("PSES_HOST_UI_SECURE_READLINE_FAILED");
+                throw;
+            }
+        }
 
         public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) => _underlyingHostUI.Write(foregroundColor, backgroundColor, value);
 

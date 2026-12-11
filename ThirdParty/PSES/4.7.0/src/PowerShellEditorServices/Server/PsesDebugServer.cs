@@ -67,6 +67,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         /// <returns>A task that completes when the server is ready.</returns>
         public async Task StartAsync()
         {
+            CoreR8ShutdownTrace.Write("DEBUG_ADAPTER_SERVER_FROM_ENTERED");
             _debugAdapterServer = await DebugAdapterServer.From(options =>
             {
                 // We need to let the PowerShell Context Service know that we are in a debug session
@@ -100,6 +101,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     // https://microsoft.github.io/debug-adapter-protocol/specification#Requests_Initialize
                     .OnInitialize(async (server, _, cancellationToken) =>
                     {
+                        CoreR8ShutdownTrace.Write("DEBUG_ADAPTER_INITIALIZE_ENTERED");
                         try
                         {
                             // Start the host if not already started, and enable debug mode (required
@@ -118,9 +120,11 @@ namespace Microsoft.PowerShell.EditorServices.Server
 
                             // Do not clear breakpoints on initialization: the shared host may
                             // contain breakpoints from interactive activity.
+                            CoreR8ShutdownTrace.Write("DEBUG_ADAPTER_INITIALIZE_COMPLETED");
                         }
                         catch (Exception e)
                         {
+                            CoreR8ShutdownTrace.Write("DEBUG_ADAPTER_INITIALIZE_FAILED");
                             // Never let an exception escape this delegate. OmniSharp's
                             // DebugAdapterServer only signals its internal initialize-complete
                             // subject on the success path of the InitializeRequest handler, so a
@@ -150,8 +154,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     })
                 ;
             }).ConfigureAwait(false);
+            CoreR8ShutdownTrace.Write("DEBUG_ADAPTER_SERVER_FROM_COMPLETED");
             // Publish endpoint readiness only after the transport has been created.
             _psesHost.DebugContext.NotifyDebugServerStarted();
+            CoreR8ShutdownTrace.Write("DEBUG_ADAPTER_LISTENER_READY");
         }
 
         public void Dispose()

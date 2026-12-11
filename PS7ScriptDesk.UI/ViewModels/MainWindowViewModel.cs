@@ -9165,6 +9165,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return;
             }
 
+            var recoverySucceeded = false;
             try
             {
                 ClearDeferredResetPromptObservation();
@@ -9196,18 +9197,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                     });
 
                 await EnsureConsoleSessionAsync(runtime, forceRestart: false, logOperation: true).ConfigureAwait(false);
-
-                PostToUi(() =>
-                {
-                    IsExecutionRunning = false;
-                    IsStopInProgress = false;
-                    StatusText = $"PowerShell terminal restarted with {runtime.DisplayName}";
-                    AppendApplicationActivityFragmentCore(
-                        $"PowerShell terminal restarted with {runtime.DisplayName}. You can run scripts again."
-                        + Environment.NewLine);
-                    RefreshCommandStates();
-                    UpdateConsoleSessionPresentation();
-                });
+                recoverySucceeded = true;
 
                 DeveloperDiagnostics.LogStateTransition(
                     "Terminal",
@@ -9253,6 +9243,16 @@ namespace PS7ScriptDesk.UI.ViewModels
                 _consoleRecoveryGate.Release();
                 PostToUi(() =>
                 {
+                    if (recoverySucceeded && _liveConsoleService.IsSessionRunning)
+                    {
+                        IsExecutionRunning = false;
+                        StatusText = $"PowerShell terminal restarted with {runtime.DisplayName}";
+                        AppendApplicationActivityFragmentCore(
+                            $"PowerShell terminal restarted with {runtime.DisplayName}. You can run scripts again."
+                            + Environment.NewLine);
+                        UpdateConsoleSessionPresentation();
+                    }
+
                     IsStopInProgress = false;
                     ReconcileDeferredResetPromptObservation();
                     RefreshCommandStates();

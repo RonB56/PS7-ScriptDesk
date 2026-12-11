@@ -21,6 +21,7 @@
     <PackageReference Include="System.Management.Automation" Version="7.6.10" />
     <PackageReference Include="Microsoft.PowerShell.SDK" Version="7.6.10" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.15" />
+    <PackageReference Include="System.Net.Http.WinHttpHandler" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>

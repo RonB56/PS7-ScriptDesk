@@ -4,7 +4,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.PowerShell.EditorServices.Logging;
 using Microsoft.PowerShell.EditorServices.Server;
 
 namespace Microsoft.PowerShell.EditorServices.Hosting
@@ -58,8 +60,9 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
         /// TODO: Use "Async" suffix in names of methods that return an awaitable type.
         /// </remarks>
         /// <returns>A task that ends when Editor Services shuts down.</returns>
-        public Task RunUntilShutdown()
+        public async Task RunUntilShutdown()
         {
+            HostingR8ShutdownTrace.Write("EDITOR_SERVICES_RUNNER_ENTERED");
             // Start Editor Services (see function below)
             Task runAndAwaitShutdown = CreateEditorServicesAndRunUntilShutdown();
 
@@ -69,7 +72,8 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
 
             // Finally, wait for Editor Services to shut down
             _logger.Log(PsesLogLevel.Debug, "Waiting on PSES run/shutdown");
-            return runAndAwaitShutdown;
+            await runAndAwaitShutdown.ConfigureAwait(false);
+            HostingR8ShutdownTrace.Write("EDITOR_SERVICES_RUNNER_COMPLETED");
         }
 
         /// <summary>
@@ -169,26 +173,79 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
                 PsesLanguageServer languageServer = await CreateLanguageServerAsync(hostStartupInfo).ConfigureAwait(false);
 
                 Task<PsesDebugServer> debugServerCreation = null;
+                CancellationTokenSource debugServerConnectionCancellation = null;
                 if (creatingDebugServer)
                 {
-                    debugServerCreation = CreateDebugServerWithLanguageServerAsync(languageServer);
+                    debugServerConnectionCancellation = new CancellationTokenSource();
+                    debugServerCreation = CreateDebugServerWithLanguageServerAsync(languageServer, debugServerConnectionCancellation.Token);
                 }
-
-                Task languageServerStart = languageServer.StartAsync();
 
                 Task debugServerStart = null;
-                if (creatingDebugServer)
+                try
                 {
-                    // We don't need to wait for this to start, since we instead wait for it to complete later
-                    debugServerStart = StartDebugServer(debugServerCreation);
-                }
+                    Task languageServerStart = languageServer.StartAsync();
+                    if (creatingDebugServer)
+                    {
+                        // We don't need to wait for this to start, since we instead wait for it to complete later
+                        debugServerStart = StartDebugServer(debugServerCreation);
+                    }
 
-                await languageServerStart.ConfigureAwait(false);
-                if (debugServerStart != null)
-                {
-                    await debugServerStart.ConfigureAwait(false);
+                    HostingR8ShutdownTrace.Write("EDITOR_SERVICES_LANGUAGE_SERVER_START_WAIT_ENTERED");
+                    await languageServerStart.ConfigureAwait(false);
+                    HostingR8ShutdownTrace.Write("EDITOR_SERVICES_LANGUAGE_SERVER_START_COMPLETED");
+                    Task languageServerShutdown = languageServer.WaitForShutdown();
+                    if (debugServerStart != null)
+                    {
+                        HostingR8ShutdownTrace.Write("EDITOR_SERVICES_DEBUG_SERVER_START_WAIT_ENTERED");
+                        Task completedStart = await Task.WhenAny(languageServerShutdown, debugServerStart).ConfigureAwait(false);
+                        if (completedStart == debugServerStart)
+                        {
+                            await debugServerStart.ConfigureAwait(false);
+                            HostingR8ShutdownTrace.Write("EDITOR_SERVICES_DEBUG_SERVER_START_COMPLETED");
+                        }
+                        else
+                        {
+                            HostingR8ShutdownTrace.Write("EDITOR_SERVICES_LSP_EXIT_WON_BEFORE_DEBUG_SERVER_START");
+                        }
+                    }
+
+                    HostingR8ShutdownTrace.Write("EDITOR_SERVICES_LANGUAGE_SERVER_WAIT_FOR_SHUTDOWN_ENTERED");
+                    await languageServerShutdown.ConfigureAwait(false);
+                    HostingR8ShutdownTrace.Write("EDITOR_SERVICES_LANGUAGE_SERVER_WAIT_FOR_SHUTDOWN_COMPLETED");
                 }
-                await languageServer.WaitForShutdown().ConfigureAwait(false);
+                finally
+                {
+                    if (debugServerConnectionCancellation is not null)
+                    {
+#if CoreCLR
+                        await debugServerConnectionCancellation.CancelAsync().ConfigureAwait(false);
+#else
+                        debugServerConnectionCancellation.Cancel();
+#endif
+                        if (debugServerStart is not null)
+                        {
+                            try
+                            {
+                                await debugServerStart.ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (debugServerConnectionCancellation.IsCancellationRequested)
+                            {
+                                HostingR8ShutdownTrace.Write("EDITOR_SERVICES_PENDING_DEBUG_SERVER_CONNECTION_CANCELED");
+                            }
+                            catch (Exception exception)
+                            {
+                                _logger.LogException("Debug server startup did not settle cleanly during language server shutdown", exception);
+                                if (!debugServerStart.IsFaulted)
+                                {
+                                    throw;
+                                }
+                            }
+                        }
+
+                        debugServerConnectionCancellation.Dispose();
+                    }
+                }
+                HostingR8ShutdownTrace.Write("LANGUAGE_SERVER_AND_HOST_SHUTDOWN_COMPLETED");
                 _logger.Log(PsesLogLevel.Debug, "Language server and PowerShell host shutdown completed; stopping active DAP server.");
                 await StopActiveDebugServerAsync().ConfigureAwait(false);
                 _logger.Log(PsesLogLevel.Debug, "Active DAP server shutdown completed.");
@@ -197,6 +254,7 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
             {
                 // Resubscribe host logger to log shutdown events to the console
                 _logger.Subscribe(new PSHostLogger(_config.PSHost.UI));
+                HostingR8ShutdownTrace.Write("EDITOR_SERVICES_RUNNER_SHUTDOWN_BOUNDARIES_COMPLETED");
             }
         }
 
@@ -233,6 +291,7 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
 
         private async Task StopActiveDebugServerAsync()
         {
+            HostingR8ShutdownTrace.Write("DEBUG_ADAPTER_TEARDOWN_ENTERED");
             PsesDebugServer activeDebugServer;
             Task sessionEndedTask;
             lock (_debugServerSessionEndedLock)
@@ -251,6 +310,7 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
             _activeDebugServer = null;
             if (debugServer is null)
             {
+                HostingR8ShutdownTrace.Write("DEBUG_ADAPTER_TEARDOWN_COMPLETED_NO_ACTIVE_SERVER");
                 return;
             }
 
@@ -261,6 +321,7 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
             _logger.Log(PsesLogLevel.Debug, "DAP server disposed; awaiting DAP transport shutdown.");
             await debugServer.WaitForShutdown().ConfigureAwait(false);
             _logger.Log(PsesLogLevel.Debug, "DAP transport shutdown completed.");
+            HostingR8ShutdownTrace.Write("DEBUG_ADAPTER_TEARDOWN_COMPLETED");
         }
 
         private Task RestartDebugServerAsync(PsesDebugServer debugServer)
@@ -279,12 +340,16 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
             return _serverFactory.CreateLanguageServer(inStream, outStream, hostDetails);
         }
 
-        private async Task<PsesDebugServer> CreateDebugServerWithLanguageServerAsync(PsesLanguageServer languageServer)
+        private async Task<PsesDebugServer> CreateDebugServerWithLanguageServerAsync(PsesLanguageServer languageServer, CancellationToken cancellationToken)
         {
             _logger.Log(PsesLogLevel.Trace, $"Creating debug adapter transport with endpoint {_config.DebugServiceTransport.EndpointDetails}");
-            (Stream inStream, Stream outStream) = await _config.DebugServiceTransport.ConnectStreamsAsync().ConfigureAwait(false);
+            HostingR8ShutdownTrace.Write("DEBUG_SERVER_PIPE_CONNECT_ENTERED");
+            (Stream inStream, Stream outStream) = _config.DebugServiceTransport is IDebugListenerReadyTransportConfig cancellableTransport
+                ? await cancellableTransport.ConnectStreamsAsync(null, cancellationToken).ConfigureAwait(false)
+                : await _config.DebugServiceTransport.ConnectStreamsAsync().ConfigureAwait(false);
 
             _logger.Log(PsesLogLevel.Debug, "Creating debug adapter");
+            HostingR8ShutdownTrace.Write("DEBUG_SERVER_PIPE_CONNECT_COMPLETED");
             return _serverFactory.CreateDebugServerWithLanguageServer(inStream, outStream, languageServer);
         }
 
@@ -292,7 +357,7 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
         {
             _logger.Log(PsesLogLevel.Debug, "Recreating debug adapter transport");
             (Stream inStream, Stream outStream) = _config.DebugServiceTransport is IDebugListenerReadyTransportConfig listenerReadyTransport
-                ? await listenerReadyTransport.ConnectStreamsAsync(debugServer.NotifyDebugServerListenerReady).ConfigureAwait(false)
+                ? await listenerReadyTransport.ConnectStreamsAsync(debugServer.NotifyDebugServerListenerReady, CancellationToken.None).ConfigureAwait(false)
                 : await _config.DebugServiceTransport.ConnectStreamsAsync().ConfigureAwait(false);
 
             _logger.Log(PsesLogLevel.Debug, "Recreating debug adapter");

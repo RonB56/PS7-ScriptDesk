@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using Microsoft.PowerShell.EditorServices.Logging;
 
 using SMA = System.Management.Automation;
 using System.Management.Automation;
@@ -192,8 +193,9 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
         /// Load Editor Services and its dependencies in an isolated way and start it.
         /// This method's returned task will end when Editor Services shuts down.
         /// </summary>
-        public Task LoadAndRunEditorServicesAsync()
+        public async Task LoadAndRunEditorServicesAsync()
         {
+            HostingR8ShutdownTrace.Write("EDITOR_SERVICES_LOADER_ENTERED");
             // Log important host information here
             LogHostInformation();
 
@@ -220,7 +222,8 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
             _editorServicesRunner = new EditorServicesRunner(_logger, _hostConfig, _sessionFileWriter, _loggersToUnsubscribe);
 
             // The trigger method for Editor Services
-            return Task.Run(_editorServicesRunner.RunUntilShutdown);
+            await Task.Run(_editorServicesRunner.RunUntilShutdown).ConfigureAwait(false);
+            HostingR8ShutdownTrace.Write("EDITOR_SERVICES_LOADER_COMPLETED");
         }
 
         public void Dispose()

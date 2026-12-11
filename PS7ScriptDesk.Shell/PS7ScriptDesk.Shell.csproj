@@ -31,7 +31,7 @@
     <SelfContained Condition="'$(RuntimeIdentifier)' != '' and '$(SelfContained)' == ''">true</SelfContained>
     <PublishSingleFile>false</PublishSingleFile>
     <PublishTrimmed>false</PublishTrimmed>
-    <RestApiProofHostPublishRoot Condition="'$(RuntimeIdentifier)' != ''">$(MSBuildProjectDirectory)\obj\restapi-proofhost\$(Configuration)\</RestApiProofHostPublishRoot>
+    <RestApiProofHostPublishRoot Condition="'$(RuntimeIdentifier)' != ''">$(MSBuildProjectDirectory)\obj\restapi-proofhost\$(Configuration)\$(Platform)\$(RuntimeIdentifier)\</RestApiProofHostPublishRoot>
   </PropertyGroup>
 
   <ItemGroup>
@@ -39,7 +39,7 @@
     <Using Remove="System.Windows.Forms" />
     <PackageReference Include="PS7ScriptDesk.PrivateAvalonEdit" Version="6.3.2-g3.4d.p2.3.20261119.2" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
-    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.0" /> 
     <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="2.7.0" />
     <PackageReference Include="System.Management.Automation" Version="7.6.10" />
   </ItemGroup>
@@ -158,7 +158,7 @@
                                              Condition="!Exists('%(Identity)')" />
     </ItemGroup>
     <Delete Files="$(RestApiProofHostCatalogStamp)"
-            Condition="'@(_RestApiProofHostMissingCatalogOutput)' != '' or !Exists('$(RestApiProofHostCatalogOutputManifest)')" />
+            Condition="'@(_RestApiProofHostMissingCatalogOutput)' != '' or !Exists('$(RestApiProofHostCatalogOutputManifest)') or '@(_RestApiProofHostPreviousCatalogOutputs-&gt;Count())' == '0' or !Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')" />
   </Target>
 
   <Target Name="PublishRestApiProofHostRuntimeCatalogs"
@@ -169,8 +169,10 @@
     <RemoveDir Directories="$(RestApiProofHostPublishRoot)catalog\win-arm64" />
     <MSBuild Projects="..\PS7ScriptDesk.RestApiProofHost\PS7ScriptDesk.RestApiProofHost.csproj"
              Targets="Publish"
-             RemoveProperties="TargetFramework"
+             RemoveProperties="TargetFramework;OutDir;OutputPath;BaseOutputPath;BaseIntermediateOutputPath;IntermediateOutputPath;MSBuildProjectExtensionsPath"
              Properties="Configuration=$(Configuration);Platform=AnyCPU;RuntimeIdentifier=%(RestApiProofHostBundledRuntime.Identity);PlatformTarget=%(RestApiProofHostBundledRuntime.RuntimePlatformTarget);SelfContained=true;PublishSingleFile=false;PublishTrimmed=false;ScriptDeskExcludeEditorDependencies=true;PublishDir=$(RestApiProofHostPublishRoot)catalog\%(RestApiProofHostBundledRuntime.Identity)\publish\" />
+    <Error Condition="!Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')"
+           Text="Both isolated REST API runtime catalogs must be published before catalog staging." />
     <ItemGroup>
       <RestApiProofHostPublishedCatalogFiles Include="$(RestApiProofHostPublishRoot)catalog\win-x64\publish\**\*">
         <RestApiRuntimeIdentifier>win-x64</RestApiRuntimeIdentifier>
@@ -209,11 +211,12 @@
       <Output TaskParameter="Lines" ItemName="_RestApiProofHostPreviousShellStageOutputs" />
     </ReadLinesFromFile>
     <ItemGroup>
+      <_RestApiProofHostExistingShellStageFiles Include="$(_ShellRestApiHostCatalogDestinationRoot)RestApi\**\*" />
       <_RestApiProofHostMissingShellStageOutput Include="@(_RestApiProofHostPreviousShellStageOutputs)"
                                                 Condition="!Exists('%(Identity)')" />
     </ItemGroup>
     <Delete Files="$(RestApiProofHostShellStageStamp)"
-            Condition="'@(_RestApiProofHostMissingShellStageOutput)' != '' or !Exists('$(RestApiProofHostShellStageOutputManifest)')" />
+            Condition="'@(_RestApiProofHostMissingShellStageOutput)' != '' or !Exists('$(RestApiProofHostShellStageOutputManifest)') or '@(_RestApiProofHostExistingShellStageFiles-&gt;Count())' != '@(_RestApiProofHostPreviousShellStageOutputs-&gt;Count())'" />
   </Target>
 
   <Target Name="StageRestApiProofHostCatalogForShell"
@@ -235,29 +238,38 @@
     <Touch Files="$(RestApiProofHostShellStageStamp)" AlwaysCreate="true" />
   </Target>
 
-  <Target Name="PublishRestApiProofHostRuntimeCatalogForShell"
-          AfterTargets="Publish"
-          Condition="'$(RuntimeIdentifier)' != '' and '$(PublishDir)' != ''">
-    <MSBuild Projects="$(MSBuildProjectFullPath)"
-             Targets="PublishRestApiProofHostRuntimeCatalogs;StageRestApiProofHostCatalogForShell"
-             Properties="Configuration=$(Configuration);Platform=$(Platform);RuntimeIdentifier=$(RuntimeIdentifier);PlatformTarget=$(PlatformTarget);TargetFramework=$(TargetFramework);_ShellRestApiHostCatalogDestinationRoot=$(PublishDir)"
-             BuildInParallel="false" />
+  <Target Name="PrepareRestApiProofHostCatalogsForDesktopBridge"
+          BeforeTargets="ComputeResolvedFilesToPublishList"
+          DependsOnTargets="PublishRestApiProofHostRuntimeCatalogs"
+          Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'">
+    <Error Condition="!Exists('$(RestApiProofHostPublishRoot)catalog\win-x64\publish\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\PS7ScriptDesk.RestApiProofHost.exe')"
+           Text="Both isolated REST API runtime catalogs must be published before Desktop Bridge resolves publish files." />
   </Target>
 
   <Target Name="RegisterRestApiProofHostRuntimeCatalogsForDesktopBridge"
-          AfterTargets="PublishItemsOutputGroup"
-          Condition="'$(RuntimeIdentifier)' != '' and '$(PublishDir)' != ''">
-    <Error Condition="!Exists('$(PublishDir)RestApi\win-x64\PS7ScriptDesk.RestApiProofHost.exe') or !Exists('$(PublishDir)RestApi\win-arm64\PS7ScriptDesk.RestApiProofHost.exe')"
-           Text="Both REST API runtime catalogs must be staged before Desktop Bridge collects the Shell publish output." />
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == 'win-arm64'">
     <ItemGroup>
-      <PublishItemsOutputGroupOutputs Include="$(PublishDir)RestApi\win-x64\**\*">
-        <OutputPath>%(FullPath)</OutputPath>
-        <RelativePath>RestApi\win-x64\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
-      </PublishItemsOutputGroupOutputs>
-      <PublishItemsOutputGroupOutputs Include="$(PublishDir)RestApi\win-arm64\**\*">
-        <OutputPath>%(FullPath)</OutputPath>
-        <RelativePath>RestApi\win-arm64\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
-      </PublishItemsOutputGroupOutputs>
+      <_RestApiProofHostDesktopBridgeWinX64Files Include="$(RestApiProofHostPublishRoot)catalog\win-x64\publish\**\*" />
+      <_RestApiProofHostDesktopBridgeWinArm64Files Include="$(RestApiProofHostPublishRoot)catalog\win-arm64\publish\**\*" />
+      <_RestApiProofHostExistingResolvedFiles Include="@(ResolvedFileToPublish)"
+                                              Condition="$([System.String]::Copy('%(RelativePath)').StartsWith('RestApi\'))" />
+    </ItemGroup>
+    <Error Condition="'@(_RestApiProofHostExistingResolvedFiles)' != ''"
+           Text="REST API package paths were already present in ResolvedFileToPublish before catalog registration." />
+    <Error Condition="'@(_RestApiProofHostDesktopBridgeWinX64Files-&gt;Count())' == '0' or '@(_RestApiProofHostDesktopBridgeWinArm64Files-&gt;Count())' == '0'"
+           Text="Both REST API runtime catalogs must contain publishable files for Desktop Bridge." />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="@(_RestApiProofHostDesktopBridgeWinX64Files)">
+        <RelativePath>RestApi\win-x64\%(_RestApiProofHostDesktopBridgeWinX64Files.RecursiveDir)%(_RestApiProofHostDesktopBridgeWinX64Files.Filename)%(_RestApiProofHostDesktopBridgeWinX64Files.Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+      <ResolvedFileToPublish Include="@(_RestApiProofHostDesktopBridgeWinArm64Files)">
+        <RelativePath>RestApi\win-arm64\%(_RestApiProofHostDesktopBridgeWinArm64Files.RecursiveDir)%(_RestApiProofHostDesktopBridgeWinArm64Files.Filename)%(_RestApiProofHostDesktopBridgeWinArm64Files.Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
     </ItemGroup>
   </Target>
 

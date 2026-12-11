@@ -46,6 +46,7 @@
     <TargetPlatformVersion>10.0.26100.0</TargetPlatformVersion>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <DefaultLanguage>en-US</DefaultLanguage>
+    <AppxBundleAutoResourcePackageQualifiers>Language|DXFeatureLevel</AppxBundleAutoResourcePackageQualifiers>
     <AppxPackageSigningEnabled>True</AppxPackageSigningEnabled>
     <!-- NU1701/NU1702 are packaging-project compatibility warnings from WPF dependencies. -->
     <NoWarn>$(NoWarn);NU1701;NU1702</NoWarn>
@@ -193,6 +194,32 @@
     </ItemGroup>
     <Copy SourceFiles="@(GeneratedInstallPs1Copies->'%(Source)')" DestinationFiles="@(GeneratedInstallPs1Copies->'%(Destination)')" SkipUnchangedFiles="true" Condition="'@(GeneratedInstallerRoots)' != ''" />
     <Copy SourceFiles="@(GeneratedInstallCmdCopies->'%(Source)')" DestinationFiles="@(GeneratedInstallCmdCopies->'%(Destination)')" SkipUnchangedFiles="true" Condition="'@(GeneratedInstallerRoots)' != ''" />
+  </Target>
+  <PropertyGroup>
+    <RestApiPackageGuardPowerShellExe Condition="'$(RestApiPackageGuardPowerShellExe)' == ''">$(ProgramW6432)\PowerShell\7\pwsh.exe</RestApiPackageGuardPowerShellExe>
+    <RestApiPackageGuardCatalogRoot>$(MSBuildProjectDirectory)\..\PS7ScriptDesk.Shell\obj\restapi-proofhost\$(Configuration)\$(Platform)\$(RuntimeIdentifier)\catalog</RestApiPackageGuardCatalogRoot>
+    <RestApiPackageGuardPayloadMap>$(IntermediateOutputPath)restapi-effective-package-map.txt</RestApiPackageGuardPayloadMap>
+    <RestApiPackageGuardCsv>$(IntermediateOutputPath)restapi-package-map-validation.csv</RestApiPackageGuardCsv>
+  </PropertyGroup>
+  <!--
+    _GenerateAppxPackageFile invokes WinAppSdkRemovePayloadDuplicates, writes
+    AppxPackageFileMap, then invokes MakeAppx. Mirror that final payload
+    collection and fail before the MakeAppx consumer starts.
+  -->
+  <Target Name="ValidateRestApiPackageMapBeforeMakeAppx" BeforeTargets="_GenerateAppxPackageFile">
+    <Error Condition="'$(RuntimeIdentifier)' != 'win-x64' and '$(RuntimeIdentifier)' != 'win-arm64'"
+           Text="REST API package integrity validation requires a supported WAP runtime identifier; current value is '$(RuntimeIdentifier)'." />
+    <Error Condition="!Exists('$(RestApiPackageGuardPowerShellExe)')"
+           Text="PowerShell 7 was not found at '$(RestApiPackageGuardPowerShellExe)'; install PowerShell 7 or set RestApiPackageGuardPowerShellExe before creating the MSIX package." />
+    <WinAppSdkRemovePayloadDuplicates Inputs="@(AppxPackagePayload)" ProjectName="$(ProjectName)" Platform="$(Platform)">
+      <Output TaskParameter="Filtered" ItemName="_RestApiPackageGuardDedupedPayload" />
+    </WinAppSdkRemovePayloadDuplicates>
+    <ItemGroup>
+      <_RestApiPackageGuardMapRows Include="@(FinalAppxManifest->'%(Identity)|%(FileName)%(Extension)')" />
+      <_RestApiPackageGuardMapRows Include="@(_RestApiPackageGuardDedupedPayload->'%(Identity)|%(TargetPath)')" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(RestApiPackageGuardPayloadMap)" Lines="@(_RestApiPackageGuardMapRows)" Overwrite="true" />
+    <Exec Command="&quot;$(RestApiPackageGuardPowerShellExe)&quot; -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)\ValidateRestApiPackageMap.ps1&quot; -PayloadMapPath &quot;$(RestApiPackageGuardPayloadMap)&quot; -CatalogRoot &quot;$(RestApiPackageGuardCatalogRoot)&quot; -ActiveRuntimeIdentifier &quot;$(RuntimeIdentifier)&quot; -OutputCsvPath &quot;$(RestApiPackageGuardCsv)&quot; -SourceBaseDirectory &quot;$(MSBuildProjectDirectory)&quot;" />
   </Target>
 </Project>
 

@@ -4,6 +4,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Reactive.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -39,6 +40,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private PsesInternalHost _psesHost;
         private EditorExecutionBridge _editorExecutionBridge;
         private IDisposable hostLoggerSubscription;
+        private IDisposable exitTraceSubscription;
 
         /// <summary>
         /// Create a new language server instance.
@@ -182,12 +184,20 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     // Resource disposal remains deferred until WaitForExit observes `exit`.
                     .OnShutdown(async _ =>
                     {
+                        CoreR8ShutdownTrace.Write("PSES_HOST_STOP_ASYNC_ENTERED");
                         if (_psesHost is not null)
                         {
                             await _psesHost.StopAsync().ConfigureAwait(false);
                         }
+                        CoreR8ShutdownTrace.Write("PSES_HOST_STOP_ASYNC_COMPLETED");
                     });
             }).ConfigureAwait(false);
+
+            if (LanguageServer is OmniSharp.Extensions.LanguageServer.Server.LanguageServer omniSharpServer)
+            {
+                exitTraceSubscription = omniSharpServer.Exit.Subscribe(
+                    _ => CoreR8ShutdownTrace.Write("OMNISHARP_EXIT_SIGNAL_OBSERVED"));
+            }
 
             _serverStart.SetResult(true);
         }
@@ -205,18 +215,26 @@ namespace Microsoft.PowerShell.EditorServices.Server
         public async Task WaitForShutdown()
         {
             await _serverStart.Task.ConfigureAwait(false);
+            CoreR8ShutdownTrace.Write("LANGUAGE_SERVER_WAIT_FOR_EXIT_ENTERED");
             await LanguageServer.WaitForExit.ConfigureAwait(false);
+            CoreR8ShutdownTrace.Write("LANGUAGE_SERVER_WAIT_FOR_EXIT_COMPLETED");
+            exitTraceSubscription?.Dispose();
+            exitTraceSubscription = null;
 
             if (_editorExecutionBridge is not null)
             {
+                CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_DISPOSE_ENTERED");
                 await _editorExecutionBridge.DisposeAsync().ConfigureAwait(false);
+                CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_DISPOSE_RETURNED");
             }
 
             hostLoggerSubscription?.Dispose();
 
             // Doing this means we're able to route through any exceptions experienced on the pipeline thread
+            CoreR8ShutdownTrace.Write("PSES_HOST_TRIGGER_SHUTDOWN");
             _psesHost.TriggerShutdown();
             await _psesHost.Shutdown.ConfigureAwait(false);
+            CoreR8ShutdownTrace.Write("PSES_HOST_SHUTDOWN_COMPLETED");
         }
     }
 }

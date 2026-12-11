@@ -20,6 +20,7 @@ internal sealed class ConPtyProcess : IAsyncDisposable
     private IntPtr _processHandle;
     private IntPtr _threadHandle;
     private int _disposed;
+    private int _processExitConfirmed;
 
     private ConPtyProcess(ProcessIdentity identity, FileStream input, FileStream output, SafeFileHandle inputWriter, SafeFileHandle outputReader, IntPtr pseudoConsole)
     {
@@ -47,8 +48,32 @@ internal sealed class ConPtyProcess : IAsyncDisposable
     {
         get
         {
-            try { return Identity.Process.WaitForExit(0); }
-            catch { return true; }
+            if (Volatile.Read(ref _processExitConfirmed) != 0)
+                return true;
+
+            if (TryObserveExit(Identity.Process, out bool exited) && exited)
+            {
+                Volatile.Write(ref _processExitConfirmed, 1);
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    internal static bool TryObserveExit(Process process, out bool exited)
+    {
+        try
+        {
+            exited = process.WaitForExit(0);
+            return true;
+        }
+        catch
+        {
+            // An unavailable Process handle means the state is unknown. It is
+            // never evidence that the owned child has terminated.
+            exited = false;
+            return false;
         }
     }
 
@@ -238,9 +263,10 @@ internal sealed class ConPtyProcess : IAsyncDisposable
         // process can be checked or terminated within the bounded fallback.
         try { Input.Dispose(); } catch { }
         try { Output.Dispose(); } catch { }
+        bool processExitConfirmed = HasExited;
         try
         {
-            if (!HasExited)
+            if (!processExitConfirmed)
             {
                 DeveloperDiagnostics.LogWarning("Phase2CProof", "Owned PSES process required bounded fallback termination during ConPTY disposal.", new Dictionary<string, object?>
                 {
@@ -248,10 +274,31 @@ internal sealed class ConPtyProcess : IAsyncDisposable
                 });
                 Identity.Process.Kill(entireProcessTree: true);
                 await Identity.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                Volatile.Write(ref _processExitConfirmed, 1);
+                processExitConfirmed = true;
             }
         }
-        catch { }
-        Identity.Process.Dispose();
+        catch (Exception ex)
+        {
+            DeveloperDiagnostics.LogException("Phase2CProof", ex, "Owned ConPTY process termination could not be confirmed within the bounded fallback.", new Dictionary<string, object?>
+            {
+                ["ownedProcessId"] = ProcessId,
+                ["processExitConfirmed"] = false,
+                ["fallbackBoundSeconds"] = 5
+            });
+        }
+        if (processExitConfirmed || HasExited)
+        {
+            Volatile.Write(ref _processExitConfirmed, 1);
+            Identity.Process.Dispose();
+        }
+        else
+        {
+            // Keep the Process handle until a later exit notification lets us
+            // confirm termination, then release it. The caller still observes
+            // HasExited=false and records failed cleanup in the meantime.
+            _ = DisposeProcessAfterExitAsync(Identity.Process);
+        }
         _inputWriter?.Dispose();
         _outputReader?.Dispose();
         if (_pseudoConsole != IntPtr.Zero) { ClosePseudoConsole(_pseudoConsole); _pseudoConsole = IntPtr.Zero; }
@@ -261,8 +308,23 @@ internal sealed class ConPtyProcess : IAsyncDisposable
         DeveloperDiagnostics.LogInfo("Phase2CProof", "CONPTY_DISPOSE_END.", new Dictionary<string, object?>
         {
             ["ownedProcessId"] = ProcessId,
-            ["processHasExitedAfterDispose"] = HasExited
+            ["processHasExitedAfterDispose"] = HasExited,
+            ["processExitConfirmed"] = Volatile.Read(ref _processExitConfirmed) != 0
         });
+    }
+
+    private async Task DisposeProcessAfterExitAsync(Process process)
+    {
+        try
+        {
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            Volatile.Write(ref _processExitConfirmed, 1);
+        }
+        catch
+        {
+            return;
+        }
+        try { process.Dispose(); } catch { }
     }
 
     private void ThrowIfDisposed()

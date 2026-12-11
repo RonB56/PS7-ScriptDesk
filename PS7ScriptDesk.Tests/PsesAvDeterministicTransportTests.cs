@@ -30,6 +30,28 @@ public sealed class PsesAvDeterministicTransportTests
     }
 
     [Fact]
+    public async Task TransportCloseAfterAcceptedLspExitIsMarkedAsExpectedShutdownClosure()
+    {
+        await using var fixture = await ConnectedFixture.CreateAsync();
+        var fault = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Client.SessionFaulted += exception => fault.TrySetResult(exception);
+
+        var shutdown = fixture.Client.RequestGracefulShutdownAsync(CancellationToken.None);
+        using var request = await fixture.ServerReadTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("shutdown", request.RootElement.GetProperty("method").GetString());
+
+        await fixture.WriteResponseAsync(request.RootElement.GetProperty("id").GetInt32());
+        using var exit = await fixture.ReadNextServerMessageAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("exit", exit.RootElement.GetProperty("method").GetString());
+        await shutdown.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(fixture.Client.GracefulExitNotificationInFlight);
+
+        fixture.CloseServer();
+        Assert.IsType<EndOfStreamException>(await fault.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(fixture.Client.GracefulExitNotificationInFlight);
+    }
+
+    [Fact]
     public async Task PendingRequestSettlesOnceWhenPipeClosesDuringEvaluation()
     {
         await using var fixture = await ConnectedFixture.CreateAsync();

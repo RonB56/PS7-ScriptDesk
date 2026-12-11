@@ -128,6 +128,8 @@ public sealed class PsesStructuredExecutionInterruptTests
             .WaitAsync(TimeSpan.FromSeconds(45));
         var processId = service.ProcessId!.Value;
         var terminalGeneration = service.CurrentSessionGeneration;
+        var evidenceSteps = new List<string> { "session-started" };
+        Exception? primaryFailure = null;
         var cases = new[]
         {
             (Name: "ordinary", Prompt: "PS7SD_DIRECT_ORDINARY_PROMPT", Before: "PS7SD_DIRECT_ORDINARY_BEFORE", After: "PS7SD_DIRECT_ORDINARY_AFTER", Secure: false),
@@ -139,12 +141,18 @@ public sealed class PsesStructuredExecutionInterruptTests
             foreach (var scenario in cases)
             {
                 var sentinelPath = Path.Combine(evidenceDirectory, $"direct-{scenario.Name}-{Guid.NewGuid():N}.sentinel");
+                var beforePrefix = scenario.Before[..^5];
+                var beforeSuffix = scenario.Before[^5..];
+                var promptPrefix = scenario.Prompt[..^4];
+                var promptSuffix = scenario.Prompt[^4..];
+                var beforeExpression = $"'{beforePrefix}' + '{beforeSuffix}'";
+                var promptExpression = $"'{promptPrefix}' + '{promptSuffix}'";
                 var readHost = scenario.Secure
-                    ? $"Read-Host -AsSecureString '{scenario.Prompt}'"
-                    : $"Read-Host '{scenario.Prompt}'";
+                    ? $"Read-Host -AsSecureString ({promptExpression})"
+                    : $"Read-Host ({promptExpression})";
                 var afterPrefix = scenario.After[..^5];
                 var afterSuffix = scenario.After[^5..];
-                var script = $"Write-Output '{scenario.Before}'; $null = {readHost}; $afterMarker = '{afterPrefix}' + '{afterSuffix}'; Write-Output $afterMarker; [IO.File]::WriteAllText('{sentinelPath.Replace("'", "''")}', 'continued')";
+                var script = $"$beforeMarker = {beforeExpression}; Write-Output $beforeMarker; $null = {readHost}; $afterMarker = '{afterPrefix}' + '{afterSuffix}'; Write-Output $afterMarker; [IO.File]::WriteAllText('{sentinelPath.Replace("'", "''")}', 'continued')";
                 var requestId = Guid.NewGuid();
                 var completion = new TaskCompletionSource<LiveConsoleCommandCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
                 void OnCompleted(LiveConsoleCommandCompletion value)
@@ -157,13 +165,17 @@ public sealed class PsesStructuredExecutionInterruptTests
                     var submission = await service.ExecuteConsoleCommandAsync(script, record => output.Enqueue(record.Text), requestId)
                         .WaitAsync(TimeSpan.FromSeconds(10));
                     Assert.Equal(LiveConsoleCommandOutcome.Submitted, submission.Outcome);
+                    evidenceSteps.Add($"{scenario.Name}-submitted");
                     await WaitForAsync(output, scenario.Before, TimeSpan.FromSeconds(10));
                     await WaitForAsync(output, scenario.Prompt, TimeSpan.FromSeconds(10));
+                    evidenceSteps.Add($"{scenario.Name}-readhost-prompt-observed");
 
                     await service.WriteRawInputAsync("\u0003").WaitAsync(TimeSpan.FromSeconds(10));
+                    evidenceSteps.Add($"{scenario.Name}-ctrlc-written");
                     var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(30));
                     Assert.True(result.Outcome is LiveConsoleCommandOutcome.Interrupted or LiveConsoleCommandOutcome.PromptObserved,
                         $"Direct {scenario.Name} Read-Host did not return to a prompt: {result.Outcome}.");
+                    evidenceSteps.Add($"{scenario.Name}-cancelled-{result.Outcome}");
                 }
                 finally
                 {
@@ -173,6 +185,7 @@ public sealed class PsesStructuredExecutionInterruptTests
                 Assert.False(File.Exists(sentinelPath), $"Statements after direct {scenario.Name} Read-Host continued.");
                 Assert.True(service.IsSessionRunning && service.ProcessId == processId && service.CurrentSessionGeneration == terminalGeneration,
                     $"The authoritative PSES session changed during direct {scenario.Name} Read-Host cancellation.");
+                evidenceSteps.Add($"{scenario.Name}-session-preserved");
 
                 var followupMarker = "PS7SD_DIRECT_FOLLOWUP_" + Guid.NewGuid().ToString("N");
                 var followupId = Guid.NewGuid();
@@ -196,15 +209,21 @@ public sealed class PsesStructuredExecutionInterruptTests
                 }
                 await WaitForAsync(output, followupMarker, TimeSpan.FromSeconds(10));
                 Assert.True(service.IsSessionRunning && service.ProcessId == processId && service.CurrentSessionGeneration == terminalGeneration);
+                evidenceSteps.Add($"{scenario.Name}-followup-preserved");
             }
 
             foreach (var scenario in cases)
             {
                 var promptMarker = "PS7SD_EMPTY_" + scenario.Name.ToUpperInvariant() + "_PROMPT";
                 var resultMarker = "PS7SD_EMPTY_" + scenario.Name.ToUpperInvariant() + "_LENGTH";
+                var promptPrefix = promptMarker[..^4];
+                var promptSuffix = promptMarker[^4..];
+                var resultPrefix = resultMarker[..^6];
+                var resultSuffix = resultMarker[^6..];
                 var readHost = scenario.Secure
-                    ? $"Read-Host -AsSecureString '{promptMarker}'"
-                    : $"Read-Host '{promptMarker}'";
+                    ? $"Read-Host -AsSecureString ('{promptPrefix}' + '{promptSuffix}')"
+                    : $"Read-Host ('{promptPrefix}' + '{promptSuffix}')";
+                var resultExpression = $"'{resultPrefix}' + '{resultSuffix}=' + $answer.Length";
                 var requestId = Guid.NewGuid();
                 var completion = new TaskCompletionSource<LiveConsoleCommandCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
                 void OnCompleted(LiveConsoleCommandCompletion value)
@@ -215,7 +234,7 @@ public sealed class PsesStructuredExecutionInterruptTests
                 try
                 {
                     var submission = await service.ExecuteConsoleCommandAsync(
-                        $"$answer = {readHost}; Write-Output '{resultMarker}=' + $answer.Length",
+                        $"$answer = {readHost}; Write-Output ({resultExpression})",
                         record => output.Enqueue(record.Text), requestId).WaitAsync(TimeSpan.FromSeconds(10));
                     Assert.Equal(LiveConsoleCommandOutcome.Submitted, submission.Outcome);
                     await WaitForAsync(output, promptMarker, TimeSpan.FromSeconds(10));
@@ -223,6 +242,7 @@ public sealed class PsesStructuredExecutionInterruptTests
                     await service.WriteRawInputAsync("\r").WaitAsync(TimeSpan.FromSeconds(10));
                     var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(20));
                     Assert.Equal(LiveConsoleCommandOutcome.PromptObserved, result.Outcome);
+                    evidenceSteps.Add($"empty-{scenario.Name}-accepted");
                 }
                 finally
                 {
@@ -231,11 +251,53 @@ public sealed class PsesStructuredExecutionInterruptTests
                 await WaitForAsync(output, resultMarker + "=0", TimeSpan.FromSeconds(10));
                 Assert.True(service.IsSessionRunning && service.ProcessId == processId && service.CurrentSessionGeneration == terminalGeneration,
                     $"Intentional empty {scenario.Name} input changed the authoritative PSES session.");
+                evidenceSteps.Add($"empty-{scenario.Name}-session-preserved");
             }
+        }
+        catch (Exception ex)
+        {
+            primaryFailure = ex;
+            throw;
         }
         finally
         {
-            await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Exception? shutdownFailure = null;
+            try { await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(30)); }
+            catch (Exception ex) { shutdownFailure = ex; }
+
+            string? tracePath = null;
+            string[] traceLines = [];
+            var traceDirectory = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_R8_SHUTDOWN_TRACE_DIRECTORY");
+            var traceId = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_R8_SHUTDOWN_TRACE_ID");
+            if (!string.IsNullOrWhiteSpace(traceDirectory) && Guid.TryParse(traceId, out var parsedTraceId))
+            {
+                tracePath = Path.Combine(traceDirectory, $"R8ShutdownTrace_{parsedTraceId:N}_{processId}.log");
+                if (File.Exists(tracePath))
+                    traceLines = File.ReadAllLines(tracePath);
+            }
+
+            var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_EVIDENCE_PATH");
+            if (!string.IsNullOrWhiteSpace(evidencePath))
+                File.WriteAllText(evidencePath, System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    test = nameof(ProductionPsesDirectPromptCancellationStopsOrdinaryAndSecureReadHost),
+                    processId,
+                    terminalGeneration,
+                    sessionRunningAfterShutdown = service.IsSessionRunning,
+                    evidenceSteps,
+                    output = output.ToArray(),
+                    tracePath,
+                    traceLines,
+                    primaryFailure = primaryFailure?.ToString(),
+                    shutdownFailure = shutdownFailure?.ToString()
+                }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+
+            if (shutdownFailure is not null)
+            {
+                if (primaryFailure is not null)
+                    throw new AggregateException("The direct prompt test and its PSES shutdown both failed.", primaryFailure, shutdownFailure);
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(shutdownFailure).Throw();
+            }
         }
     }
 

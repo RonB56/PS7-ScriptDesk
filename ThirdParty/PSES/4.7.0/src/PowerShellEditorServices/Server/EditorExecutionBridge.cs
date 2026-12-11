@@ -10,6 +10,7 @@ using System.Linq;
 using System.Management.Automation;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.PowerShell.EditorServices.Logging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Host;
@@ -45,6 +46,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private string _authenticationSecret;
         private int _authorizedClientProcessId;
         private int _disposed;
+        private int _ownedResourcesDisposed;
 
         public EditorExecutionBridge(PsesInternalHost host) => _host = host;
 
@@ -485,8 +487,15 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 // Keep its listener wait shorter than ScriptDesk's five-second process-exit
                 // grace period; if a pipe read does not unwind promptly, the already-closed
                 // bridge remains disposed logically and its in-use resources stay alive.
-                try { await WaitBoundedAsync(_listenerTask, TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); }
-                catch (TimeoutException) { }
+                try
+                {
+                    await WaitBoundedAsync(_listenerTask, TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+                    CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_LISTENER_SETTLED");
+                }
+                catch (TimeoutException)
+                {
+                    CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_LISTENER_SETTLEMENT_TIMED_OUT");
+                }
                 catch (OperationCanceledException) { }
                 catch (IOException) { }
                 catch (ObjectDisposedException) { }
@@ -505,15 +514,65 @@ namespace Microsoft.PowerShell.EditorServices.Server
             bool listenerSettled = _listenerTask is null || _listenerTask.IsCompleted;
             if (executionsSettled && listenerSettled)
             {
-                _pipe?.Dispose();
-                _reader?.Dispose();
-                _writer?.Dispose();
-                _lifetime.Dispose();
-                _executionAdmission.Dispose();
-                _writeGate.Dispose();
+                CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_EXECUTIONS_AND_LISTENER_SETTLED");
+                DisposeOwnedResources();
             }
-            // If settlement exceeded the bound, the bridge remains closed and owned
-            // resources remain alive for any execution/listener still using them.
+            else
+            {
+                CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_SETTLEMENT_BOUND_EXCEEDED");
+                Task[] pending = executions
+                    .Concat(_listenerTask is null ? Array.Empty<Task>() : new[] { _listenerTask })
+                    .Where(task => !task.IsCompleted)
+                    .ToArray();
+                _ = DisposeOwnedResourcesAfterSettlementAsync(pending);
+            }
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_DISPOSE_RETURNING");
+        }
+
+        private async Task DisposeOwnedResourcesAfterSettlementAsync(Task[] pending)
+        {
+            try { await Task.WhenAll(pending).ConfigureAwait(false); }
+            catch { /* A faulted owned task is settled; its resources can now be released. */ }
+            DisposeOwnedResources();
+        }
+
+        private void DisposeOwnedResources()
+        {
+            if (Interlocked.Exchange(ref _ownedResourcesDisposed, 1) != 0)
+            {
+                CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_RESOURCES_ALREADY_DISPOSED");
+                return;
+            }
+
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_RESOURCE_DISPOSAL_ENTERED");
+            _pipe?.Dispose();
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_PIPE_DISPOSED");
+            _reader?.Dispose();
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_READER_DISPOSED");
+            try
+            {
+                _writer?.Dispose();
+            }
+            catch (ObjectDisposedException) when (_lifetime.IsCancellationRequested)
+            {
+                // The bridge deliberately closes its duplex pipe first to release the listener.
+                // AutoFlush keeps the writer buffer empty, so this is only wrapper cleanup against
+                // the already-closed underlying pipe.
+                CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_WRITER_CLOSED_PIPE_DISPOSE_OBSERVED");
+            }
+            catch (IOException) when (_lifetime.IsCancellationRequested)
+            {
+                // See the ObjectDisposedException case above; unexpected failures still propagate.
+                CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_WRITER_CLOSED_PIPE_DISPOSE_OBSERVED");
+            }
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_WRITER_DISPOSED");
+            _lifetime.Dispose();
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_LIFETIME_DISPOSED");
+            _executionAdmission.Dispose();
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_EXECUTION_ADMISSION_DISPOSED");
+            _writeGate.Dispose();
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_WRITE_GATE_DISPOSED");
+            CoreR8ShutdownTrace.Write("EDITOR_BRIDGE_RESOURCES_DISPOSED");
         }
 
         private sealed class BridgeRequest

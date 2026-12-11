@@ -35,6 +35,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     private long _psesIdleNotificationCount;
     private int _nextRequestId;
     private int _disposed;
+    private int _gracefulExitNotificationInFlight;
     private int _processId;
     private long? _processStartUtcTicks;
     private Guid _runtimeSessionIdentity;
@@ -51,6 +52,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     internal string PsesLifecycleVersion { get; private set; } = "unverified";
     public bool IsInitialized { get; private set; }
     internal int PendingRequestCount => _pending.Count;
+    internal bool GracefulExitNotificationInFlight => Volatile.Read(ref _gracefulExitNotificationInFlight) != 0;
 
     internal async Task RequestGracefulShutdownAsync(CancellationToken cancellationToken)
     {
@@ -80,7 +82,16 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
 
         // Match OmniSharp's ILanguageClient.SendExit(), which sends ExitParams.Instance,
         // so the server-side IExitHandler receives a bindable empty params object.
-        await SendNotificationAsync("exit", new { }, cancellationToken).ConfigureAwait(false);
+        Volatile.Write(ref _gracefulExitNotificationInFlight, 1);
+        try
+        {
+            await SendNotificationAsync("exit", new { }, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            Volatile.Write(ref _gracefulExitNotificationInFlight, 0);
+            throw;
+        }
         DeveloperDiagnostics.LogInfo("PSES", "LSP shutdown response was accepted and the exit notification was sent; transport remains open until owned-process cleanup.", Metadata());
     }
 

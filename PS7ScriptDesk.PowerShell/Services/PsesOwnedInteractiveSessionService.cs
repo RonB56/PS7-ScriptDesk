@@ -4028,6 +4028,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
     private void OnLanguageServiceFaulted(PsesLanguageServiceClient client, int generation, Exception exception)
     {
         bool publish;
+        bool expectedGracefulShutdownClosure;
         lock (_syncRoot)
         {
             if (!ReferenceEquals(_languageServiceClient, client) || generation != _generation)
@@ -4040,8 +4041,21 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IA
                 });
                 return;
             }
+            expectedGracefulShutdownClosure = _shutdownRequested && client.GracefulExitNotificationInFlight;
             publish = !_shutdownRequested && !_sessionFaulted;
-            _sessionFaulted = true;
+            if (!expectedGracefulShutdownClosure)
+                _sessionFaulted = true;
+        }
+
+        if (expectedGracefulShutdownClosure)
+        {
+            DeveloperDiagnostics.LogInfo("PSES", "Language-service transport closed during the generation-bound graceful LSP exit sequence; session fault protection remains active until teardown completes.", new Dictionary<string, object?>
+            {
+                ["sessionGeneration"] = generation,
+                ["processId"] = ProcessId,
+                ["gracefulExitNotificationInFlight"] = true
+            });
+            return;
         }
 
         DeveloperDiagnostics.LogException("PSES", exception, "PSES language-service transport fault invalidated the authoritative session generation.", new Dictionary<string, object?>

@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.PowerShell.EditorServices.Hosting;
+using Microsoft.PowerShell.EditorServices.Logging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Console;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Context;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging;
@@ -360,19 +361,23 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             return true;
         }
 
-        public Task StopAsync()
+        public async Task StopAsync()
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_STOP_ENTERED");
             TriggerShutdown();
-            return Shutdown;
+            await Shutdown.ConfigureAwait(false);
+            CoreR8ShutdownTrace.Write("PSES_HOST_STOP_COMPLETED");
         }
 
         public void TriggerShutdown()
         {
             if (Interlocked.Exchange(ref _shuttingDown, 1) == 0)
             {
+                CoreR8ShutdownTrace.Write("PSES_HOST_CANCELLATION_REQUESTED");
                 _cancellationContext.CancelCurrentTaskStack();
                 if (Volatile.Read(ref _blockingReadKeyActive) != 0)
                 {
+                    CoreR8ShutdownTrace.Write("PSES_HOST_READKEY_WAKEUP_REQUESTED");
                     RequestReadKeyWakeup();
                 }
             }
@@ -380,6 +385,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private void RequestReadKeyWakeup()
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_READKEY_WAKEUP_SENT");
             // Console.ReadKey is not cancellable. Its token callback normally asks
             // the client to send a synthetic key, but shutdown can race the gap
             // between printing a prompt and registering that callback. Request
@@ -523,6 +529,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             try
             {
                 activeCancellation.Cancel();
+                CoreR8ShutdownTrace.Write("PSES_HOST_ACTIVE_CONSOLE_CANCELLATION_ACCEPTED");
                 return true;
             }
             catch (ObjectDisposedException)
@@ -1148,13 +1155,18 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private string InvokeReadLine(CancellationToken cancellationToken)
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_READLINE_ENTERED");
+            using CancellationTokenRegistration traceCancellation = cancellationToken.Register(
+                () => CoreR8ShutdownTrace.Write("PSES_HOST_READLINE_CANCELLED"));
             try
             {
                 // TODO: If we can pass the cancellation token to ReadKey directly in PSReadLine, we
                 // can remove this logic.
                 _readKeyCancellationToken = cancellationToken;
                 cancellationToken.ThrowIfCancellationRequested();
-                return _readLineProvider.ReadLine.ReadLine(cancellationToken);
+                string result = _readLineProvider.ReadLine.ReadLine(cancellationToken);
+                CoreR8ShutdownTrace.Write("PSES_HOST_READLINE_RETURNED");
+                return result;
             }
             finally
             {
@@ -1165,6 +1177,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         // TODO: Should we actually be directly invoking input versus queueing it as a task like everything else?
         private void InvokeInput(string input, CancellationToken cancellationToken)
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_INVOKE_INPUT_ENTERED");
             SetBusy(true);
             CancellationTokenSource consoleCommandCancellation =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1201,6 +1214,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                         consoleCommandCancellation.Token);
                 }
 
+                CoreR8ShutdownTrace.Write("PSES_HOST_REPL_INPUT_EXECUTION_ENTERED");
                 InvokePSCommand(
                     new PSCommand().AddScript(input),
                     new PowerShellExecutionOptions
@@ -1211,9 +1225,21 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                         FromRepl = true,
                     },
                     consoleCommandCancellation.Token);
+                CoreR8ShutdownTrace.Write("PSES_HOST_REPL_INPUT_EXECUTION_COMPLETED");
+            }
+            catch (OperationCanceledException)
+            {
+                CoreR8ShutdownTrace.Write("PSES_HOST_REPL_INPUT_EXECUTION_CANCELED");
+                throw;
+            }
+            catch (Exception)
+            {
+                CoreR8ShutdownTrace.Write("PSES_HOST_REPL_INPUT_EXECUTION_FAILED");
+                throw;
             }
             finally
             {
+                CoreR8ShutdownTrace.Write("PSES_HOST_INVOKE_INPUT_SETTLING");
                 lock (_consoleCommandCancellationGate)
                 {
                     if (ReferenceEquals(_activeConsoleCommandCancellation, consoleCommandCancellation))
@@ -1401,6 +1427,12 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private void OnCancelKeyPress(object sender, ConsoleCancelEventArgs args)
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_CONSOLE_CANCEL_KEY_PRESS");
+            CancelCurrentTaskFromConsoleInterrupt();
+        }
+
+        private void CancelCurrentTaskFromConsoleInterrupt()
+        {
             // We need to cancel the current task.
             _cancellationContext.CancelCurrentTask();
 
@@ -1415,6 +1447,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private ConsoleKeyInfo ReadKey(bool intercept)
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_READKEY_ENTERED");
             // NOTE: This requests that the client (the Code extension) send a non-printing key back
             // to the terminal on stdin, emulating a user pressing a button. This allows
             // PSReadLine's thread waiting on Console.ReadKey to return. Normally we'd just cancel
@@ -1431,6 +1464,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             {
                 using CancellationTokenRegistration registration = _readKeyCancellationToken.Register(RequestReadKeyWakeup);
                 _lastKey = System.Console.ReadKey(intercept);
+                if (_lastKey.Value.Key == ConsoleKey.C &&
+                    (_lastKey.Value.Modifiers & ConsoleModifiers.Control) != 0)
+                {
+                    CoreR8ShutdownTrace.Write("PSES_HOST_CONTROL_C_KEY_RETURNED");
+                    CoreR8ShutdownTrace.Write("PSES_HOST_CONTROL_C_CANCELLATION_ROUTED");
+                    CancelCurrentTaskFromConsoleInterrupt();
+                }
+                CoreR8ShutdownTrace.Write("PSES_HOST_READKEY_RETURNED");
                 return _lastKey.Value;
             }
             finally

@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Microsoft.PowerShell.EditorServices.Hosting
@@ -38,7 +39,48 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
 
     internal interface IDebugListenerReadyTransportConfig
     {
-        Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated);
+        Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated, CancellationToken cancellationToken);
+    }
+
+    internal static class NamedPipeTransportConnection
+    {
+        public static async Task WaitForConnectionAsync(NamedPipeServerStream pipe, CancellationToken cancellationToken)
+        {
+#if !CoreCLR
+            using CancellationTokenRegistration registration = cancellationToken.Register(
+                static state => ((NamedPipeServerStream)state).Dispose(), pipe);
+#endif
+            try
+            {
+#if CoreCLR
+                await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+#else
+#pragma warning disable CA2016 // net462 has no cancellation-token overload; cancellation disposes the server pipe.
+                await pipe.WaitForConnectionAsync().ConfigureAwait(false);
+#pragma warning restore CA2016
+#endif
+            }
+            catch (Exception exception) when (cancellationToken.IsCancellationRequested)
+            {
+                await DisposePipeAsync(pipe).ConfigureAwait(false);
+                throw new OperationCanceledException("Named pipe connection was canceled.", exception, cancellationToken);
+            }
+            catch
+            {
+                await DisposePipeAsync(pipe).ConfigureAwait(false);
+                throw;
+            }
+        }
+
+#if CoreCLR
+        public static Task DisposePipeAsync(NamedPipeServerStream pipe) => pipe.DisposeAsync().AsTask();
+#else
+        public static Task DisposePipeAsync(NamedPipeServerStream pipe)
+        {
+            pipe.Dispose();
+            return Task.CompletedTask;
+        }
+#endif
     }
 
     /// <summary>
@@ -105,20 +147,28 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
 
         public IReadOnlyDictionary<string, object> SessionFileEntries { get; }
 
-        public Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync() => ConnectStreamsAsync(null);
+        public Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync() => ConnectStreamsAsync(null, CancellationToken.None);
 
-        Task<(Stream inStream, Stream outStream)> IDebugListenerReadyTransportConfig.ConnectStreamsAsync(Action onListenersCreated) =>
-            ConnectStreamsAsync(onListenersCreated);
+        Task<(Stream inStream, Stream outStream)> IDebugListenerReadyTransportConfig.ConnectStreamsAsync(Action onListenersCreated, CancellationToken cancellationToken) =>
+            ConnectStreamsAsync(onListenersCreated, cancellationToken);
 
-        private async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated)
+        private async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated, CancellationToken cancellationToken)
         {
             _logger.Log(PsesLogLevel.Trace, "Creating named pipe");
             NamedPipeServerStream namedPipe = NamedPipeUtils.CreateNamedPipe(_pipeName, PipeDirection.InOut);
-            onListenersCreated?.Invoke();
-            _logger.Log(PsesLogLevel.Trace, "Waiting for named pipe connection");
-            await namedPipe.WaitForConnectionAsync().ConfigureAwait(false);
-            _logger.Log(PsesLogLevel.Trace, "Named pipe connected");
-            return (namedPipe, namedPipe);
+            try
+            {
+                onListenersCreated?.Invoke();
+                _logger.Log(PsesLogLevel.Trace, "Waiting for named pipe connection");
+                await NamedPipeTransportConnection.WaitForConnectionAsync(namedPipe, cancellationToken).ConfigureAwait(false);
+                _logger.Log(PsesLogLevel.Trace, "Named pipe connected");
+                return (namedPipe, namedPipe);
+            }
+            catch
+            {
+                await NamedPipeTransportConnection.DisposePipeAsync(namedPipe).ConfigureAwait(false);
+                throw;
+            }
         }
     }
 
@@ -182,27 +232,35 @@ namespace Microsoft.PowerShell.EditorServices.Hosting
 
         public IReadOnlyDictionary<string, object> SessionFileEntries { get; }
 
-        public Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync() => ConnectStreamsAsync(null);
+        public Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync() => ConnectStreamsAsync(null, CancellationToken.None);
 
-        Task<(Stream inStream, Stream outStream)> IDebugListenerReadyTransportConfig.ConnectStreamsAsync(Action onListenersCreated) =>
-            ConnectStreamsAsync(onListenersCreated);
+        Task<(Stream inStream, Stream outStream)> IDebugListenerReadyTransportConfig.ConnectStreamsAsync(Action onListenersCreated, CancellationToken cancellationToken) =>
+            ConnectStreamsAsync(onListenersCreated, cancellationToken);
 
-        private async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated)
+        private async Task<(Stream inStream, Stream outStream)> ConnectStreamsAsync(Action onListenersCreated, CancellationToken cancellationToken)
         {
             _logger.Log(PsesLogLevel.Trace, "Starting in pipe connection");
             NamedPipeServerStream inPipe = NamedPipeUtils.CreateNamedPipe(_inPipeName, PipeDirection.InOut);
             _logger.Log(PsesLogLevel.Trace, "Starting out pipe connection");
             NamedPipeServerStream outPipe = NamedPipeUtils.CreateNamedPipe(_outPipeName, PipeDirection.Out);
-            onListenersCreated?.Invoke();
+            try
+            {
+                onListenersCreated?.Invoke();
+                Task inPipeConnected = NamedPipeTransportConnection.WaitForConnectionAsync(inPipe, cancellationToken);
+                Task outPipeConnected = NamedPipeTransportConnection.WaitForConnectionAsync(outPipe, cancellationToken);
 
-            Task inPipeConnected = inPipe.WaitForConnectionAsync();
-            Task outPipeConnected = outPipe.WaitForConnectionAsync();
+                _logger.Log(PsesLogLevel.Trace, "Waiting for pipe connections");
+                await Task.WhenAll(inPipeConnected, outPipeConnected).ConfigureAwait(false);
 
-            _logger.Log(PsesLogLevel.Trace, "Wating for pipe connections");
-            await Task.WhenAll(inPipeConnected, outPipeConnected).ConfigureAwait(false);
-
-            _logger.Log(PsesLogLevel.Trace, "Simplex named pipe transport connected");
-            return (inPipe, outPipe);
+                _logger.Log(PsesLogLevel.Trace, "Simplex named pipe transport connected");
+                return (inPipe, outPipe);
+            }
+            catch
+            {
+                await NamedPipeTransportConnection.DisposePipeAsync(inPipe).ConfigureAwait(false);
+                await NamedPipeTransportConnection.DisposePipeAsync(outPipe).ConfigureAwait(false);
+                throw;
+            }
         }
     }
 }
