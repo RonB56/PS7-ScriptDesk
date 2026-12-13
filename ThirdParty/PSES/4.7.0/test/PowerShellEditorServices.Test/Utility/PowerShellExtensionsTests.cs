@@ -1,8 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
+#nullable enable
 
+using System;
 using System.Management.Automation;
+using System.Management.Automation.Runspaces;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility;
+using PS = System.Management.Automation.PowerShell;
 using Xunit;
 
 namespace Microsoft.PowerShell.EditorServices.Test.Utility
@@ -10,154 +15,69 @@ namespace Microsoft.PowerShell.EditorServices.Test.Utility
     public class PowerShellExtensionsTests
     {
         [Theory]
-        [InlineData(ExecutionPolicy.AllSigned, ExecutionPolicy.Undefined)]
-        [InlineData(ExecutionPolicy.Undefined, ExecutionPolicy.RemoteSigned)]
-        public void TrySelectExecutionPolicyToSet_SkipsWhenGroupPolicyIsDefined(
-            ExecutionPolicy machinePolicy,
-            ExecutionPolicy userPolicy)
+        [InlineData("RemoteSigned", ExecutionPolicy.RemoteSigned)]
+        [InlineData("Undefined", ExecutionPolicy.Undefined)]
+        public void SetCorrectExecutionPolicy_RestoresInheritedProcessPolicy(
+            string inheritedPolicy,
+            ExecutionPolicy expectedPolicy)
         {
-            ExecutionPolicy[] policies =
-            [
-                machinePolicy,
-                userPolicy,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Unrestricted,
-                ExecutionPolicy.RemoteSigned
-            ];
+            string? previousBootstrapPolicy = Environment.GetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY");
+            string? previousPowerShellPolicy = Environment.GetEnvironmentVariable("PSExecutionPolicyPreference");
 
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policies, out ExecutionPolicy selected);
+            try
+            {
+                // Model the launcher-imposed policy and the value captured from
+                // the native host before trusted PSES bootstrap.
+                Environment.SetEnvironmentVariable("PSExecutionPolicyPreference", "Bypass");
+                Environment.SetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY", inheritedPolicy);
 
-            Assert.False(shouldSet);
-            Assert.Equal(ExecutionPolicy.Undefined, selected);
+                ExecutionPolicy? restoredPolicy = PowerShellExtensions.RestoreInheritedProcessExecutionPolicy(NullLogger.Instance);
+                Assert.Equal(expectedPolicy, restoredPolicy);
+
+                using Runspace runspace = RunspaceFactory.CreateRunspace();
+                runspace.Open();
+                using PS powerShell = PS.Create();
+                powerShell.Runspace = runspace;
+
+                System.Collections.ObjectModel.Collection<PSObject> policies = powerShell
+                    .AddCommand("Microsoft.PowerShell.Security\\Get-ExecutionPolicy")
+                    .AddParameter("List")
+                    .Invoke();
+
+                PSObject processPolicy = Assert.Single(policies, policy =>
+                    string.Equals(policy.Members["Scope"].Value?.ToString(), "Process", StringComparison.Ordinal));
+                Assert.Equal(expectedPolicy, (ExecutionPolicy)processPolicy.Members["ExecutionPolicy"].Value);
+                powerShell.VerifyInheritedProcessExecutionPolicy(expectedPolicy);
+                Assert.Null(Environment.GetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY"));
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY", previousBootstrapPolicy);
+                Environment.SetEnvironmentVariable("PSExecutionPolicyPreference", previousPowerShellPolicy);
+            }
         }
 
         [Fact]
-        public void TrySelectExecutionPolicyToSet_PreservesExplicitProcessPolicy()
+        public void SetCorrectExecutionPolicy_RejectsAnUnverifiableInheritedValue()
         {
-            ExecutionPolicy[] policies =
-            [
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Bypass,
-                ExecutionPolicy.RemoteSigned,
-                ExecutionPolicy.AllSigned
-            ];
+            string? previousBootstrapPolicy = Environment.GetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY");
+            string? previousPowerShellPolicy = Environment.GetEnvironmentVariable("PSExecutionPolicyPreference");
 
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policies, out ExecutionPolicy selected);
+            try
+            {
+                Environment.SetEnvironmentVariable("PSExecutionPolicyPreference", "Bypass");
+                Environment.SetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY", "NotAPowerShellPolicy");
 
-            Assert.False(shouldSet);
-            Assert.Equal(ExecutionPolicy.Undefined, selected);
-        }
+                InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
+                    PowerShellExtensions.RestoreInheritedProcessExecutionPolicy(NullLogger.Instance));
 
-        [Fact]
-        public void TrySelectExecutionPolicyToSet_InheritsCurrentUserBeforeLocalMachine()
-        {
-            ExecutionPolicy[] policies =
-            [
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.AllSigned,
-                ExecutionPolicy.RemoteSigned
-            ];
-
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policies, out ExecutionPolicy selected);
-
-            Assert.True(shouldSet);
-            Assert.Equal(ExecutionPolicy.AllSigned, selected);
-        }
-
-        [Fact]
-        public void TrySelectExecutionPolicyToSet_InheritsLocalMachineWhenCurrentUserIsUndefined()
-        {
-            ExecutionPolicy[] policies =
-            [
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.RemoteSigned
-            ];
-
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policies, out ExecutionPolicy selected);
-
-            Assert.True(shouldSet);
-            Assert.Equal(ExecutionPolicy.RemoteSigned, selected);
-        }
-
-        [Fact]
-        public void TrySelectExecutionPolicyToSet_UsesBypassWhenNoPolicyIsConfigured()
-        {
-            ExecutionPolicy[] policies =
-            [
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined
-            ];
-
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policies, out ExecutionPolicy selected);
-
-            Assert.True(shouldSet);
-            Assert.Equal(ExecutionPolicy.Bypass, selected);
-        }
-
-        [Fact]
-        public void TrySelectScriptDeskNativePolicy_RestoresInheritedProcessPolicy()
-        {
-            ExecutionPolicy[] policies =
-            [
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Bypass,
-                ExecutionPolicy.AllSigned,
-                ExecutionPolicy.RemoteSigned
-            ];
-
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(
-                policies, ExecutionPolicy.Restricted, out ExecutionPolicy selected);
-
-            Assert.True(shouldSet);
-            Assert.Equal(ExecutionPolicy.Restricted, selected);
-        }
-
-        [Fact]
-        public void TrySelectScriptDeskNativePolicy_UsesConfiguredUserScopeBeforeMachineScope()
-        {
-            ExecutionPolicy[] policies =
-            [
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Bypass,
-                ExecutionPolicy.AllSigned,
-                ExecutionPolicy.RemoteSigned
-            ];
-
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(
-                policies, null, out ExecutionPolicy selected);
-
-            Assert.True(shouldSet);
-            Assert.Equal(ExecutionPolicy.AllSigned, selected);
-        }
-
-        [Fact]
-        public void TrySelectScriptDeskNativePolicy_UsesWindowsDefaultWhenNoPolicyIsConfigured()
-        {
-            ExecutionPolicy[] policies =
-            [
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Bypass,
-                ExecutionPolicy.Undefined,
-                ExecutionPolicy.Undefined
-            ];
-
-            bool shouldSet = ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(
-                policies, null, out ExecutionPolicy selected);
-
-            Assert.True(shouldSet);
-            Assert.Equal(ExecutionPolicy.RemoteSigned, selected);
+                Assert.Contains("could not safely restore", error.Message, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY", previousBootstrapPolicy);
+                Environment.SetEnvironmentVariable("PSExecutionPolicyPreference", previousPowerShellPolicy);
+            }
         }
     }
 }

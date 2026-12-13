@@ -2270,6 +2270,8 @@ namespace PS7ScriptDesk.UI.ViewModels
                 var interactiveStateBeforeInput = interactiveBeforeInput.State;
                 TerminalInputOwnershipPolicy.TryGetOwnershipState(inputClass, data, interactiveStateBeforeInput, out var requestedInputState);
                 var runtimeBeforeInput = _runtimeSessionCoordinator?.Snapshot;
+                var profileStartupInputAvailable = _liveConsoleService is IPowerShellProfileSessionControl profileControl &&
+                    profileControl.IsProfileStartupInputAvailable;
                 var runtimeOwnerActive = TerminalInputOwnershipPolicy.HasActiveExecutionOwner(
                     IsExecutionRunning,
                     IsStopInProgress,
@@ -2289,6 +2291,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                     ["inputOperationOrder"] = inputOperationOrder,
                     ["runtimeState"] = runtimeBeforeInput?.State.ToString(),
                     ["runtimeInputWritable"] = runtimeBeforeInput?.InputWritable,
+                    ["profileStartupInputAvailable"] = profileStartupInputAvailable,
                     ["runtimeOwnerActive"] = runtimeOwnerActive,
                     ["executionRunning"] = IsExecutionRunning,
                     ["cancellationRequested"] = _structuredExecutionCancellation?.IsCancellationRequested,
@@ -2300,10 +2303,21 @@ namespace PS7ScriptDesk.UI.ViewModels
                     var session = runtimeBeforeInput;
                     if (session is null)
                         throw new InvalidOperationException("The runtime session snapshot was unavailable at input admission.");
-                    await _runtimeSessionCoordinator.WriteRawInputAsync(
-                        session.SessionId,
-                        session.Generation,
-                        data).ConfigureAwait(false);
+                    if (profileStartupInputAvailable)
+                    {
+                        // A native profile may be waiting on Read-Host before the PSES
+                        // editor bridge and runtime-ready snapshot can be published. Keep
+                        // those keystrokes on the same owned ConPTY generation; the
+                        // service admits them only while that profile startup is active.
+                        await _liveConsoleService.WriteRawInputAsync(data).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await _runtimeSessionCoordinator.WriteRawInputAsync(
+                            session.SessionId,
+                            session.Generation,
+                            data).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
@@ -5976,9 +5990,15 @@ namespace PS7ScriptDesk.UI.ViewModels
             }
         }
 
-        private async Task OnRestartConsoleAsync()
+        public Task RestartConsoleAfterProfileStartupRecoveryAsync()
+            => OnRestartConsoleAsync(waitForRecoveryGate: true);
+
+        private async Task OnRestartConsoleAsync(bool waitForRecoveryGate = false)
         {
-            if (!await _consoleRecoveryGate.WaitAsync(0).ConfigureAwait(false))
+            var recoveryGateAcquired = waitForRecoveryGate
+                ? await WaitForProfileRecoveryGateAsync().ConfigureAwait(false)
+                : await _consoleRecoveryGate.WaitAsync(0).ConfigureAwait(false);
+            if (!recoveryGateAcquired)
             {
                 CancelPendingTerminalFocusRestore("RecoveryGateBusy");
                 PostToUi(() => StatusText = "Wait for the current Interrupt or Reset Console operation to finish");
@@ -6058,6 +6078,12 @@ namespace PS7ScriptDesk.UI.ViewModels
                     RefreshCommandStates();
                 });
             }
+        }
+
+        private async Task<bool> WaitForProfileRecoveryGateAsync()
+        {
+            await _consoleRecoveryGate.WaitAsync().ConfigureAwait(false);
+            return true;
         }
 
         private async Task OnClearConsoleAsync()

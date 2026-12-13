@@ -123,6 +123,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     .WithHandler<PsesDefinitionHandler>()
                     .WithHandler<GetCommentHelpHandler>()
                     .WithHandler<EvaluateHandler>()
+                    .WithHandler<GetCurrentUserCurrentHostProfilePathHandler>()
                     .WithHandler<CancelConsoleCommandHandler>()
                     .WithHandler<GetCommandHandler>()
                     .WithHandler<GetModuleHandler>()

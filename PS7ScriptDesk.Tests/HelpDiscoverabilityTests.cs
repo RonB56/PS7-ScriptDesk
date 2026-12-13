@@ -36,6 +36,19 @@ public sealed class HelpDiscoverabilityTests
     }
 
     [Fact]
+    public void PowerShellProfileHelp_ExplainsNativePathsAutoloadPolicyAndRecovery()
+    {
+        var topic = Assert.Single(HelpTopicCatalog.Search("PowerShell Profiles"));
+
+        Assert.Equal("Console.PowerShellProfiles", topic.Key);
+        Assert.Contains("$PROFILE", topic.LimitationOrGotcha, StringComparison.Ordinal);
+        Assert.Contains(topic.Sections.SelectMany(section => section.Items), item => item.Contains("psEdit $PROFILE", StringComparison.Ordinal));
+        Assert.Contains(topic.Sections.SelectMany(section => section.Items), item => item.Contains(". $PROFILE", StringComparison.Ordinal));
+        Assert.Contains(topic.Sections.SelectMany(section => section.Items), item => item.Contains("Restart Console Without Profiles", StringComparison.Ordinal));
+        Assert.Empty(HelpTopicCatalog.ValidateKeys(topic.RelatedTopicKeys, topic.Key));
+    }
+
+    [Fact]
     public void ExistingRelatedTopicsAndContextKeys_RemainResolvable()
     {
         var topics = HelpTopicCatalog.GetAllTopics();

@@ -27,7 +27,11 @@ public sealed class PsesStructuredExecutionInterruptTests
         var runtimeSessionId = Guid.NewGuid();
         var output = new ConcurrentQueue<string>();
         using var service = new PsesOwnedInteractiveSessionService(
-            editorBridgeFeatureGate: new PsesEditorBridgeFeatureGate(true));
+            experimentalRunFileBridge: null,
+            experimentalRunSelectionBridge: null,
+            editorBridgeFeatureGate: new PsesEditorBridgeFeatureGate(true),
+            loadProfilesAtStartup: false,
+            externalProcessDataRootResolver: CreateTaskLocalPsesDataRoot);
         await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), Environment.CurrentDirectory)
             .WaitAsync(TimeSpan.FromSeconds(45));
         service.SetRuntimeSessionIdentity(runtimeSessionId, runtimeGeneration);
@@ -123,7 +127,12 @@ public sealed class PsesStructuredExecutionInterruptTests
             ?? throw new InvalidOperationException("Task-local direct prompt evidence directory must be explicitly configured.");
         Directory.CreateDirectory(evidenceDirectory);
         var output = new ConcurrentQueue<string>();
-        using var service = new PsesOwnedInteractiveSessionService();
+        using var service = new PsesOwnedInteractiveSessionService(
+            experimentalRunFileBridge: null,
+            experimentalRunSelectionBridge: null,
+            editorBridgeFeatureGate: null,
+            loadProfilesAtStartup: false,
+            externalProcessDataRootResolver: CreateTaskLocalPsesDataRoot);
         await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), Environment.CurrentDirectory)
             .WaitAsync(TimeSpan.FromSeconds(45));
         var processId = service.ProcessId!.Value;
@@ -702,6 +711,19 @@ public sealed class PsesStructuredExecutionInterruptTests
                 return new PowerShellRuntimeInfo("Live PowerShell", "Core", "7.x", new Version(7, 0), "x64", path, "StructuredInterrupt", true, false, true, true);
         }
         return null;
+    }
+
+    private static string CreateTaskLocalPsesDataRoot()
+    {
+        var taskRoot = Path.GetFullPath(TestRepositoryPaths.GetFilePath("docs", "LocalOnly_NotForGitHub", "Codex_Work"));
+        var configuredRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_TEST_APPLICATION_DATA_ROOT")
+            ?? throw new InvalidOperationException("Task-local PSES application-data root must be configured.");
+        var root = Path.GetFullPath(configuredRoot);
+        if (!root.StartsWith(taskRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("PSES application-data root must remain beneath Codex_Work.");
+        var sessionRoot = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sessionRoot);
+        return sessionRoot;
     }
 
     private sealed class InterruptFixture : IDisposable

@@ -57,6 +57,28 @@ public sealed class HelpContentPhase2Tests
     }
 
     [Fact]
+    public void PowerShellProfileHelpExplainsNativeScopesPathsEditingRecoveryAndPolicy()
+    {
+        var text = GetTopicText("Console.PowerShellProfiles");
+
+        Assert.Contains("AllUsersAllHosts", text, StringComparison.Ordinal);
+        Assert.Contains("AllUsersCurrentHost", text, StringComparison.Ordinal);
+        Assert.Contains("CurrentUserAllHosts", text, StringComparison.Ordinal);
+        Assert.Contains("CurrentUserCurrentHost", text, StringComparison.Ordinal);
+        Assert.Contains("PowerShell processes existing profiles in this order", text, StringComparison.Ordinal);
+        Assert.Contains("Documents folder redirection", text, StringComparison.Ordinal);
+        Assert.Contains("does not execute", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("copy", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("dot-sourcing", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Restart Console Without Profiles", text, StringComparison.Ordinal);
+        Assert.Contains("Controlled Folder Access", text, StringComparison.Ordinal);
+        Assert.Contains("execution policies", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_profiles", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("clone profile", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("validate profile", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void AdministratorMode_ExplainsWindowsDragDropRestrictionAndFileOpenAlternative()
     {
         var text = GetTopicText("App.AdministratorMode");

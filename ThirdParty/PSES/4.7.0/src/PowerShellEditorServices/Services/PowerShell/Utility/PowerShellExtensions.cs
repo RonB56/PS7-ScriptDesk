@@ -4,7 +4,6 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Linq;
 using System.Reflection;
 using System.Text;
 using Microsoft.Extensions.Logging;
@@ -135,96 +134,68 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility
             s_resumeIncomingData(pwsh);
         }
 
-        public static void SetCorrectExecutionPolicy(this PowerShell pwsh, ILogger logger)
+        public static ExecutionPolicy? RestoreInheritedProcessExecutionPolicy(ILogger logger)
         {
             string? nativeProcessPolicy = Environment.GetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY");
-            bool restoreScriptDeskNativePolicy = nativeProcessPolicy is not null;
-            if (restoreScriptDeskNativePolicy)
+            if (nativeProcessPolicy is null)
             {
-                Environment.SetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY", null);
+                // Without ScriptDesk's trusted Bypass bootstrap, leave policy
+                // resolution entirely to the selected PowerShell runtime.
+                return null;
             }
 
-            // We want to get the list hierarchy of execution policies
-            // Calling the cmdlet is the simplest way to do that
-            IReadOnlyList<PSObject> policies;
             try
             {
-                policies = pwsh
-                    .AddCommand(@"Microsoft.PowerShell.Security\Get-ExecutionPolicy")
-                    .AddParameter("List")
-                    .InvokeAndClear<PSObject>();
-            }
-            catch (Exception e)
-            {
-                // Some Windows PowerShell servicing builds throw a type-data conflict
-                // ("The member ... is already present" on ObjectSecurity) when
-                // autoloading Microsoft.PowerShell.Security into a runspace whose
-                // InitialSessionState already carries that module's type data.
-                // Configuring the execution policy is best-effort, so log and skip
-                // rather than letting it abort host startup (which manifests as a hang).
-                logger.LogError(e, "Failed to query the execution policy; skipping execution policy configuration.");
-                return;
-            }
-
-            // We need at least the CurrentUser and LocalMachine scopes to proceed.
-            if (policies is null || policies.Count < 2)
-            {
-                return;
-            }
-
-            // The policies come out in the following order:
-            // - MachinePolicy
-            // - UserPolicy
-            // - Process
-            // - CurrentUser
-            // - LocalMachine
-            // Get-ExecutionPolicy -List emits PSObjects with Scope and ExecutionPolicy note properties
-            // set to expected values, so we must sift through those.
-
-            ExecutionPolicy[] policiesByScope = policies
-                .Select(policy => (ExecutionPolicy)policy.Members["ExecutionPolicy"].Value)
-                .ToArray();
-
-            ExecutionPolicy? inheritedProcessPolicy = null;
-            if (restoreScriptDeskNativePolicy && !string.IsNullOrWhiteSpace(nativeProcessPolicy))
-            {
-                if (!Enum.TryParse(nativeProcessPolicy, ignoreCase: true, out ExecutionPolicy parsedPolicy) ||
-                    parsedPolicy == ExecutionPolicy.Undefined)
+                Environment.SetEnvironmentVariable("PS7SD_PSES_NATIVE_PROCESS_POLICY", null);
+                ExecutionPolicy expectedProcessPolicy = ExecutionPolicy.Undefined;
+                if (!string.IsNullOrWhiteSpace(nativeProcessPolicy) &&
+                    !Enum.TryParse(nativeProcessPolicy, ignoreCase: true, out expectedProcessPolicy))
                 {
                     throw new InvalidOperationException("The inherited PowerShell Process execution policy could not be restored.");
                 }
-                inheritedProcessPolicy = parsedPolicy;
-            }
 
-            bool shouldSetPolicy = restoreScriptDeskNativePolicy
-                ? ExecutionPolicyScopeSelector.TrySelectScriptDeskNativePolicy(policiesByScope, inheritedProcessPolicy, out ExecutionPolicy policyToSet)
-                : ExecutionPolicyScopeSelector.TrySelectPolicyToSet(policiesByScope, out policyToSet);
-            if (!shouldSetPolicy)
+                // The launcher uses Bypass only for the trusted PSES bootstrap.
+                // Restore the native Process preference before PSES opens its
+                // runspace so the engine resolves policy from this value.
+                Environment.SetEnvironmentVariable(
+                    "PSExecutionPolicyPreference",
+                    expectedProcessPolicy == ExecutionPolicy.Undefined ? null : expectedProcessPolicy.ToString());
+                logger.LogTrace("Restored the inherited native Process execution policy to {Policy} before runspace startup", expectedProcessPolicy);
+                return expectedProcessPolicy;
+            }
+            catch (Exception e)
             {
-                logger.LogTrace("A higher-priority execution policy is already defined. Skipping execution policy set");
-                return;
+                logger.LogError(e, "Failed to restore the inherited native Process execution policy; profile loading must not continue.");
+                throw new InvalidOperationException("PSES could not safely restore the native Process execution policy.", e);
             }
+        }
 
-            // If there's nothing to do, save ourselves a PowerShell invocation
-            if (policyToSet == ExecutionPolicy.Bypass)
-            {
-                logger.LogTrace("Execution policy already set to Bypass. Skipping execution policy set");
-                return;
-            }
-
-            // Finally set the inherited execution policy
-            logger.LogTrace("Setting execution policy to {Policy}", policyToSet);
+        public static void VerifyInheritedProcessExecutionPolicy(this PowerShell pwsh, ExecutionPolicy expectedProcessPolicy)
+        {
             try
             {
-                pwsh.AddCommand(@"Microsoft.PowerShell.Security\Set-ExecutionPolicy")
-                    .AddParameter("Scope", ExecutionPolicyScope.Process)
-                    .AddParameter("ExecutionPolicy", policyToSet)
-                    .AddParameter("Force")
-                    .InvokeAndClear();
+                pwsh.Streams.Error.Clear();
+                IReadOnlyList<PSObject> policies = pwsh
+                    .AddCommand(@"Microsoft.PowerShell.Security\Get-ExecutionPolicy")
+                    .AddParameter("List")
+                    .InvokeAndClear<PSObject>();
+                if (pwsh.HadErrors || policies is null || policies.Count != 5)
+                {
+                    throw new InvalidOperationException("The restored native execution-policy scopes could not be verified.");
+                }
+
+                object? processPolicy = policies[2].Members["ExecutionPolicy"].Value;
+                ExecutionPolicy observedProcessPolicy = processPolicy is null
+                    ? ExecutionPolicy.Undefined
+                    : (ExecutionPolicy)processPolicy;
+                if (observedProcessPolicy != expectedProcessPolicy)
+                {
+                    throw new InvalidOperationException("The inherited Process execution policy did not match its native value after runspace startup.");
+                }
             }
-            catch (CmdletInvocationException e)
+            catch (Exception e)
             {
-                logger.LogError(e, "Error occurred calling 'Set-ExecutionPolicy -Scope Process -ExecutionPolicy {Policy} -Force'", policyToSet);
+                throw new InvalidOperationException("PSES could not verify the native Process execution policy before profile loading.", e);
             }
         }
 

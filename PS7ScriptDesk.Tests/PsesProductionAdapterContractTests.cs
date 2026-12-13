@@ -17,7 +17,7 @@ public sealed class PsesProductionAdapterContractTests
     }
 
     [Fact]
-    public void PsesOwnedArgumentsUsePinnedVsCodeHostIdentity()
+    public void PsesOwnedArgumentsPreservePsesHostNameAndUseScriptDeskProfileIdentity()
     {
         var arguments = PsesOwnedInteractiveSessionService.BuildArguments(
             "C:\\PSES\\modules",
@@ -27,7 +27,8 @@ public sealed class PsesProductionAdapterContractTests
             "2025.4.0");
 
         Assert.Contains("Visual Studio Code Host", arguments);
-        Assert.Contains("Microsoft.VSCode", arguments);
+        Assert.Contains("Microsoft.PS7ScriptDesk", arguments);
+        Assert.DoesNotContain("Microsoft.VSCode", arguments);
         Assert.Contains("-EnableConsoleRepl", arguments);
     }
 }

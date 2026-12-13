@@ -74,6 +74,27 @@ public sealed class TerminalLifecycleViewModelTests
     }
 
     [Fact]
+    public async Task ProfileStartupKeystrokesUseTheOwnedConsoleBeforeRuntimeReady()
+    {
+        var console = new RecordingLiveConsoleService
+        {
+            IsSessionRunning = true,
+            IsProfileStartupInputAvailable = true,
+        };
+        var runtime = CreateRuntime();
+        var runtimeCoordinator = new StartupRuntimeSessionCoordinator(new PowerShellRuntimeSessionSnapshot(
+            Guid.NewGuid(), 1, 4322, PowerShellRuntimeSessionState.Starting, true, false, false, runtime, null));
+
+        var viewModel = await CreateViewModelAsync(console, runtime, runtimeSessionCoordinator: runtimeCoordinator);
+        await viewModel.WriteRawInputAsync("profile-answer\r");
+
+        Assert.Equal(new[] { "profile-answer\r" }, console.RawInputs);
+        Assert.Equal(PowerShellRuntimeSessionState.Starting, runtimeCoordinator.Snapshot.State);
+        Assert.Equal(0, runtimeCoordinator.CoordinatorWriteCount);
+        viewModel.Dispose();
+    }
+
+    [Fact]
     public async Task ProductionViewModelDispatchHoldsRuntimeLeaseUntilBackendCompletesAndRestartWaits()
     {
         var console = new RecordingLiveConsoleService();
@@ -1680,13 +1701,40 @@ public sealed class TerminalLifecycleViewModelTests
                 ResultStatus == EditorExecutionStatus.Unknown ? "simulated unknown readiness" : null, now, now, BackendId);
         }
     }
+
+    private sealed class StartupRuntimeSessionCoordinator(PowerShellRuntimeSessionSnapshot snapshot)
+        : IPowerShellRuntimeSessionCoordinator
+    {
+        public PowerShellRuntimeSessionSnapshot Snapshot { get; } = snapshot;
+        public int CoordinatorWriteCount { get; private set; }
+        public event Action<PowerShellRuntimeSessionSnapshot>? StateChanged { add { } remove { } }
+        public Task<PowerShellRuntimeSessionSnapshot> AcquireAsync(PowerShellRuntimeInfo runtime, Action<ExecutionOutputRecord> onOutput,
+            string? startupWorkingDirectory = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<PowerShellRuntimeSessionSnapshot> RestartAsync(PowerShellRuntimeInfo runtime, Action<ExecutionOutputRecord> onOutput,
+            string? startupWorkingDirectory = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task WriteRawInputAsync(Guid sessionId, long generation, string data, CancellationToken cancellationToken = default)
+        {
+            CoordinatorWriteCount++;
+            return Task.FromException(new InvalidOperationException("Runtime is still starting."));
+        }
+        public bool IsCurrent(Guid sessionId, long generation) => false;
+        public bool TryAdmitStructuredPromptReadiness(Guid requestId, Guid sessionId, long runtimeGeneration,
+            int terminalGeneration, int processId, bool executionCompleted) => false;
+        public Task<IPowerShellRuntimeExecutionLease> AcquireExecutionAsync(Guid sessionId, long generation, bool debugger,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 }
 
-internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStructuredPromptReadinessSource
+internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStructuredPromptReadinessSource, IPowerShellProfileSessionControl
 {
     public int? ProcessId { get; private set; }
     public int CurrentSessionGeneration { get; private set; }
     public bool IsSessionRunning { get; set; }
+    public bool IsSessionStartupInProgress { get; set; }
+    public bool IsProfileStartupInputAvailable { get; set; }
+    public bool LoadProfilesAtStartup { get; set; }
     public bool? InputWritableOverride { get; set; }
     public bool IsInputWritable => InputWritableOverride ?? IsSessionRunning;
     public bool IsCommandInProgress { get; set; }
@@ -1727,6 +1775,8 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
     public event Action<int, string>? PromptReadyObserved;
     public event Action<int, string>? RawOutputReceived;
     public event Action<StructuredPromptReadyObservation>? StructuredPromptReadyObserved;
+    public event Func<int, string, bool, Task<bool>>? EditorOpenRequested { add { } remove { } }
+    public event Action<int, string>? ProfileStartupStatusChanged { add { } remove { } }
 
     public void AttachHost(IntPtr hostHandle, int width, int height) { }
     public void ResizeHost(int width, int height) { }
@@ -1761,6 +1811,7 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
         TerminalSessionStarted?.Invoke(CurrentSessionGeneration);
         SessionStartCallback?.Invoke(this, CurrentSessionGeneration);
         StartObserved.TrySetResult(true);
+        IsSessionStartupInProgress = false;
         return Task.CompletedTask;
     }
 
@@ -1821,6 +1872,10 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
     }
 
     public Task SendInterruptAsync() => Task.CompletedTask;
+
+    public bool CancelStartupAndSuppressProfilesForNextSession() => false;
+    public Task<string> GetCurrentUserCurrentHostProfilePathAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult(string.Empty);
 
     public async Task<LiveConsoleInterruptResult> InterruptOrRestartAsync(
         Action<ExecutionOutputRecord>? onOutput = null,

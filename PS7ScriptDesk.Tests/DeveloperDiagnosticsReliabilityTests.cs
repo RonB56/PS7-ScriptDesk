@@ -2,6 +2,7 @@ using System.Reflection;
 using System.IO.Compression;
 using PS7ScriptDesk.Application.Diagnostics;
 using PS7ScriptDesk.Domain.Models;
+using PS7ScriptDesk.Shell.Features.PowerShellProfiles;
 using Xunit;
 
 namespace PS7ScriptDesk.Tests;
@@ -16,6 +17,69 @@ public sealed class DeveloperDiagnosticsReliabilityTests
             "Category file",
             path => path.EndsWith("ui-events.ndjson", StringComparison.OrdinalIgnoreCase),
             () => DeveloperDiagnostics.LogInfo("UI", "Injected category artifact failure."));
+    }
+
+    [Fact]
+    public void ProfileOperationFailureCapturesPathHResultAndExceptionChain()
+    {
+        Exception exception;
+        try
+        {
+            UnauthorizedAccessException innerException;
+            try
+            {
+                throw new UnauthorizedAccessException("Access denied.");
+            }
+            catch (Exception ex)
+            {
+                innerException = (UnauthorizedAccessException)ex;
+            }
+
+            try
+            {
+                throw new IOException("Profile destination is unavailable.", innerException);
+            }
+            catch (Exception ex)
+            {
+                exception = ex;
+            }
+
+            var properties = NativeProfileErrorPresentation.CreateDiagnosticProperties(
+                "create the PowerShell profile",
+                @"C:\Profiles\Microsoft.PS7ScriptDesk_profile.ps1",
+                exception);
+            var createEvent = typeof(DeveloperDiagnostics).GetMethod("CreateEvent", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var diagnosticEvent = createEvent.Invoke(null,
+            [
+                "Error",
+                "PowerShellProfiles",
+                "EditProfileAsync",
+                "NativeProfileOperationFailed",
+                "OperationFailure",
+                "ScriptDesk could not create the PowerShell profile.",
+                exception,
+                properties,
+                null
+            ])!;
+            var eventType = diagnosticEvent.GetType();
+            var eventProperties = (IReadOnlyDictionary<string, object?>)eventType.GetProperty("AdditionalProperties")!.GetValue(diagnosticEvent)!;
+
+            Assert.Equal("System.IO.IOException", eventType.GetProperty("ExceptionType")!.GetValue(diagnosticEvent));
+            Assert.Contains("Profile destination is unavailable.", (string)eventType.GetProperty("ExceptionMessage")!.GetValue(diagnosticEvent)!, StringComparison.Ordinal);
+            Assert.False(string.IsNullOrWhiteSpace((string?)eventType.GetProperty("ExceptionStackTrace")!.GetValue(diagnosticEvent)));
+            Assert.Equal(@"C:\Profiles\Microsoft.PS7ScriptDesk_profile.ps1", eventProperties["profilePath"]);
+            Assert.Equal($"0x{exception.HResult:X8}", eventProperties["hResult"]);
+            var exceptionDetails = (IReadOnlyDictionary<string, object?>)eventType.GetProperty("ExceptionDetails")!.GetValue(diagnosticEvent)!;
+            Assert.Equal($"0x{exception.HResult:X8}", exceptionDetails["hResult"]);
+            var inner = (IReadOnlyDictionary<string, object?>)exceptionDetails["innerException"]!;
+            Assert.Equal("System.UnauthorizedAccessException", inner["type"]);
+            Assert.Contains("Access denied.", (string)inner["message"]!, StringComparison.Ordinal);
+            Assert.False(string.IsNullOrWhiteSpace((string?)inner["stackTrace"]));
+        }
+        catch (TargetInvocationException ex)
+        {
+            throw ex.InnerException ?? ex;
+        }
     }
 
     [Fact]

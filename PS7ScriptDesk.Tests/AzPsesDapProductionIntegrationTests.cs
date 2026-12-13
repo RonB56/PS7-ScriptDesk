@@ -193,7 +193,13 @@ public sealed class AzPsesDapProductionIntegrationTests
         var traceId = Guid.NewGuid();
         var priorTraceId = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_R8_SHUTDOWN_TRACE_ID");
         var output = new ConcurrentQueue<string>();
-        using var service = new PsesOwnedInteractiveSessionService();
+        var taskLocalPsesDataRoot = Path.Combine(directory.FullName, "application-data");
+        using var service = new PsesOwnedInteractiveSessionService(
+            experimentalRunFileBridge: null,
+            experimentalRunSelectionBridge: null,
+            editorBridgeFeatureGate: null,
+            loadProfilesAtStartup: false,
+            externalProcessDataRootResolver: () => taskLocalPsesDataRoot);
         int? processId = null;
         bool? shutdownResult = null;
         bool outerProcessExited = false;
@@ -244,9 +250,13 @@ public sealed class AzPsesDapProductionIntegrationTests
             Assert.False(service.IsSessionRunning);
             Assert.Contains(shutdownLines, line => line.Contains("Authoritative LSP shutdown initiated for the current owned session.", StringComparison.Ordinal));
             Assert.DoesNotContain(shutdownLines, line => line.Contains("EXIT_COMMAND_WRITE_", StringComparison.Ordinal));
-            Assert.Contains(shutdownLines, line => line.Contains("Admitting the generation-bound synthetic keypress required to release PSES ReadKey during graceful shutdown.", StringComparison.Ordinal));
+            Assert.DoesNotContain(shutdownLines, line => line.Contains("Admitting the generation-bound synthetic keypress required to release PSES ReadKey during graceful shutdown.", StringComparison.Ordinal));
             Assert.Contains(shutdownLines, line => line.Contains("Authoritative LSP shutdown and exit messages were flushed.", StringComparison.Ordinal));
             Assert.Contains(traceLines, line => line.Contains("|OMNISHARP_EXIT_SIGNAL_OBSERVED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|PSES_HOST_CANCELLATION_REQUESTED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|PSES_HOST_READKEY_WAKEUP_REQUESTED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|PSES_HOST_READKEY_RETURNED", StringComparison.Ordinal));
+            Assert.Contains(traceLines, line => line.Contains("|PSES_HOST_READLINE_RETURNED", StringComparison.Ordinal));
             Assert.Contains(traceLines, line => line.Contains("|PSES_HOST_STOP_COMPLETED", StringComparison.Ordinal));
             Assert.Contains(traceLines, line => line.Contains("|LANGUAGE_SERVER_WAIT_FOR_EXIT_COMPLETED", StringComparison.Ordinal));
             Assert.Contains(traceLines, line => line.Contains("|EDITOR_BRIDGE_RESOURCES_DISPOSED", StringComparison.Ordinal));
@@ -446,6 +456,7 @@ public sealed class AzPsesDapProductionIntegrationTests
         var editorRouteResults = new ConcurrentQueue<object>();
         EditorExecutionCoordinator? editorCoordinator = null;
         var processId = 0;
+        string? processStartTimeUtc = null;
         var sessionGeneration = 0;
         var debugServicePipePublished = false;
         var firstDebuggerSessionId = Guid.Empty;
@@ -465,6 +476,15 @@ public sealed class AzPsesDapProductionIntegrationTests
         var postCtrlCExecutionVerified = false;
         var coordinatedConsoleCommandCancelled = false;
         var coordinatedConsoleFollowupVerified = false;
+        var coordinatedStartSentinelObserved = false;
+        var coordinatedStartOutputObserved = false;
+        var coordinatedFollowupExecutionObserved = false;
+        var coordinatedFollowupOutputObserved = false;
+        var structuredStartSentinelObserved = false;
+        var structuredStartOutputObserved = false;
+        string? coordinatedStartSentinel = null;
+        string? coordinatedFollowupSentinel = null;
+        string? structuredStartSentinel = null;
         var structuredEditorExecutionCancelled = false;
         var structuredEditorFollowupVerified = false;
         var firstSessionCompletionObserved = false;
@@ -480,9 +500,38 @@ public sealed class AzPsesDapProductionIntegrationTests
         var promptObservationsBeforeCompletion = 0;
 
         var diagnosticsSessionDirectory = EnableProductionDeveloperDiagnostics();
-        using var service = new PsesOwnedInteractiveSessionService();
+        var loadProfilesAtStartup = bool.TryParse(
+            Environment.GetEnvironmentVariable("PS7SCRIPTDESK_TEST_LOAD_PROFILES"), out var profilesEnabled) && profilesEnabled;
+        var taskLocalDataRoot = CreateTaskLocalPsesDataRoot();
+        var taskLocalHistoryPath = ResolveTaskLocalHistoryPath();
+        var userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+        var profilePath = string.IsNullOrWhiteSpace(userProfile)
+            ? null
+            : Path.Combine(userProfile, "Documents", "PowerShell", "Microsoft.PS7ScriptDesk_profile.ps1");
+        var profileLoadState = loadProfilesAtStartup ? "1|True" : "|False";
+        using var service = new PsesOwnedInteractiveSessionService(
+            experimentalRunFileBridge: null,
+            experimentalRunSelectionBridge: null,
+            editorBridgeFeatureGate: null,
+            loadProfilesAtStartup,
+            externalProcessDataRootResolver: () => taskLocalDataRoot);
         try
         {
+            if (loadProfilesAtStartup)
+            {
+                if (profilePath is null || !Path.IsPathFullyQualified(profilePath))
+                    throw new InvalidOperationException("Profile-enabled R8 coverage requires a task-local USERPROFILE.");
+                Directory.CreateDirectory(Path.GetDirectoryName(profilePath)!);
+                if (File.Exists(profilePath))
+                    throw new InvalidOperationException("The task-local current-host profile fixture already exists; refusing to overwrite it.");
+                await File.WriteAllTextAsync(profilePath,
+                    "$global:IFAA_R8_ProfileLoadCount = 1\n" +
+                    "function global:Get-IFAA_R8ProfileValue {\n" +
+                    "    $profileValue = 'ProfileEnabled'\n" +
+                    "    return $profileValue\n" +
+                    "}\n");
+            }
+
             // The production coordinator assigns this identity before starting its
             // authoritative console service. This fixture starts the service directly,
             // so supply the same runtime identity contract explicitly.
@@ -505,7 +554,9 @@ public sealed class AzPsesDapProductionIntegrationTests
                 ExecutionBackendAvailability.Available,
                 new PowerShellExecutionRequestClassifier());
             processId = service.ProcessId!.Value;
+            processStartTimeUtc = Process.GetProcessById(processId).StartTime.ToUniversalTime().ToString("O");
             sessionGeneration = service.SessionGeneration;
+            await VerifyProfileAutoloadAsync("startup");
             debugServicePipePublished = !string.IsNullOrWhiteSpace(service.DebugServicePipeName);
             var escapedFixturePath = directory.FullName.Replace("'", "''", StringComparison.Ordinal);
             await service.WriteRawInputAsync(
@@ -559,6 +610,7 @@ public sealed class AzPsesDapProductionIntegrationTests
             try
             {
                 var coordinatedMarker = "AZ_COORDINATED_INTERRUPT_STARTED_" + Guid.NewGuid().ToString("N");
+                coordinatedStartSentinel = Path.Combine(directory.FullName, "coordinated-console-started.txt");
                 var coordinatedRequestId = Guid.NewGuid();
                 var coordinatedCompletion = new TaskCompletionSource<LiveConsoleCommandCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
                 void OnCoordinatedCompleted(LiveConsoleCommandCompletion value)
@@ -568,13 +620,21 @@ public sealed class AzPsesDapProductionIntegrationTests
                 service.InteractiveCommandCompleted += OnCoordinatedCompleted;
                 try
                 {
+                    var coordinatedCommand = $"Write-Output '{coordinatedMarker}'; [IO.File]::WriteAllText('{coordinatedStartSentinel.Replace("'", "''", StringComparison.Ordinal)}', 'started'); Start-Sleep -Seconds 30";
                     var coordinatedSubmission = await service.ExecuteConsoleCommandAsync(
-                        $"Write-Output '{coordinatedMarker}'; Start-Sleep -Seconds 30",
+                        coordinatedCommand,
                         record => output.Enqueue(record.Text), coordinatedRequestId).WaitAsync(TimeSpan.FromSeconds(10));
                     Check(coordinatedSubmission.Outcome == LiveConsoleCommandOutcome.Submitted,
                         "coordinated console command admission returns Submitted before prompt completion");
-                    await WaitForAsync(() => TerminalContainsMarkerLine(output, coordinatedMarker) && service.IsCommandInProgress,
+                    await WaitForAsync(() => File.Exists(coordinatedStartSentinel) && service.IsCommandInProgress &&
+                        TerminalContainsMarkerLine(output, coordinatedMarker) &&
+                        TaskLocalHistoryContains(taskLocalHistoryPath, coordinatedCommand),
                         TimeSpan.FromSeconds(15));
+                    coordinatedStartSentinelObserved = File.Exists(coordinatedStartSentinel);
+                    coordinatedStartOutputObserved = TerminalContainsMarkerLine(output, coordinatedMarker);
+                    Check(coordinatedStartSentinelObserved && coordinatedStartOutputObserved &&
+                        TaskLocalHistoryContains(taskLocalHistoryPath, coordinatedCommand),
+                        "coordinated start command text is intact, its file and output markers are observed, and it is still running before interruption");
                     var coordinatedInterruptResult = await service.StopConsoleAsync(record => output.Enqueue(record.Text))
                         .WaitAsync(TimeSpan.FromSeconds(20));
                     var coordinatedCommandResult = await coordinatedCompletion.Task.WaitAsync(TimeSpan.FromSeconds(20));
@@ -589,6 +649,8 @@ public sealed class AzPsesDapProductionIntegrationTests
                 }
 
                 var coordinatedFollowupMarker = "AZ_AFTER_COORDINATED_INTERRUPT_" + Guid.NewGuid().ToString("N");
+                coordinatedFollowupSentinel = Path.Combine(directory.FullName, "coordinated-console-followup-executed.txt");
+                var coordinatedFollowupCommand = $"Write-Output '{coordinatedFollowupMarker}'; [IO.File]::WriteAllText('{coordinatedFollowupSentinel.Replace("'", "''", StringComparison.Ordinal)}', 'executed')";
                 var coordinatedFollowupId = Guid.NewGuid();
                 var coordinatedFollowupCompletion = new TaskCompletionSource<LiveConsoleCommandCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
                 void OnCoordinatedFollowupCompleted(LiveConsoleCommandCompletion value)
@@ -599,14 +661,29 @@ public sealed class AzPsesDapProductionIntegrationTests
                 try
                 {
                     var coordinatedFollowup = await service.ExecuteConsoleCommandAsync(
-                        $"Write-Output '{coordinatedFollowupMarker}'", record => output.Enqueue(record.Text), coordinatedFollowupId)
+                        coordinatedFollowupCommand,
+                        record => output.Enqueue(record.Text), coordinatedFollowupId)
                         .WaitAsync(TimeSpan.FromSeconds(20));
                     Check(coordinatedFollowup.Outcome == LiveConsoleCommandOutcome.Submitted,
                         "coordinated console follow-up admission returns Submitted");
                     var completion = await coordinatedFollowupCompletion.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                    coordinatedFollowupExecutionObserved = await TryWaitForAsync(
+                        () => File.Exists(coordinatedFollowupSentinel), TimeSpan.FromSeconds(15));
+                    coordinatedFollowupOutputObserved = await TryWaitForAsync(
+                        () => TerminalContainsMarkerLine(output, coordinatedFollowupMarker), TimeSpan.FromSeconds(15));
+                    var coordinatedFollowupCommandTextObserved = await TryWaitForAsync(
+                        () => TaskLocalHistoryContains(taskLocalHistoryPath, coordinatedFollowupCommand), TimeSpan.FromSeconds(15));
+                    var corruptedCoordinatedCommandObserved = TaskLocalHistoryContains(
+                        taskLocalHistoryPath, "p" + coordinatedFollowupCommand);
+                    var syntheticCommandNotFoundObserved = output.Any(text =>
+                        text.Contains("pWrite-Output", StringComparison.OrdinalIgnoreCase) &&
+                        text.Contains("CommandNotFoundException", StringComparison.OrdinalIgnoreCase));
                     coordinatedConsoleFollowupVerified = completion.Outcome == LiveConsoleCommandOutcome.PromptObserved &&
-                        await TryWaitForAsync(() => TerminalContainsMarkerLine(output, coordinatedFollowupMarker), TimeSpan.FromSeconds(15));
-                    Check(coordinatedConsoleFollowupVerified, "a coordinated console command succeeds after coordinated interruption");
+                        coordinatedFollowupExecutionObserved && coordinatedFollowupOutputObserved &&
+                        coordinatedFollowupCommandTextObserved && !corruptedCoordinatedCommandObserved &&
+                        !syntheticCommandNotFoundObserved;
+                    Check(coordinatedConsoleFollowupVerified,
+                        $"coordinated follow-up completion={completion.Outcome}, scriptExecuted={coordinatedFollowupExecutionObserved}, outputObserved={coordinatedFollowupOutputObserved}, commandTextIntact={coordinatedFollowupCommandTextObserved}, syntheticCharacterObserved={corruptedCoordinatedCommandObserved}, syntheticCommandNotFound={syntheticCommandNotFoundObserved}");
                 }
                 finally
                 {
@@ -616,13 +693,14 @@ public sealed class AzPsesDapProductionIntegrationTests
             }
             catch (Exception ex)
             {
-                Check(false, $"coordinated console interruption scenario completed: {ex.GetType().Name}: {ex.Message}");
+                Check(false, $"coordinated console interruption scenario completed: {ex.GetType().Name}: {ex.Message}; stack={ex.StackTrace}");
             }
 
             try
             {
             var structuredRequestId = Guid.NewGuid();
             var structuredStartMarker = "AZ_STRUCTURED_INTERRUPT_STARTED_" + Guid.NewGuid().ToString("N");
+            structuredStartSentinel = Path.Combine(directory.FullName, "structured-interrupt-started.txt");
             var structuredSentinel = Path.Combine(directory.FullName, "structured-interrupt-continued.txt");
             var structuredPromptReady = new TaskCompletionSource<StructuredPromptReadyObservation>(TaskCreationOptions.RunContinuationsAsynchronously);
             void OnStructuredPromptReady(StructuredPromptReadyObservation observation)
@@ -634,11 +712,14 @@ public sealed class AzPsesDapProductionIntegrationTests
             try
             {
                 using var structuredCancellation = new CancellationTokenSource();
-                var structuredScript = $"Write-Output '{structuredStartMarker}'; Start-Sleep -Seconds 30; [IO.File]::WriteAllText('{structuredSentinel.Replace("'", "''", StringComparison.Ordinal)}', 'continued')";
+                var structuredScript = $"[IO.File]::WriteAllText('{structuredStartSentinel.Replace("'", "''", StringComparison.Ordinal)}', 'started'); Write-Output '{structuredStartMarker}'; Start-Sleep -Seconds 30; [IO.File]::WriteAllText('{structuredSentinel.Replace("'", "''", StringComparison.Ordinal)}', 'continued')";
                 var structuredExecution = service.ExecuteStructuredScriptAsync(
                     structuredRequestId, service.SessionGeneration, "R7 structured interrupt fixture", structuredScript,
                     executeInCurrentScope: false, record => output.Enqueue(record.Text), structuredCancellation.Token);
-                await WaitForAsync(() => output.Any(text => text.Contains(structuredStartMarker, StringComparison.Ordinal)), TimeSpan.FromSeconds(15));
+                await WaitForAsync(() => File.Exists(structuredStartSentinel), TimeSpan.FromSeconds(15));
+                structuredStartSentinelObserved = File.Exists(structuredStartSentinel);
+                structuredStartOutputObserved = output.Any(text => text.Contains(structuredStartMarker, StringComparison.Ordinal));
+                Check(structuredStartOutputObserved, "structured editor cancellation start output is visible");
                 var structuredOwnership = service.GetDebuggerOwnershipSnapshot();
                 var structuredInterruptSent = await service.InterruptStructuredExecutionAsync(
                     structuredRequestId,
@@ -674,7 +755,7 @@ public sealed class AzPsesDapProductionIntegrationTests
             }
             catch (Exception ex)
             {
-                Check(false, $"structured editor cancellation scenario completed: {ex.GetType().Name}: {ex.Message}");
+                Check(false, $"structured editor cancellation scenario completed: {ex.GetType().Name}: {ex.Message}; stack={ex.StackTrace}");
             }
 
             try { shutdownResult = await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20)); }
@@ -718,7 +799,11 @@ public sealed class AzPsesDapProductionIntegrationTests
                     psesRoot = root,
                     powershellVersion = runtime.VersionText,
                     processId,
+                    processStartTimeUtc,
                     sessionGeneration,
+                    loadProfilesAtStartup,
+                    taskLocalDataRoot,
+                    profilePath,
                     debugServicePipePublished,
                     firstDebuggerSessionId,
                     firstPauseFrameCount,
@@ -748,6 +833,15 @@ public sealed class AzPsesDapProductionIntegrationTests
                     postCtrlCExecutionVerified,
                     coordinatedConsoleCommandCancelled,
                     coordinatedConsoleFollowupVerified,
+                    coordinatedStartSentinel,
+                    coordinatedStartSentinelObserved,
+                    coordinatedStartOutputObserved,
+                    coordinatedFollowupSentinel,
+                    coordinatedFollowupExecutionObserved,
+                    coordinatedFollowupOutputObserved,
+                    structuredStartSentinel,
+                    structuredStartSentinelObserved,
+                    structuredStartOutputObserved,
                     structuredEditorExecutionCancelled,
                     structuredEditorFollowupVerified,
                     shutdownObserved,
@@ -758,12 +852,41 @@ public sealed class AzPsesDapProductionIntegrationTests
                     diagnosticsSessionDirectory
                 }, new JsonSerializerOptions { WriteIndented = true }));
             }
+            if (profilePath is not null)
+            {
+                try { File.Delete(profilePath); } catch { }
+            }
             try { directory.Delete(recursive: true); } catch { }
+        }
+
+        async Task VerifyProfileAutoloadAsync(string stage)
+        {
+            var marker = "IFAA_R8_PROFILE_STATE_" + stage + "=";
+            var command = $"Write-Output ('{marker}' + [string]$global:IFAA_R8_ProfileLoadCount + '|' + [string]($null -ne (Get-Command Get-IFAA_R8ProfileValue -ErrorAction SilentlyContinue)))";
+            var submission = await service.ExecuteConsoleCommandAsync(command, record => output.Enqueue(record.Text))
+                .WaitAsync(TimeSpan.FromSeconds(15));
+            Check(submission.Outcome == LiveConsoleCommandOutcome.Submitted,
+                $"profile load state command is admitted at {stage}");
+            var expected = marker + profileLoadState;
+            await WaitForAsync(() => TerminalContainsMarkerLine(output, expected), TimeSpan.FromSeconds(15));
+            fixtureEvidence.Enqueue(new
+            {
+                stage = "profile-autoload-state-" + stage,
+                loadProfilesAtStartup,
+                marker = expected,
+                processId = service.ProcessId,
+                sessionGeneration = service.SessionGeneration
+            });
+            Check(TerminalContainsMarkerLine(output, expected),
+                $"profile load counter and function remain stable at {stage}");
         }
 
         async Task VerifyBreakpointInspectionSteppingAndCompletionAsync()
         {
             var script = Path.Combine(directory.FullName, "nested-debug.ps1");
+            var profileCall = loadProfilesAtStartup
+                ? "    $AfterInner = Get-IFAA_R8ProfileValue"
+                : "    $AfterInner = 'AFTER'";
             var lines = new[]
             {
                 "function Outer([string]$ParamOuter) {",       // 1
@@ -771,7 +894,7 @@ public sealed class AzPsesDapProductionIntegrationTests
                 "    $ArrayOuter = @(4, 5, 6)",                // 3
                 "    $ObjectOuter = [pscustomobject]@{ Name = 'OUTER_OBJ' }", // 4
                 "    Inner 'PARAM-INNER'",                     // 5
-                "    $AfterInner = 'AFTER'",                   // 6
+                profileCall,                                    // 6
                 "}",                                           // 7
                 "function Inner([string]$ParamInner) {",       // 8
                 "    $LocalInner = 'INNER'",                   // 9
@@ -874,10 +997,43 @@ public sealed class AzPsesDapProductionIntegrationTests
             Check(stepOutSourceLocationObserved,
                 "Step Out publishes the caller's source location");
 
-            var callerPauseGeneration = debugger.PauseGeneration;
-            await debugger.StepOverAsync().WaitAsync(TimeSpan.FromSeconds(15));
-            await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused && debugger.PauseGeneration > callerPauseGeneration, TimeSpan.FromSeconds(20));
-            stepOverObserved = true;
+            if (loadProfilesAtStartup)
+            {
+                var beforeProfileStep = debugger.PauseGeneration;
+                await debugger.StepIntoAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused && debugger.PauseGeneration > beforeProfileStep,
+                    TimeSpan.FromSeconds(20));
+                var profileFrames = await debugger.GetCallStackAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                Check(profileFrames.Any(frame => frame.FunctionName.EndsWith("Get-IFAA_R8ProfileValue", StringComparison.OrdinalIgnoreCase)),
+                    "Step Into enters a function defined by the automatically loaded profile");
+                fixtureEvidence.Enqueue(new
+                {
+                    stage = "step-into-profile-defined-function",
+                    frames = profileFrames.Select(frame => new { frame.FunctionName, frame.LineNumber, frame.ScriptName }).ToArray(),
+                    processId = service.ProcessId,
+                    sessionGeneration = service.SessionGeneration
+                });
+                var profileStepOver = debugger.PauseGeneration;
+                await debugger.StepOverAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused && debugger.PauseGeneration > profileStepOver,
+                    TimeSpan.FromSeconds(20));
+                stepOverObserved = true;
+                var profileFunctionPause = debugger.PauseGeneration;
+                await debugger.StepOutAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused && debugger.PauseGeneration > profileFunctionPause,
+                    TimeSpan.FromSeconds(20));
+                var returnedFrames = await debugger.GetCallStackAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                Check(returnedFrames.Any(frame => frame.FunctionName.Equals("Outer", StringComparison.OrdinalIgnoreCase)),
+                    "Step Out returns from the profile function to the script caller");
+            }
+
+            if (!loadProfilesAtStartup)
+            {
+                var callerPauseGeneration = debugger.PauseGeneration;
+                await debugger.StepOverAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await WaitForAsync(() => debugger.CurrentState == DebugSessionState.Paused && debugger.PauseGeneration > callerPauseGeneration, TimeSpan.FromSeconds(20));
+                stepOverObserved = true;
+            }
             promptObservationsBeforeCompletion = Volatile.Read(ref terminalPromptObservationCount);
             await debugger.ContinueAsync().WaitAsync(TimeSpan.FromSeconds(15));
             await recorder.WaitForSessionEndedAsync();
@@ -915,6 +1071,7 @@ public sealed class AzPsesDapProductionIntegrationTests
                 processId = service.ProcessId,
                 sessionGeneration = service.SessionGeneration
             });
+            await VerifyProfileAutoloadAsync("after-debug-cycle-1");
 
             hostReadyAfterFirstSession = Volatile.Read(ref terminalPromptObservationCount) > promptObservationsBeforeCompletion && service.IsInputWritable;
             Check(hostReadyAfterFirstSession, "authoritative interactive host reports writable readiness after first teardown");
@@ -971,6 +1128,7 @@ public sealed class AzPsesDapProductionIntegrationTests
                     processId = service.ProcessId,
                     sessionGeneration = service.SessionGeneration
                 });
+                await VerifyProfileAutoloadAsync("after-debug-cycle-2");
                 laterSessionAllowed = postSecondOwnership.IsValid &&
                     postSecondOwnership.State is DebuggerLifecycleObservation.None or DebuggerLifecycleObservation.Terminated;
                 completedScenarios.Enqueue("second DAP session identity, host continuity and terminal output");
@@ -1002,6 +1160,7 @@ public sealed class AzPsesDapProductionIntegrationTests
                 Check(ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
                     "handled exception cycle releases debugger ownership only after settlement");
                 debuggerCycleResults.Enqueue(new { cycle = 3, completion = "natural-handled-exception", debuggerSessionId = handled.SessionId, stopSucceeded = settled, ownership = ownership.State.ToString(), ownershipValid = ownership.IsValid, processId = service.ProcessId, sessionGeneration = service.SessionGeneration });
+                await VerifyProfileAutoloadAsync("after-debug-cycle-3");
             }
 
             var nonTerminatingPath = Path.Combine(directory.FullName, "non-terminating-error.ps1");
@@ -1085,6 +1244,7 @@ public sealed class AzPsesDapProductionIntegrationTests
                 Check(ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
                     "unhandled exception cycle releases debugger ownership only after settlement");
                 debuggerCycleResults.Enqueue(new { cycle = 4, completion = "natural-unhandled-exception", debuggerSessionId = unhandled.SessionId, stopSucceeded = settled, ownership = ownership.State.ToString(), ownershipValid = ownership.IsValid, processId = service.ProcessId, sessionGeneration = service.SessionGeneration });
+                await VerifyProfileAutoloadAsync("after-debug-cycle-4");
                 await VerifyEditorExecutionRoutesAsync("unhandled-exception");
             }
             completedScenarios.Enqueue("handled and unhandled exception behavior plus repeated DAP session identity");
@@ -1114,6 +1274,7 @@ public sealed class AzPsesDapProductionIntegrationTests
             Check(ownership.IsValid && ownership.State == DebuggerLifecycleObservation.Terminated,
                 "explicit-stop debugger cycle releases ownership after provider and transport settlement");
             debuggerCycleResults.Enqueue(new { cycle = 5, completion = "explicit-stop", debuggerSessionId = debugger.SessionId, stopSucceeded = explicitStopSucceeded, ownership = ownership.State.ToString(), ownershipValid = ownership.IsValid, processId = service.ProcessId, sessionGeneration = service.SessionGeneration });
+            await VerifyProfileAutoloadAsync("after-debug-cycle-5");
             await VerifyEditorExecutionRoutesAsync("breakpoint-stop");
             await service.WriteRawInputAsync("Write-Output 'AZ_POST_DEBUG|HOST_CONTINUITY'\r").WaitAsync(TimeSpan.FromSeconds(10));
             await WaitForAsync(() => TerminalContainsMarkerLine(output, "AZ_POST_DEBUG|HOST_CONTINUITY"), TimeSpan.FromSeconds(15));
@@ -1146,7 +1307,7 @@ public sealed class AzPsesDapProductionIntegrationTests
             }
             catch (Exception ex)
             {
-                Check(false, $"editor execution routes after {stage} completed: {ex.GetType().Name}");
+                Check(false, $"editor execution routes after {stage} completed: {ex.GetType().Name}: {ex.Message}; stack={ex.StackTrace}");
             }
         }
 
@@ -1213,6 +1374,7 @@ public sealed class AzPsesDapProductionIntegrationTests
 
             coordinator.EventPublished += Observe;
             EditorExecutionResult result;
+            var promptObservationAtAdmission = Volatile.Read(ref terminalPromptObservationCount);
             try
             {
                 result = await coordinator.ExecuteAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
@@ -1224,6 +1386,10 @@ public sealed class AzPsesDapProductionIntegrationTests
 
             var outputMarkerCount = CountTerminalMarkerLines(output, marker);
             var resultMarkerCount = result.Outputs.Count(value => value.Payload.Contains(marker, StringComparison.Ordinal));
+            await WaitForAsync(
+                () => Volatile.Read(ref terminalPromptObservationCount) > promptObservationAtAdmission,
+                TimeSpan.FromSeconds(15));
+            var promptObservationAfterExecution = Volatile.Read(ref terminalPromptObservationCount);
             Check(result.Status == EditorExecutionStatus.Completed && result.RequestId == request.RequestId &&
                 result.SessionGeneration == service.SessionGeneration &&
                 result.BackendId == EditorExecutionCoordinator.StructuredBackendId,
@@ -1240,6 +1406,9 @@ public sealed class AzPsesDapProductionIntegrationTests
                 status = result.Status.ToString(),
                 backend = result.BackendId,
                 completionEventCount = completionEvents,
+                promptObservationAtAdmission,
+                promptObservationAfterExecution,
+                promptReturnedAfterExecution = promptObservationAfterExecution > promptObservationAtAdmission,
                 terminalMarkerCount = outputMarkerCount,
                 resultMarkerCount
             });
@@ -1310,6 +1479,27 @@ public sealed class AzPsesDapProductionIntegrationTests
             .Count(line => string.Equals(line.Trim(), marker, StringComparison.Ordinal));
     }
 
+    private static string ResolveTaskLocalHistoryPath()
+    {
+        var appData = Environment.GetEnvironmentVariable("APPDATA");
+        if (string.IsNullOrWhiteSpace(appData) || !Path.IsPathFullyQualified(appData))
+            throw new InvalidOperationException("The task-local APPDATA path is required for synthetic-command integrity verification.");
+
+        var fullAppData = Path.GetFullPath(appData);
+        var taskEvidenceSegment = $"{Path.DirectorySeparatorChar}Codex_Work{Path.DirectorySeparatorChar}";
+        if (!fullAppData.Contains(taskEvidenceSegment, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("PSReadLine history inspection is limited to the authorized task-local evidence tree.");
+
+        return Path.Combine(fullAppData, "Microsoft", "Windows", "PowerShell", "PSReadLine", "Visual Studio Code Host_history.txt");
+    }
+
+    private static bool TaskLocalHistoryContains(string historyPath, string expectedCommand)
+    {
+        if (!File.Exists(historyPath)) return false;
+        return File.ReadLines(historyPath).Any(line =>
+            string.Equals(line.TrimEnd('\r', '\n'), expectedCommand, StringComparison.Ordinal));
+    }
+
     private static string? ResolveProductionEvidencePath(string testName)
     {
         var configuredPath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_EVIDENCE_PATH");
@@ -1344,6 +1534,19 @@ public sealed class AzPsesDapProductionIntegrationTests
             !Path.GetFullPath(currentDirectory).StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("DeveloperDebugging did not create its session beneath the actual authorized destination.");
         return currentDirectory;
+    }
+
+    private static string CreateTaskLocalPsesDataRoot()
+    {
+        var taskRoot = Path.GetFullPath(TestRepositoryPaths.GetFilePath("docs", "LocalOnly_NotForGitHub", "Codex_Work"));
+        var configuredRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_TEST_APPLICATION_DATA_ROOT")
+            ?? throw new InvalidOperationException("Task-local PSES application-data root must be configured.");
+        var root = Path.GetFullPath(configuredRoot);
+        if (!root.StartsWith(taskRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("PSES application-data root must remain beneath Codex_Work.");
+        var sessionRoot = Path.Combine(root, "az-dap-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sessionRoot);
+        return sessionRoot;
     }
 
     private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout)

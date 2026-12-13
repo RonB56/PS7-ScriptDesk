@@ -9,6 +9,19 @@ namespace PS7ScriptDesk.Tests;
 public sealed class PsesAvDeterministicTransportTests
 {
     [Fact]
+    public async Task InitializeUsesCancellableStartupDeadlineWithoutChangingShortRequestDeadline()
+    {
+        await using var fixture = await ConnectedFixture.CreateAsync(
+            shortRequestTimeout: TimeSpan.FromMilliseconds(50),
+            startupInitializationTimeout: TimeSpan.FromSeconds(2),
+            initializeResponseDelay: TimeSpan.FromMilliseconds(200));
+
+        Assert.True(fixture.Client.IsInitialized);
+        Assert.Equal(TimeSpan.FromMilliseconds(50), fixture.Client.ShortRequestTimeout);
+        Assert.Equal(0, fixture.Client.PendingRequestCount);
+    }
+
+    [Fact]
     public async Task IdlePipeCloseInvalidatesExactlyOneGeneration()
     {
         await using var fixture = await ConnectedFixture.CreateAsync();
@@ -276,7 +289,10 @@ public sealed class PsesAvDeterministicTransportTests
             await _server.FlushAsync();
         }
 
-        public static async Task<ConnectedFixture> CreateAsync()
+        public static async Task<ConnectedFixture> CreateAsync(
+            TimeSpan? shortRequestTimeout = null,
+            TimeSpan? startupInitializationTimeout = null,
+            TimeSpan? initializeResponseDelay = null)
         {
             var pipeName = $"ps7sd-av-{Guid.NewGuid():N}";
             var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
@@ -286,9 +302,12 @@ public sealed class PsesAvDeterministicTransportTests
             await connect.WaitAsync(TimeSpan.FromSeconds(5));
 
             var client = new PsesLanguageServiceClient();
+            if (shortRequestTimeout is { } shortTimeout) client.ShortRequestTimeout = shortTimeout;
+            if (startupInitializationTimeout is { } startupTimeout) client.StartupInitializationTimeout = startupTimeout;
             var initialize = ReadFrameAsync(server);
             var clientInitialization = client.InitializeConnectedAsync(clientStream, 1234, 17, (_, _) => Task.CompletedTask);
             using var initializeMessage = await initialize.WaitAsync(TimeSpan.FromSeconds(5));
+            if (initializeResponseDelay is { } responseDelay) await Task.Delay(responseDelay);
             await WriteResponseAsync(server, initializeMessage.RootElement.GetProperty("id").GetInt32());
             await ReadFrameAsync(server); // initialized notification
             await ReadFrameAsync(server); // workspace/didChangeConfiguration notification

@@ -27,7 +27,7 @@ public sealed class PsesLiveCompletionProductionIntegrationTests
             throw Xunit.Sdk.SkipException.ForSkip("Qualified type probe requires PowerShell 7 and the maintained PSES runtime root.");
         }
 
-        using var service = new PsesOwnedInteractiveSessionService();
+        using var service = CreateTaskLocalService();
         await service.StartSessionAsync(runtime, _ => { }, Environment.CurrentDirectory).WaitAsync(TimeSpan.FromSeconds(45));
         try
         {
@@ -68,7 +68,7 @@ public sealed class PsesLiveCompletionProductionIntegrationTests
             throw Xunit.Sdk.SkipException.ForSkip("Structured error integration requires PowerShell 7 and the recovered PSES root.");
         }
 
-        using var service = new PsesOwnedInteractiveSessionService();
+        using var service = CreateTaskLocalService();
         var output = new ConcurrentQueue<string>();
         await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), Environment.CurrentDirectory)
             .WaitAsync(TimeSpan.FromSeconds(45));
@@ -112,7 +112,7 @@ public sealed class PsesLiveCompletionProductionIntegrationTests
             throw Xunit.Sdk.SkipException.ForSkip("Live completion integration requires PowerShell 7 and the recovered PSES root.");
         }
 
-        using var service = new PsesOwnedInteractiveSessionService();
+        using var service = CreateTaskLocalService();
         var output = new ConcurrentQueue<string>();
         await service.StartSessionAsync(runtime, record => output.Enqueue(record.Text), Environment.CurrentDirectory)
             .WaitAsync(TimeSpan.FromSeconds(45));
@@ -193,7 +193,7 @@ public sealed class PsesLiveCompletionProductionIntegrationTests
             throw Xunit.Sdk.SkipException.ForSkip("Get-ChildItem parameter completion integration requires PowerShell 7 and PSES.");
         }
 
-        using var service = new PsesOwnedInteractiveSessionService();
+        using var service = CreateTaskLocalService();
         await service.StartSessionAsync(runtime, _ => { }, Environment.CurrentDirectory).WaitAsync(TimeSpan.FromSeconds(45));
         try
         {
@@ -284,5 +284,23 @@ public sealed class PsesLiveCompletionProductionIntegrationTests
         }
 
         return null;
+    }
+
+    private static PsesOwnedInteractiveSessionService CreateTaskLocalService()
+    {
+        var taskRoot = Path.GetFullPath(TestRepositoryPaths.GetFilePath("docs", "LocalOnly_NotForGitHub", "Codex_Work"));
+        var configuredRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_TEST_APPLICATION_DATA_ROOT")
+            ?? throw new InvalidOperationException("Task-local PSES application-data root must be configured.");
+        var root = Path.GetFullPath(configuredRoot);
+        if (!root.StartsWith(taskRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("PSES application-data root must remain beneath Codex_Work.");
+        var sessionRoot = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sessionRoot);
+        return new PsesOwnedInteractiveSessionService(
+            experimentalRunFileBridge: null,
+            experimentalRunSelectionBridge: null,
+            editorBridgeFeatureGate: null,
+            loadProfilesAtStartup: false,
+            externalProcessDataRootResolver: () => sessionRoot);
     }
 }

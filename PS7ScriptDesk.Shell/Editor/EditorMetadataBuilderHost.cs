@@ -2064,7 +2064,7 @@ try {
             }
 
             Write-PerformanceLog ("Metadata worker {0} completed. {1}" -f $entry.WorkerIndex, $summaryText)
-            Write-Status -Phase {{(int)EditorMetadataWarmupPhase.LoadingCommandMetadata}} -Message 'Building first-run editor metadata' -ProcessedCount $processedCount -TotalCount $totalCount -DetailText ("Completed metadata worker {0} of {1}. Processed {2} of {3} commands." -f $completedWorkerOutputs.Count, $metadataJobs.Count, $processedCount, $totalCount)
+            Write-Status -Phase {{(int)EditorMetadataWarmupPhase.LoadingCommandMetadata}} -Message 'Building first-run editor metadata' -ProcessedCount $processedCount -TotalCount $totalCount -DetailText ("Completed metadata worker {0} of {1}." -f $completedWorkerOutputs.Count, $metadataJobs.Count)
 
             try {
                 Remove-Job -Job $job -Force

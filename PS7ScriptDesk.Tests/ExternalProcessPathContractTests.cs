@@ -91,4 +91,64 @@ public sealed class ExternalProcessPathContractTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task RepresentativeBackgroundWorkerDoesNotExecuteTheUserProfile()
+    {
+        var fixtureRoot = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_AZ_FIXTURE_DIRECTORY");
+        Assert.False(string.IsNullOrWhiteSpace(fixtureRoot), "The background-worker fixture must use the task-local evidence directory.");
+        var root = Path.Combine(fixtureRoot!, "background-worker-profile-isolation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var userProfile = Path.Combine(root, "user profile");
+        var documents = Path.Combine(userProfile, "Documents", "PowerShell");
+        Directory.CreateDirectory(documents);
+        var profileMarker = Path.Combine(root, "user-profile-executed.txt");
+        var profile = Path.Combine(documents, "Microsoft.PowerShell_profile.ps1");
+        await File.WriteAllTextAsync(profile,
+            $"[IO.File]::WriteAllText('{profileMarker.Replace("'", "''", StringComparison.Ordinal)}', 'executed')");
+
+        var pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
+        Assert.True(File.Exists(pwsh), $"PowerShell 7 is required for the background-worker fixture: {pwsh}");
+        try
+        {
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = pwsh,
+                    WorkingDirectory = root,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                }
+            };
+            process.StartInfo.Environment["USERPROFILE"] = userProfile;
+            process.StartInfo.Environment["HOME"] = userProfile;
+            process.StartInfo.Environment["SCRIPT_DESK_FIXTURE_ROOT"] = root;
+            process.StartInfo.ArgumentList.Add("-NoLogo");
+            process.StartInfo.ArgumentList.Add("-NoProfile");
+            process.StartInfo.ArgumentList.Add("-NonInteractive");
+            process.StartInfo.ArgumentList.Add("-Command");
+            process.StartInfo.ArgumentList.Add("$marker = Join-Path $env:SCRIPT_DESK_FIXTURE_ROOT 'user-profile-executed.txt'; if (Test-Path -LiteralPath $marker) { exit 13 }; [IO.File]::WriteAllText((Join-Path $env:SCRIPT_DESK_FIXTURE_ROOT 'worker-result.txt'), $PROFILE)");
+            process.Start();
+            var errorTask = process.StandardError.ReadToEndAsync();
+            await process.StandardOutput.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.True(process.ExitCode == 0, await errorTask);
+            Assert.False(File.Exists(profileMarker));
+            Assert.Equal(profile, await File.ReadAllTextAsync(Path.Combine(root, "worker-result.txt")));
+
+            var workerSource = await File.ReadAllTextAsync(TestRepositoryPaths.GetFilePath(
+                "PS7ScriptDesk.Shell", "Editor", "EditorMetadataBuilderHost.cs"));
+            Assert.Contains("PowerShellBackgroundProcessEnvironment.Apply(process.StartInfo, \"MetadataBuilder\", runtimePath)", workerSource, StringComparison.Ordinal);
+            Assert.Contains("process.StartInfo.ArgumentList.Add(\"-NoProfile\")", workerSource, StringComparison.Ordinal);
+            Assert.Contains("process.StartInfo.ArgumentList.Add(\"-NonInteractive\")", workerSource, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
 }

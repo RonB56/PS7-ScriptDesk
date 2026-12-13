@@ -48,8 +48,10 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
     private readonly ExperimentalRunFileBridgeFeatureGate _experimentalRunFileBridge;
     private readonly ExperimentalRunSelectionBridgeFeatureGate _experimentalRunSelectionBridge;
     private readonly PS7ScriptDesk.Application.Services.PsesEditorBridgeFeatureGate _editorBridgeFeatureGate;
+    private readonly Func<string> _externalProcessDataRootResolver;
     private int _loadProfilesAtStartup;
-    private int _suppressProfilesForNextSession;
+    private long _sessionStartRequestSequence;
+    private long _suppressProfilesForStartRequestSequence;
     private CancellationTokenSource? _sessionStartupCancellation;
     private PsesEditorExecutionBridgeClient? _editorBridgeClient;
     private string? _editorBridgeGeneration;
@@ -74,6 +76,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
     private int _disposeStarted;
     private bool _shutdownRequested;
     private bool _sessionFaulted;
+    private bool _activeSessionLoadsProfiles;
     private bool _commandInProgress;
     private InputOutputProbe? _pendingInputOutputProbe;
     private StructuredEchoFilter? _activeStructuredEchoFilter;
@@ -113,10 +116,22 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         ExperimentalRunSelectionBridgeFeatureGate? experimentalRunSelectionBridge = null,
         PS7ScriptDesk.Application.Services.PsesEditorBridgeFeatureGate? editorBridgeFeatureGate = null,
         bool loadProfilesAtStartup = false)
+        : this(experimentalRunFileBridge, experimentalRunSelectionBridge, editorBridgeFeatureGate,
+            loadProfilesAtStartup, PsesPackageRuntimeStager.ResolveExternalProcessDataRoot)
+    {
+    }
+
+    internal PsesOwnedInteractiveSessionService(
+        ExperimentalRunFileBridgeFeatureGate? experimentalRunFileBridge,
+        ExperimentalRunSelectionBridgeFeatureGate? experimentalRunSelectionBridge,
+        PS7ScriptDesk.Application.Services.PsesEditorBridgeFeatureGate? editorBridgeFeatureGate,
+        bool loadProfilesAtStartup,
+        Func<string> externalProcessDataRootResolver)
     {
         _experimentalRunFileBridge = experimentalRunFileBridge ?? ExperimentalRunFileBridgeFeatureGate.FromEnvironment();
         _experimentalRunSelectionBridge = experimentalRunSelectionBridge ?? ExperimentalRunSelectionBridgeFeatureGate.FromEnvironment();
         _editorBridgeFeatureGate = editorBridgeFeatureGate ?? PS7ScriptDesk.Application.Services.PsesEditorBridgeFeatureGate.FromEnvironment();
+        _externalProcessDataRootResolver = externalProcessDataRootResolver ?? throw new ArgumentNullException(nameof(externalProcessDataRootResolver));
         _loadProfilesAtStartup = loadProfilesAtStartup ? 1 : 0;
     }
 
@@ -369,9 +384,28 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         set => Volatile.Write(ref _loadProfilesAtStartup, value ? 1 : 0);
     }
 
+    public bool IsSessionStartupInProgress
+    {
+        get { lock (_syncRoot) return _sessionStartupCancellation is not null; }
+    }
+
+    public bool IsProfileStartupInputAvailable
+    {
+        get
+        {
+            lock (_syncRoot)
+                return IsProfileStartupInputAvailableLocked();
+        }
+    }
+
+    private bool IsProfileStartupInputAvailableLocked()
+        => _sessionStartupCancellation is not null && _activeSessionLoadsProfiles && !_shutdownRequested &&
+           !_sessionFaulted && _conPty is { HasExited: false };
+
     public bool CancelStartupAndSuppressProfilesForNextSession()
     {
-        Interlocked.Exchange(ref _suppressProfilesForNextSession, 1);
+        var intendedStartRequest = Volatile.Read(ref _sessionStartRequestSequence) + 1;
+        Interlocked.Exchange(ref _suppressProfilesForStartRequestSequence, intendedStartRequest);
         CancellationTokenSource? startup;
         lock (_syncRoot) startup = _sessionStartupCancellation;
         if (startup is null) return false;
@@ -547,6 +581,9 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        var startRequestSequence = Interlocked.Increment(ref _sessionStartRequestSequence);
+        var suppressProfilesForThisStart = Interlocked.CompareExchange(
+            ref _suppressProfilesForStartRequestSequence, 0, startRequestSequence) == startRequestSequence;
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         lock (_syncRoot) _sessionStartupCancellation = startupCancellation;
@@ -562,7 +599,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             throw new FileNotFoundException("PSES Start-EditorServices.ps1 was not found.", startScript);
 
         var sessionRoot = Path.Combine(
-            PsesPackageRuntimeStager.ResolveExternalProcessDataRoot(),
+            _externalProcessDataRootResolver(),
             "PS7ScriptDesk", "PSES", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(sessionRoot);
         var sessionDetailsPath = Path.Combine(sessionRoot, "session.json");
@@ -574,7 +611,11 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         var startedAtUtc = DateTimeOffset.UtcNow;
         var launchId = Guid.NewGuid();
         var requestedGeneration = _generation + 1;
-        var loadProfiles = Volatile.Read(ref _loadProfilesAtStartup) != 0 && Interlocked.Exchange(ref _suppressProfilesForNextSession, 0) == 0;
+        // Consume the one-shot request for this exact start attempt even when
+        // persistent profile loading is disabled. Binding it to the request
+        // sequence prevents a failed/cancelled replacement from suppressing a
+        // later unrelated generation.
+        var loadProfiles = Volatile.Read(ref _loadProfilesAtStartup) != 0 && !suppressProfilesForThisStart;
         if (DeveloperDiagnostics.IsEnabled)
             DeveloperDiagnostics.LogCriticalForensic("PSESPolicy", "PsesLaunchRequested",
                 "PSES process launch contract captured before CreateProcess.", new Dictionary<string, object?>
@@ -621,7 +662,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             };
         }
         bridgeEnvironment ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        bridgeEnvironment["PS7SD_PSES_NATIVE_PROCESS_POLICY"] = Environment.GetEnvironmentVariable("PSExecutionPolicyPreference") ?? string.Empty;
+        bridgeEnvironment["PS7SD_PSES_NATIVE_PROCESS_POLICY"] = Environment.GetEnvironmentVariable("PSExecutionPolicyPreference") ?? "Undefined";
         var conPty = ConPtyProcess.Start(runtime.LaunchExecutablePath, arguments, workingDirectory,
             environmentOverrides: bridgeEnvironment);
         var process = conPty.Identity.Process;
@@ -638,6 +679,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             _commandInProgress = false;
             _shutdownRequested = false;
             _sessionFaulted = false;
+            _activeSessionLoadsProfiles = loadProfiles;
             _providerPromptSignalAvailable = true;
             _debuggerOwnership = _runtimeSessionIdentity != Guid.Empty && _runtimeGeneration is > 0
                 ? new(_runtimeSessionIdentity, _runtimeGeneration, _generation, process.Id, null,
@@ -677,8 +719,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         Action? languageServicePromptReadyHandler = null;
         try
         {
-            await WaitForSessionDetailsAsync(sessionDetailsPath, process, startupToken).ConfigureAwait(false);
-            LoadSessionDetails(sessionDetailsPath);
+            await LoadSessionDetailsAsync(sessionDetailsPath, process, startupToken).ConfigureAwait(false);
             var languageServicePipeName = _languageServicePipeName;
             if (string.IsNullOrWhiteSpace(languageServicePipeName))
                 throw new InvalidOperationException("PSES did not publish a language-service pipe for the console session.");
@@ -731,7 +772,6 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                 ["languageServicePipeName"] = _languageServicePipeName,
                 ["consoleReplActivation"] = true
             });
-            if (loadProfiles) ProfileStartupStatusChanged?.Invoke(generation, "PowerShell profile startup complete.");
             if (DeveloperDiagnostics.IsEnabled)
                 DeveloperDiagnostics.LogCriticalForensic("PSESPolicy", "PsesStartupPolicyObservation",
                     "PSES identity verified; effective policy requires an owner console observation.",
@@ -747,6 +787,12 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         }
         catch (Exception ex)
         {
+            var startupOutcome = startupToken.IsCancellationRequested
+                ? "was cancelled"
+                : "failed";
+            ProfileStartupStatusChanged?.Invoke(generation, loadProfiles
+                ? $"PowerShell profile startup {startupOutcome}."
+                : $"PowerShell console startup {startupOutcome}; profile loading was disabled.");
             PreservePipeForensicsArtifacts(sessionDetailsPath, logDirectory);
             if (languageServiceClient is not null)
             {
@@ -860,9 +906,10 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         int generation;
         lock (_syncRoot)
         {
-            if (!IsInputWritable || _conPty is null)
+            owner = _conPty ?? throw new InvalidOperationException("The PSES console-repl input is not writable.");
+            var profileStartupInputAvailable = IsProfileStartupInputAvailableLocked();
+            if ((!IsInputWritable && !profileStartupInputAvailable) || owner.HasExited || _sessionFaulted || _shutdownRequested)
                 throw new InvalidOperationException("The PSES console-repl input is not writable.");
-            owner = _conPty;
             generation = _generation;
         }
         return WriteInputCoreAsync(data, cancellationToken, owner, generation);
@@ -2898,6 +2945,19 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
 
     public async Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)
     {
+        CancellationTokenSource? startupCancellation;
+        lock (_syncRoot) startupCancellation = _sessionStartupCancellation;
+        if (startupCancellation is not null)
+        {
+            DeveloperDiagnostics.LogInfo("PSES", "Shutdown requested while an owned PSES session was still starting; cancelling startup before acquiring the lifecycle gate.", new Dictionary<string, object?>
+            {
+                ["startupInProgress"] = true,
+                ["profileLoading"] = _activeSessionLoadsProfiles,
+                ["sessionGeneration"] = SessionGeneration
+            });
+            try { startupCancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try { return await ShutdownCoreAsync(cancellationToken).ConfigureAwait(false); }
         finally { _lifecycleGate.Release(); }
@@ -3852,21 +3912,43 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         _rawConPtyCorrelationId = Guid.Empty;
     }
 
-    private async Task WaitForSessionDetailsAsync(string path, Process process, CancellationToken cancellationToken)
+    private async Task LoadSessionDetailsAsync(string path, Process process, CancellationToken cancellationToken)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
-        while (!File.Exists(path))
+        Exception? lastReadFailure = null;
+        while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (process.HasExited) throw new InvalidOperationException($"PSES exited before publishing session details (exit code {process.ExitCode}).");
-            if (DateTime.UtcNow >= deadline) throw new TimeoutException("PSES did not publish session details within 30 seconds.");
+
+            if (File.Exists(path))
+            {
+                try
+                {
+                    LoadSessionDetails(File.ReadAllText(path));
+                    return;
+                }
+                catch (IOException exception)
+                {
+                    lastReadFailure = exception;
+                }
+                catch (JsonException exception)
+                {
+                    lastReadFailure = exception;
+                }
+            }
+
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
+
+        if (lastReadFailure is not null)
+            throw new TimeoutException("PSES session details did not become readable and complete within 30 seconds.", lastReadFailure);
+        throw new TimeoutException("PSES did not publish session details within 30 seconds.");
     }
 
-    private void LoadSessionDetails(string path)
+    private void LoadSessionDetails(string content)
     {
-        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        using var document = JsonDocument.Parse(content);
         var root = document.RootElement;
         _languageServicePipeName = ReadString(root, "languageServicePipeName", "languageServicePipe");
         _debugServicePipeName = ReadString(root, "debugServicePipeName", "debugServicePipe");
@@ -4388,6 +4470,11 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                 return;
             workingDirectory = _workingDirectory ?? string.Empty;
         }
+        bool loadProfiles;
+        lock (_syncRoot) loadProfiles = _activeSessionLoadsProfiles && generation == _generation;
+        ProfileStartupStatusChanged?.Invoke(generation, loadProfiles
+            ? "PowerShell console ready after profile startup."
+            : "PowerShell console ready; profile loading is disabled.");
         ObservePromptReady(generation, workingDirectory);
     }
 

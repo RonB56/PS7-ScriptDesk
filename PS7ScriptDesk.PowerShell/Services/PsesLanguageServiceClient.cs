@@ -66,16 +66,13 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         try
         {
             if (IsBusy) await WaitForIdleAsync(cancellationToken).ConfigureAwait(false);
-            var evaluationStartNotificationSequence = BusyNotificationSequence;
-            var response = await SendRequestAsync("evaluate", new { expression = "[string]$PROFILE.CurrentUserCurrentHost" }, cancellationToken).ConfigureAwait(false);
+            var response = await SendRequestAsync("scriptDesk/getCurrentUserCurrentHostProfilePath", new { }, cancellationToken).ConfigureAwait(false);
             if (response.TryGetProperty("error", out var error))
                 throw new InvalidOperationException($"PSES could not read the native profile path: {SanitizeProtocolErrorMessage(error.ToString())}");
-            if (!response.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object ||
-                !result.TryGetProperty("result", out var value) || value.ValueKind != JsonValueKind.String ||
+            if (!response.TryGetProperty("result", out var value) || value.ValueKind != JsonValueKind.String ||
                 string.IsNullOrWhiteSpace(value.GetString()))
                 throw new InvalidOperationException("PSES did not return the native current-user/current-host profile path.");
-            if (!await WaitForPostEvaluateIdleAsync(evaluationStartNotificationSequence, cancellationToken).ConfigureAwait(false))
-                throw new InvalidOperationException("PSES did not return to idle after resolving the native profile path.");
+            if (IsBusy) await WaitForIdleAsync(cancellationToken).ConfigureAwait(false);
             return value.GetString()!;
         }
         finally { _evaluationGate.Release(); }
@@ -317,7 +314,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
                 locale = "en", rootPath = (string?)null, rootUri = (string?)null,
                 capabilities = new { }, trace = "off", workspaceFolders = (object?)null,
                 initializationOptions = new { enableProfileLoading, initialWorkingDirectory = Environment.CurrentDirectory, shellIntegrationScript = (string?)null }
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken, requestTimeout: StartupInitializationTimeout).ConfigureAwait(false);
             if (initialize.TryGetProperty("error", out var initializeError)) throw new InvalidOperationException($"PSES initialize failed: {initializeError.GetRawText()}");
             await SendNotificationAsync("initialized", new { }, cancellationToken).ConfigureAwait(false);
             await SendNotificationAsync("workspace/didChangeConfiguration", new { settings = new { } }, cancellationToken).ConfigureAwait(false);
@@ -562,6 +559,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     }
 
     internal TimeSpan ShortRequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    internal TimeSpan StartupInitializationTimeout { get; set; } = TimeSpan.FromMinutes(5);
 
     internal void SetRuntimeSessionIdentity(Guid sessionId, long generation)
     {
@@ -591,7 +589,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         PsesLifecycleVersion = identity;
     }
 
-    private async Task<JsonElement> SendRequestAsync(string method, object? parameters, CancellationToken cancellationToken, Guid? requestId = null, bool waitForForegroundCompletion = false, Action<int>? protocolIdAssigned = null, Action<int, long?, long?>? responseObserved = null)
+    private async Task<JsonElement> SendRequestAsync(string method, object? parameters, CancellationToken cancellationToken, Guid? requestId = null, bool waitForForegroundCompletion = false, Action<int>? protocolIdAssigned = null, Action<int, long?, long?>? responseObserved = null, TimeSpan? requestTimeout = null)
     {
         var protocolId = Interlocked.Increment(ref _nextRequestId); var pending = new PendingRequest();
         var stopwatch = DeveloperDiagnostics.IsEnabled ? Stopwatch.StartNew() : null;
@@ -620,12 +618,12 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
                         ["method"] = method,
                         ["protocolId"] = protocolId,
                         ["requestId"] = requestId,
-                        ["timeoutPolicy"] = waitForForegroundCompletion ? "foreground-cancellation-or-session-failure" : "bounded-short-request",
-                        ["timeoutMilliseconds"] = waitForForegroundCompletion ? null : ShortRequestTimeout.TotalMilliseconds
+                        ["timeoutPolicy"] = waitForForegroundCompletion ? "foreground-cancellation-or-session-failure" : requestTimeout is not null ? "bounded-request-override" : "bounded-short-request",
+                        ["timeoutMilliseconds"] = waitForForegroundCompletion ? null : (requestTimeout ?? ShortRequestTimeout).TotalMilliseconds
                     }));
                 var response = waitForForegroundCompletion
                     ? await pending.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false)
-                    : await pending.Completion.Task.WaitAsync(ShortRequestTimeout, cancellationToken).ConfigureAwait(false);
+                    : await pending.Completion.Task.WaitAsync(requestTimeout ?? ShortRequestTimeout, cancellationToken).ConfigureAwait(false);
                 responseObserved?.Invoke(protocolId, pending.ResponseSequence, pending.ResponseIdleCount);
                 return response;
             }

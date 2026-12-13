@@ -3,12 +3,15 @@
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Management.Automation.Host;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using Microsoft.Extensions.Logging;
 using Microsoft.PowerShell.EditorServices.Hosting;
 using Microsoft.PowerShell.EditorServices.Logging;
@@ -35,6 +38,13 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         internal const string DefaultPrompt = "> ";
 
         private static readonly PSCommand s_promptCommand = new PSCommand().AddCommand("prompt");
+
+        private const int StdInputHandle = -10;
+
+        private const int WaitObject0 = 0;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int standardHandle);
 
         private static readonly PropertyInfo s_scriptDebuggerTriggerObjectProperty;
 
@@ -324,8 +334,30 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             if (startOptions.LoadProfiles)
             {
                 _logger.LogDebug("Loading profiles...");
-                await LoadHostProfilesAsync(cancellationToken).ConfigureAwait(false);
-                _logger.LogDebug("Profiles loaded!");
+                CoreR8ShutdownTrace.Write("PSES_HOST_PROFILE_LOAD_ENTERED");
+                try
+                {
+                    await LoadHostProfilesAsync(cancellationToken).ConfigureAwait(false);
+                    CoreR8ShutdownTrace.Write("PSES_HOST_PROFILE_LOAD_COMPLETED");
+                    _logger.LogDebug("Profiles loaded!");
+                }
+                catch (ActionPreferenceStopException exception)
+                {
+                    // A profile may deliberately promote a runtime error to a terminating
+                    // error with $ErrorActionPreference = 'Stop'. Native PowerShell still
+                    // enters its interactive prompt after that profile invocation ends.
+                    // Preserve the error in the runspace and continue host startup so the
+                    // language server can finish initialization and expose the same session.
+                    CoreR8ShutdownTrace.Write($"PSES_HOST_PROFILE_LOAD_FAILED_CONTINUING|exceptionType={exception.GetType().Name}");
+                    _logger.LogWarning(
+                        "PowerShell profile loading stopped after a terminating error ({ExceptionType}); continuing host startup.",
+                        exception.GetType().Name);
+                }
+                catch (Exception exception)
+                {
+                    CoreR8ShutdownTrace.Write($"PSES_HOST_PROFILE_LOAD_FAILED|exceptionType={exception.GetType().Name}");
+                    throw;
+                }
             }
             else
             {
@@ -385,6 +417,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private void RequestReadKeyWakeup()
         {
+            // On Windows, ReadKey waits on the console input handle and the
+            // cancellation token together. Sending text through the terminal
+            // would let a late wakeup become the next command's first character.
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                return;
+            }
+
             CoreR8ShutdownTrace.Write("PSES_HOST_READKEY_WAKEUP_SENT");
             // Console.ReadKey is not cancellable. Its token callback normally asks
             // the client to send a synthetic key, but shutdown can race the gap
@@ -710,9 +750,11 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private void Run()
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_INITIAL_RUNSPACE_CREATION_ENTERED");
             try
             {
                 (PowerShell pwsh, RunspaceInfo localRunspaceInfo, EngineIntrinsics engineIntrinsics) = CreateInitialPowerShellSession();
+                CoreR8ShutdownTrace.Write("PSES_HOST_INITIAL_RUNSPACE_CREATION_COMPLETED");
                 _mainRunspaceEngineIntrinsics = engineIntrinsics;
                 _localComputerName = localRunspaceInfo.SessionDetails.ComputerName;
                 _runspaceStack.Push(new RunspaceFrame(pwsh.Runspace, localRunspaceInfo));
@@ -727,7 +769,9 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private (PowerShell, RunspaceInfo, EngineIntrinsics) CreateInitialPowerShellSession()
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_INITIAL_POWERSHELL_CREATION_ENTERED");
             (PowerShell pwsh, EngineIntrinsics engineIntrinsics) = CreateInitialPowerShell(_hostInfo, _readLineProvider);
+            CoreR8ShutdownTrace.Write("PSES_HOST_INITIAL_POWERSHELL_CREATION_COMPLETED");
             RunspaceInfo localRunspaceInfo = RunspaceInfo.CreateFromLocalPowerShell(_logger, pwsh);
             return (pwsh, localRunspaceInfo, engineIntrinsics);
         }
@@ -1292,13 +1336,16 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             HostStartupInfo hostStartupInfo,
             ReadLineProvider readLineProvider)
         {
+            CoreR8ShutdownTrace.Write("PSES_HOST_RUNSPACE_OPEN_ENTERED");
             Runspace runspace = CreateInitialRunspace(hostStartupInfo.InitialSessionState);
+            CoreR8ShutdownTrace.Write("PSES_HOST_RUNSPACE_OPEN_COMPLETED");
             PowerShell pwsh = CreatePowerShellForRunspace(runspace);
 
             EngineIntrinsics engineIntrinsics = (EngineIntrinsics)runspace.SessionStateProxy.GetVariable("ExecutionContext");
 
             if (hostStartupInfo.ConsoleReplEnabled)
             {
+                CoreR8ShutdownTrace.Write("PSES_HOST_READLINE_INITIALIZATION_ENTERED");
                 // If we've been configured to use it, or if we can't load PSReadLine, use the legacy readline
                 if (hostStartupInfo.UsesLegacyReadLine || !TryLoadPSReadLine(pwsh, engineIntrinsics, out IReadLine readLine))
                 {
@@ -1307,11 +1354,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
                 readLineProvider.OverrideReadLine(readLine);
                 System.Console.CancelKeyPress += OnCancelKeyPress;
-            }
-
-            if (VersionUtils.IsWindows)
-            {
-                pwsh.SetCorrectExecutionPolicy(_logger);
+                CoreR8ShutdownTrace.Write("PSES_HOST_READLINE_INITIALIZATION_COMPLETED");
             }
 
             string commandsModulePath = Path.Combine(
@@ -1320,16 +1363,44 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                 "Commands",
                 "PowerShellEditorServices.Commands.psd1");
 
+            CoreR8ShutdownTrace.Write("PSES_HOST_COMMANDS_IMPORT_ENTERED");
             pwsh.ImportModule(commandsModulePath);
+            CoreR8ShutdownTrace.Write("PSES_HOST_COMMANDS_IMPORT_COMPLETED");
+
+            // The outer launcher uses Bypass only to load the trusted PSES host.
+            // Keep that bootstrap policy while PSES initializes its own trusted
+            // PSReadLine and Commands modules, then restore the inherited native
+            // policy before any additional or user-controlled module/profile code.
+            if (VersionUtils.IsWindows)
+            {
+                // Get-ExecutionPolicy is exported by this module. Load its trusted
+                // binary implementation before Restricted policy is restored so
+                // verification does not trigger a module autoload from the host
+                // runspace while startup is still establishing the interactive loop.
+                CoreR8ShutdownTrace.Write("PSES_HOST_SECURITY_MODULE_IMPORT_ENTERED");
+                pwsh.ImportModule("Microsoft.PowerShell.Security");
+                CoreR8ShutdownTrace.Write("PSES_HOST_SECURITY_MODULE_IMPORT_COMPLETED");
+                CoreR8ShutdownTrace.Write("PSES_HOST_POLICY_RESTORE_ENTERED");
+                ExecutionPolicy? inheritedProcessPolicy = PowerShellExtensions.RestoreInheritedProcessExecutionPolicy(_logger);
+                CoreR8ShutdownTrace.Write("PSES_HOST_POLICY_RESTORE_COMPLETED");
+                if (inheritedProcessPolicy.HasValue)
+                {
+                    CoreR8ShutdownTrace.Write("PSES_HOST_POLICY_VERIFY_ENTERED");
+                    pwsh.VerifyInheritedProcessExecutionPolicy(inheritedProcessPolicy.Value);
+                    CoreR8ShutdownTrace.Write("PSES_HOST_POLICY_VERIFY_COMPLETED");
+                }
+            }
 
             if (hostStartupInfo.AdditionalModules?.Count > 0)
             {
+                CoreR8ShutdownTrace.Write("PSES_HOST_ADDITIONAL_MODULE_IMPORT_ENTERED");
                 foreach (string module in hostStartupInfo.AdditionalModules)
                 {
                     pwsh.ImportModule(module);
                 }
             }
 
+            CoreR8ShutdownTrace.Write("PSES_HOST_INITIAL_POWERSHELL_RETURNING");
             return (pwsh, engineIntrinsics);
         }
 
@@ -1448,12 +1519,9 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         private ConsoleKeyInfo ReadKey(bool intercept)
         {
             CoreR8ShutdownTrace.Write("PSES_HOST_READKEY_ENTERED");
-            // NOTE: This requests that the client (the Code extension) send a non-printing key back
-            // to the terminal on stdin, emulating a user pressing a button. This allows
-            // PSReadLine's thread waiting on Console.ReadKey to return. Normally we'd just cancel
-            // this call, but the .NET API ReadKey is not cancellable, and is stuck until we send
-            // input. This leads to a myriad of problems, but we circumvent them by pretending to
-            // press a key, thus allowing ReadKey to return, and us to ignore it.
+            // On non-Windows hosts, request a non-printing key through the terminal because
+            // Console.ReadKey cannot be canceled there. Windows uses ReadWindowsKey to wait on
+            // both console input and cancellation without injecting a key into the command stream.
             // PSReadLine doesn't tell us when CtrlC was sent. So instead we keep track of the last
             // key here. This isn't functionally required, but helps us determine when the prompt
             // needs a newline added
@@ -1462,8 +1530,16 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             Interlocked.Exchange(ref _blockingReadKeyActive, 1);
             try
             {
-                using CancellationTokenRegistration registration = _readKeyCancellationToken.Register(RequestReadKeyWakeup);
-                _lastKey = System.Console.ReadKey(intercept);
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                {
+                    _lastKey = ReadWindowsKey(intercept, _readKeyCancellationToken);
+                }
+                else
+                {
+                    using CancellationTokenRegistration registration = _readKeyCancellationToken.Register(RequestReadKeyWakeup);
+                    _lastKey = System.Console.ReadKey(intercept);
+                }
+
                 if (_lastKey.Value.Key == ConsoleKey.C &&
                     (_lastKey.Value.Modifiers & ConsoleModifiers.Control) != 0)
                 {
@@ -1480,6 +1556,62 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                 if (Volatile.Read(ref _shuttingDown) == 0)
                 {
                     Interlocked.Exchange(ref _readKeyWakeRequested, 0);
+                }
+            }
+        }
+
+        private static ConsoleKeyInfo ReadWindowsKey(bool intercept, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return default;
+            }
+
+            IntPtr inputHandle = GetStdHandle(StdInputHandle);
+            if (inputHandle == IntPtr.Zero || inputHandle == new IntPtr(-1))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "The console input handle is unavailable.");
+            }
+
+            using EventWaitHandle inputAvailable = new EventWaitHandle(false, EventResetMode.AutoReset)
+            {
+                SafeWaitHandle = new SafeWaitHandle(inputHandle, ownsHandle: false)
+            };
+            WaitHandle cancellation = cancellationToken.WaitHandle;
+            WaitHandle[] waitHandles = { inputAvailable, cancellation };
+
+            while (true)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    // Let the existing readline loop observe cancellation after
+                    // ReadKey returns. Throwing here bypasses its normal unwind.
+                    return default;
+                }
+                if (System.Console.KeyAvailable)
+                {
+                    // KeyAvailable guarantees ReadKey will not block. Check the
+                    // token again so a simultaneous cancellation leaves queued
+                    // user input untouched.
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return default;
+                    }
+                    return System.Console.ReadKey(intercept);
+                }
+
+                int signaled = WaitHandle.WaitAny(waitHandles);
+                if (signaled == WaitHandle.WaitTimeout || cancellationToken.IsCancellationRequested)
+                {
+                    return default;
+                }
+                if (signaled == WaitObject0 && System.Console.KeyAvailable)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return default;
+                    }
+                    return System.Console.ReadKey(intercept);
                 }
             }
         }

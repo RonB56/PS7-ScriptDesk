@@ -7,6 +7,11 @@ public interface IPowerShellProfileSessionControl
 
     bool LoadProfilesAtStartup { get; set; }
 
+    bool IsSessionStartupInProgress { get; }
+
+    /// <summary>True only while the owned profile-loading generation can accept native terminal keystrokes before PSES readiness.</summary>
+    bool IsProfileStartupInputAvailable { get; }
+
     event Func<int, string, bool, Task<bool>>? EditorOpenRequested;
 
     event Action<int, string>? ProfileStartupStatusChanged;

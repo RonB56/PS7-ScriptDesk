@@ -1002,7 +1002,25 @@ namespace PS7ScriptDesk.Application.Diagnostics
                 ExceptionType = exceptionInfo?.Type,
                 ExceptionMessage = exceptionInfo?.Message,
                 ExceptionStackTrace = exceptionInfo?.StackTrace,
+                ExceptionDetails = ToExceptionDetails(exceptionInfo),
                 AdditionalProperties = SanitizeProperties(MergeProperties(scope?.AdditionalProperties, additionalProperties))
+            };
+        }
+
+        private static IReadOnlyDictionary<string, object?>? ToExceptionDetails(ExceptionInfo? exception)
+        {
+            if (exception is null)
+            {
+                return null;
+            }
+
+            return new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["type"] = exception.Type,
+                ["message"] = exception.Message,
+                ["hResult"] = $"0x{exception.HResult:X8}",
+                ["stackTrace"] = exception.StackTrace,
+                ["innerException"] = ToExceptionDetails(exception.InnerException)
             };
         }
 
@@ -1749,6 +1767,8 @@ namespace PS7ScriptDesk.Application.Diagnostics
 
             public string? Message { get; init; }
 
+            public int HResult { get; init; }
+
             public string? StackTrace { get; init; }
 
             public ExceptionInfo? InnerException { get; init; }
@@ -1759,6 +1779,7 @@ namespace PS7ScriptDesk.Application.Diagnostics
                 {
                     Type = exception.GetType().FullName,
                     Message = SanitizePreview(exception.Message, MaximumPropertyValueLength),
+                    HResult = exception.HResult,
                     StackTrace = SanitizePreview(exception.StackTrace, MaximumReadableExceptionLength),
                     InnerException = depth >= 3 || exception.InnerException is null ? null : Create(exception.InnerException, depth + 1)
                 };
@@ -1968,6 +1989,8 @@ namespace PS7ScriptDesk.Application.Diagnostics
         public string? ExceptionMessage { get; init; }
 
         public string? ExceptionStackTrace { get; init; }
+
+        public IReadOnlyDictionary<string, object?>? ExceptionDetails { get; init; }
 
         public IReadOnlyDictionary<string, object?>? AdditionalProperties { get; init; }
     }
