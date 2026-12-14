@@ -12,7 +12,7 @@ using PS7ScriptDesk.Domain.Models;
 
 namespace PS7ScriptDesk.Infrastructure.Services
 {
-    public sealed class DocumentRecoveryService : IDocumentRecoveryService
+    public sealed class DocumentRecoveryService : IDocumentRecoveryService, IDisposable
     {
         private const int SchemaVersion = 1;
         private static readonly UTF8Encoding Utf8WithoutBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -24,6 +24,8 @@ namespace PS7ScriptDesk.Infrastructure.Services
 
         private readonly string _recoveryStorageDirectory;
         private readonly TimeSpan _recoveryWriteDelay;
+        private readonly object _ownershipGate = new();
+        private readonly Dictionary<string, FileStream> _ownedArtifacts = new(StringComparer.OrdinalIgnoreCase);
 
         public DocumentRecoveryService()
             : this(Path.Combine(ApplicationBranding.LocalApplicationDataRoot, "CrashRecovery"), TimeSpan.FromSeconds(2))
@@ -55,6 +57,11 @@ namespace PS7ScriptDesk.Infrastructure.Services
             var candidates = new List<DocumentRecoveryCandidate>();
             foreach (var recoveryFilePath in Directory.EnumerateFiles(_recoveryStorageDirectory, "*.ps7recovery.json", SearchOption.TopDirectoryOnly))
             {
+                if (!TryAcquireArtifactOwnership(recoveryFilePath))
+                {
+                    continue;
+                }
+
                 RecoveryFileModel? model = null;
                 try
                 {
@@ -69,6 +76,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                         model.Content is null)
                     {
                         QuarantineInvalidRecoveryFile(recoveryFilePath, "InvalidOrUnsupportedMetadata");
+                        ReleaseArtifactOwnership(recoveryFilePath, deleteOwnerFile: true);
                         continue;
                     }
 
@@ -99,9 +107,11 @@ namespace PS7ScriptDesk.Infrastructure.Services
                             ["recoveryId"] = model?.RecoveryId
                         });
                     QuarantineInvalidRecoveryFile(recoveryFilePath, "UnreadableOrCorrupt");
+                    ReleaseArtifactOwnership(recoveryFilePath, deleteOwnerFile: true);
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
                 {
+                    ReleaseArtifactOwnership(recoveryFilePath, deleteOwnerFile: false);
                     DeveloperDiagnostics.LogException(
                         "CrashRecovery",
                         ex,
@@ -156,6 +166,11 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 };
 
                 var targetPath = GetRecoveryFilePath(snapshot.RecoveryId);
+                if (!TryAcquireArtifactOwnership(targetPath))
+                {
+                    return false;
+                }
+
                 temporaryPath = Path.Combine(
                     _recoveryStorageDirectory,
                     $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
@@ -246,12 +261,19 @@ namespace PS7ScriptDesk.Infrastructure.Services
             try
             {
                 var targetPath = GetRecoveryFilePath(recoveryId);
-                if (!File.Exists(targetPath))
+                if (!TryAcquireArtifactOwnership(targetPath))
                 {
                     return false;
                 }
 
+                if (!File.Exists(targetPath))
+                {
+                    ReleaseArtifactOwnership(targetPath, deleteOwnerFile: true);
+                    return false;
+                }
+
                 File.Delete(targetPath);
+                ReleaseArtifactOwnership(targetPath, deleteOwnerFile: true);
                 DeveloperDiagnostics.LogInfo(
                     "CrashRecovery",
                     "Recovery snapshot discarded.",
@@ -270,6 +292,53 @@ namespace PS7ScriptDesk.Infrastructure.Services
                     "Recovery snapshot discard failed.",
                     new Dictionary<string, object?> { ["recoveryId"] = recoveryId });
                 return false;
+            }
+        }
+
+        private bool TryAcquireArtifactOwnership(string recoveryFilePath)
+        {
+            var ownerPath = recoveryFilePath + ".owner";
+            lock (_ownershipGate)
+            {
+                if (_ownedArtifacts.ContainsKey(ownerPath)) return true;
+                try
+                {
+                    var owner = new FileStream(ownerPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    _ownedArtifacts.Add(ownerPath, owner);
+                    return true;
+                }
+                catch (IOException)
+                {
+                    return false;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return false;
+                }
+            }
+        }
+
+        private void ReleaseArtifactOwnership(string recoveryFilePath, bool deleteOwnerFile)
+        {
+            var ownerPath = recoveryFilePath + ".owner";
+            lock (_ownershipGate)
+            {
+                if (_ownedArtifacts.Remove(ownerPath, out var owner)) owner.Dispose();
+            }
+
+            if (!deleteOwnerFile) return;
+            try { File.Delete(ownerPath); }
+            catch (FileNotFoundException) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        public void Dispose()
+        {
+            lock (_ownershipGate)
+            {
+                foreach (var owner in _ownedArtifacts.Values) owner.Dispose();
+                _ownedArtifacts.Clear();
             }
         }
 

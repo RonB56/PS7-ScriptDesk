@@ -288,6 +288,7 @@ namespace PS7ScriptDesk.Shell
         private string? _nativeTitleBarTheme;
         private readonly PowerShellIntelliSenseService _intelliSenseService;
         private readonly DistinctCommandBuilderProcess _distinctCommandBuilderProcess = new();
+        private readonly SessionLaunchService _sessionLaunchService = new();
         private readonly InProcessPowerShellSyntaxDiagnosticsService _liveSyntaxDiagnosticsService = new();
         private readonly PowerShellDiagnosticsService _diagnosticsService = new();
         private readonly ScriptDiagnosticStore _scriptDiagnosticStore = new();
@@ -6469,6 +6470,31 @@ namespace PS7ScriptDesk.Shell
                 if (ViewModel is not null) ViewModel.StatusText = failure ?? "The Distinct Command Builder could not be started.";
                 UpdateDistinctCommandBuilderAvailability();
             }
+        }
+
+        private void LaunchScriptDeskSession_Click(object sender, RoutedEventArgs e)
+            => PresentSessionLaunchResult(_sessionLaunchService.LaunchScriptDesk(administrator: false));
+
+        private void LaunchScriptDeskAdministratorSession_Click(object sender, RoutedEventArgs e)
+            => PresentSessionLaunchResult(_sessionLaunchService.LaunchScriptDesk(administrator: true));
+
+        private void LaunchPowerShellSession_Click(object sender, RoutedEventArgs e)
+            => PresentSessionLaunchResult(_sessionLaunchService.LaunchPowerShell(ViewModel?.EffectiveRuntimeExecutablePath, administrator: false));
+
+        private void LaunchPowerShellAdministratorSession_Click(object sender, RoutedEventArgs e)
+            => PresentSessionLaunchResult(_sessionLaunchService.LaunchPowerShell(ViewModel?.EffectiveRuntimeExecutablePath, administrator: true));
+
+        private void PresentSessionLaunchResult(SessionLaunchResult result)
+        {
+            if (result.Succeeded) return;
+
+            AppLogger.Warning("Launch", $"Session launch was not completed. Cancelled={result.WasCancelled}; Reason='{result.Message}'.");
+            System.Windows.MessageBox.Show(
+                this,
+                result.Message,
+                ApplicationBranding.PublicName,
+                MessageBoxButton.OK,
+                result.WasCancelled ? MessageBoxImage.Information : MessageBoxImage.Warning);
         }
 
         private void DistinctCommandBuilderProcess_AvailabilityChanged(object? sender, EventArgs e)

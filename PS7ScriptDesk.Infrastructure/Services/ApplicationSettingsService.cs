@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Reflection;
 using System.Text.Json;
+using System.Threading;
 using PS7ScriptDesk.Application.Diagnostics;
 using PS7ScriptDesk.Application.Interfaces;
 using PS7ScriptDesk.Application.Utilities;
@@ -18,6 +21,8 @@ namespace PS7ScriptDesk.Infrastructure.Services
         };
 
         private readonly string _settingsFilePath;
+        private readonly object _stateGate = new();
+        private ApplicationSettings? _lastLoadedSettings;
         // Private production-default delegate allows deterministic read-failure testing without a filesystem abstraction.
         private static Func<string, string> _readAllText = File.ReadAllText;
 
@@ -41,6 +46,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 if (!File.Exists(_settingsFilePath))
                 {
                     var defaults = new ApplicationSettings();
+                    RememberLoadedSettings(defaults);
                     DeveloperDiagnostics.ConfigureFromSettings(defaults, "Settings file missing; defaults applied");
                     DeveloperDiagnostics.LogDecision(
                         "Settings",
@@ -56,6 +62,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 if (string.IsNullOrWhiteSpace(json))
                 {
                     var defaults = new ApplicationSettings();
+                    RememberLoadedSettings(defaults);
                     DeveloperDiagnostics.ConfigureFromSettings(defaults, "Settings file empty; defaults applied");
                     DeveloperDiagnostics.LogDecision(
                         "Settings",
@@ -68,6 +75,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 }
 
                 var settings = JsonSerializer.Deserialize<ApplicationSettings>(json, SerializerOptions) ?? new ApplicationSettings();
+                RememberLoadedSettings(settings);
                 DeveloperDiagnostics.ConfigureFromSettings(settings, "Settings loaded from disk");
                 DeveloperDiagnostics.LogOperationStop(
                     "Settings",
@@ -83,6 +91,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
             catch (Exception ex)
             {
                 var defaults = new ApplicationSettings();
+                RememberLoadedSettings(defaults);
                 AppLogger.Error(
                     "Settings",
                     "Application settings could not be loaded; safe defaults are being used. SettingsFile=appsettings.json.",
@@ -113,26 +122,34 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 throw new InvalidOperationException("Unable to resolve the settings storage directory.");
             }
 
+            string? temporaryFilePath = null;
             try
             {
                 Directory.CreateDirectory(directoryPath);
-
-                var json = JsonSerializer.Serialize(settings, SerializerOptions);
-                var temporaryFilePath = _settingsFilePath + ".tmp";
-
-                File.WriteAllText(temporaryFilePath, json);
-
-                if (File.Exists(_settingsFilePath))
+                using var settingsLock = AcquireSettingsLock(Path.Combine(directoryPath, ".appsettings.lock"));
+                var latest = ReadCurrentSettingsForSave();
+                ApplicationSettings merged;
+                lock (_stateGate)
                 {
-                    File.Copy(temporaryFilePath, _settingsFilePath, overwrite: true);
-                    File.Delete(temporaryFilePath);
-                }
-                else
-                {
-                    File.Move(temporaryFilePath, _settingsFilePath);
+                    var baseline = _lastLoadedSettings ?? Clone(latest);
+                    merged = MergeChangedProperties(baseline, settings, latest);
                 }
 
-                DeveloperDiagnostics.ConfigureFromSettings(settings, "Settings saved");
+                var json = JsonSerializer.Serialize(merged, SerializerOptions);
+                temporaryFilePath = Path.Combine(directoryPath, $".appsettings.{Guid.NewGuid():N}.tmp");
+                using (var stream = new FileStream(temporaryFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream))
+                {
+                    writer.Write(json);
+                    writer.Flush();
+                    stream.Flush(flushToDisk: true);
+                }
+
+                File.Move(temporaryFilePath, _settingsFilePath, overwrite: true);
+                temporaryFilePath = null;
+                lock (_stateGate) _lastLoadedSettings = Clone(merged);
+
+                DeveloperDiagnostics.ConfigureFromSettings(merged, "Settings saved");
                 DeveloperDiagnostics.LogOperationStop(
                     "Settings",
                     "SaveSettings",
@@ -140,7 +157,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                     additionalProperties: new Dictionary<string, object?>
                     {
                         ["settingsPath"] = _settingsFilePath,
-                        ["developerDiagnosticsEnabled"] = settings.IsDeveloperDiagnosticsEnabled
+                        ["developerDiagnosticsEnabled"] = merged.IsDeveloperDiagnosticsEnabled
                     });
             }
             catch (Exception ex)
@@ -152,6 +169,62 @@ namespace PS7ScriptDesk.Infrastructure.Services
                     ex,
                     additionalProperties: new Dictionary<string, object?> { ["settingsPath"] = _settingsFilePath });
                 throw;
+            }
+            finally
+            {
+                if (temporaryFilePath is not null)
+                {
+                    try { File.Delete(temporaryFilePath); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+
+        private void RememberLoadedSettings(ApplicationSettings settings)
+        {
+            lock (_stateGate) _lastLoadedSettings = Clone(settings);
+        }
+
+        private ApplicationSettings ReadCurrentSettingsForSave()
+        {
+            if (!File.Exists(_settingsFilePath)) return new ApplicationSettings();
+            var json = _readAllText(_settingsFilePath);
+            return string.IsNullOrWhiteSpace(json)
+                ? new ApplicationSettings()
+                : JsonSerializer.Deserialize<ApplicationSettings>(json, SerializerOptions) ?? new ApplicationSettings();
+        }
+
+        private static ApplicationSettings MergeChangedProperties(
+            ApplicationSettings baseline,
+            ApplicationSettings requested,
+            ApplicationSettings latest)
+        {
+            var merged = Clone(latest);
+            foreach (var property in typeof(ApplicationSettings).GetProperties(BindingFlags.Instance | BindingFlags.Public)
+                         .Where(static property => property.CanRead && property.CanWrite))
+            {
+                var baselineJson = JsonSerializer.Serialize(property.GetValue(baseline), property.PropertyType, SerializerOptions);
+                var requestedJson = JsonSerializer.Serialize(property.GetValue(requested), property.PropertyType, SerializerOptions);
+                if (!string.Equals(baselineJson, requestedJson, StringComparison.Ordinal))
+                    property.SetValue(merged, property.GetValue(requested));
+            }
+            return merged;
+        }
+
+        private static ApplicationSettings Clone(ApplicationSettings settings)
+            => JsonSerializer.Deserialize<ApplicationSettings>(JsonSerializer.Serialize(settings, SerializerOptions), SerializerOptions)
+               ?? new ApplicationSettings();
+
+        private static FileStream AcquireSettingsLock(string lockPath)
+        {
+            var deadline = Environment.TickCount64 + 2000;
+            while (true)
+            {
+                try { return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException) when (Environment.TickCount64 < deadline) { Thread.Sleep(25); }
+                if (Environment.TickCount64 >= deadline)
+                    throw new IOException("Timed out waiting for another ScriptDesk instance to save application settings.");
             }
         }
     }

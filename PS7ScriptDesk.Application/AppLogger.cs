@@ -21,10 +21,15 @@ public static class AppLogger
     private const long MaxLogFileBytes = 2 * 1024 * 1024;
     private const int MaxArchiveFiles = 5;
     private static readonly TimeSpan LogRetentionWindow = TimeSpan.FromDays(14);
+    private static readonly string SessionId = Guid.NewGuid().ToString("N");
+    private static readonly int ProcessId = Environment.ProcessId;
     private static readonly string RootDirectory = ApplicationBranding.LocalApplicationDataRoot;
     private static readonly string LogDirectory = Path.Combine(RootDirectory, "Logs");
-    private static readonly string LogPath = Path.Combine(LogDirectory, ApplicationBranding.LogFileName);
+    private static readonly string LogPath = Path.Combine(LogDirectory,
+        $"{Path.GetFileNameWithoutExtension(ApplicationBranding.LogFileName)}-{ProcessId}-{SessionId}.log");
+    private static readonly FileStream? ActiveLogMarker = TryOpenActiveLogMarker();
     private static readonly string EmergencyLogPath = Path.Combine(RootDirectory, "startup-error.log");
+    private static readonly string EmergencyLogLockPath = Path.Combine(RootDirectory, "startup-error.lock");
     private static readonly object EmergencyFileGate = new();
     private static readonly SemaphoreSlim EmergencyFileSemaphore = new(1, 1);
     private static readonly string DebugFlagPath = Path.Combine(RootDirectory, "logging.debug.enabled");
@@ -43,8 +48,6 @@ public static class AppLogger
     });
     private static readonly Task WriterTask;
     private static readonly Task EmergencyWriterTask;
-    private static readonly string SessionId = Guid.NewGuid().ToString("N");
-    private static readonly int ProcessId = Environment.ProcessId;
     private static readonly AppLogLevel MinimumLevel;
     private static int _loggerState;
     private static int _shutdownRequested;
@@ -211,20 +214,27 @@ public static class AppLogger
             {
                 try
                 {
+                    if (filePath.EndsWith(".active", StringComparison.OrdinalIgnoreCase)) continue;
                     var fileInfo = new FileInfo(filePath);
-                    if (fileInfo.LastWriteTimeUtc <= cutoffUtc.UtcDateTime) { fileInfo.Delete(); deletedCount++; }
+                    if (fileInfo.LastWriteTimeUtc <= cutoffUtc.UtcDateTime && !IsActiveLog(filePath)) { fileInfo.Delete(); deletedCount++; }
                 }
                 catch { failedCount++; }
             }
 
-            foreach (var startupErrorPath in Directory.EnumerateFiles(RootDirectory, "startup-error*.log", SearchOption.TopDirectoryOnly))
+            using (var emergencyLock = TryAcquireFileLock(EmergencyLogLockPath))
             {
-                try
+                if (emergencyLock is not null)
                 {
-                    var startupErrorInfo = new FileInfo(startupErrorPath);
-                    if (startupErrorInfo.LastWriteTimeUtc <= cutoffUtc.UtcDateTime) { startupErrorInfo.Delete(); deletedCount++; }
+                    foreach (var startupErrorPath in Directory.EnumerateFiles(RootDirectory, "startup-error*.log", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            var startupErrorInfo = new FileInfo(startupErrorPath);
+                            if (startupErrorInfo.LastWriteTimeUtc <= cutoffUtc.UtcDateTime) { startupErrorInfo.Delete(); deletedCount++; }
+                        }
+                        catch { failedCount++; }
+                    }
                 }
-                catch { failedCount++; }
             }
             EnforceEmergencyArchiveCount();
             return deletedCount == 0 && failedCount == 0
@@ -232,6 +242,33 @@ public static class AppLogger
                 : $"Startup log retention cleanup completed. Deleted={deletedCount}, Failed={failedCount}, RetentionDays={LogRetentionWindow.TotalDays:0}.";
         }
         catch { return "Startup log retention cleanup could not be completed."; }
+    }
+
+    private static FileStream? TryOpenActiveLogMarker()
+    {
+        try
+        {
+            Directory.CreateDirectory(LogDirectory);
+            return new FileStream(LogPath + ".active", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch { return null; }
+    }
+
+    private static bool IsActiveLog(string logPath)
+    {
+        try
+        {
+            using var marker = new FileStream(logPath + ".active", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException) { return true; }
+        catch (UnauthorizedAccessException) { return true; }
+    }
+
+    private static FileStream? TryAcquireFileLock(string path)
+    {
+        try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch { return null; }
     }
 
     private static AppLogLevel ResolveMinimumLevel()
@@ -285,6 +322,7 @@ public static class AppLogger
         await EmergencyFileSemaphore.WaitAsync().ConfigureAwait(false);
         try
         {
+            using var crossProcessLock = await AcquireFileLockAsync(EmergencyLogLockPath).ConfigureAwait(false);
             lock (EmergencyFileGate)
             {
                 _emergencyDirectoryCreate(RootDirectory);
@@ -298,6 +336,21 @@ public static class AppLogger
         finally
         {
             EmergencyFileSemaphore.Release();
+        }
+    }
+
+    private static async Task<FileStream> AcquireFileLockAsync(string path)
+    {
+        var deadline = Environment.TickCount64 + 2000;
+        while (true)
+        {
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(25).ConfigureAwait(false);
+            }
+            if (Environment.TickCount64 >= deadline)
+                throw new IOException("Timed out waiting for the shared emergency log file lock.");
         }
     }
 

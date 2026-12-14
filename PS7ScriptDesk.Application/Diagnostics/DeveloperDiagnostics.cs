@@ -729,6 +729,7 @@ namespace PS7ScriptDesk.Application.Diagnostics
 
             TryRefreshSummaryFile(state);
             _lastCompletedSession = state;
+            state.ReleaseActiveSessionMarker();
         }
 
         private static void WriteSettingChangedEvent(string reason, DeveloperDiagnosticsConfiguration configuration, SessionRuntimeState state)
@@ -1341,12 +1342,23 @@ namespace PS7ScriptDesk.Application.Diagnostics
             {
                 if (Directory.Exists(path))
                 {
+                    using var marker = TryAcquireSessionCleanupMarker(path);
+                    if (marker is null) return;
                     Directory.Delete(path, recursive: true);
                 }
             }
             catch
             {
             }
+        }
+
+        private static FileStream? TryAcquireSessionCleanupMarker(string sessionDirectoryPath)
+        {
+            try
+            {
+                return new FileStream(Path.Combine(sessionDirectoryPath, ".active-session"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch { return null; }
         }
 
         private static void AddDirectoryToArchive(ZipArchive archive, string directoryPath, string archiveRootPath, ISet<string> addedEntryPaths)
@@ -1560,6 +1572,7 @@ namespace PS7ScriptDesk.Application.Diagnostics
                 Channel = channel;
                 CriticalChannel = criticalChannel;
                 StartedUtc = startedUtc;
+                ActiveSessionMarker = new FileStream(Path.Combine(sessionDirectoryPath, ".active-session"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
 
             public string SessionId { get; }
@@ -1587,6 +1600,14 @@ namespace PS7ScriptDesk.Application.Diagnostics
             public string CriticalForensicsPath { get; }
 
             public DateTimeOffset StartedUtc { get; }
+
+            private FileStream? ActiveSessionMarker { get; set; }
+
+            public void ReleaseActiveSessionMarker()
+            {
+                ActiveSessionMarker?.Dispose();
+                ActiveSessionMarker = null;
+            }
 
             public Task? WriterTask { get; set; }
 

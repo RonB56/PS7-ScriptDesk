@@ -486,6 +486,14 @@
                           help:ContextHelp.Key="Editor.Metadata" />
             </MenuItem>
 
+            <MenuItem Header="_Launch" help:ContextHelp.Key="Menu.Launch">
+                <MenuItem Header="New ScriptDesk Session" Click="LaunchScriptDeskSession_Click" />
+                <MenuItem Header="New ScriptDesk Session (Administrator)" Click="LaunchScriptDeskAdministratorSession_Click" />
+                <Separator />
+                <MenuItem Header="New PowerShell Session" Click="LaunchPowerShellSession_Click" />
+                <MenuItem Header="New PowerShell Session (Administrator)" Click="LaunchPowerShellAdministratorSession_Click" />
+            </MenuItem>
+
             <MenuItem Header="_Debug" help:ContextHelp.Key="Debug.Area">
                 <MenuItem Header="_Toggle Breakpoint" Command="{x:Static local:MainWindow.ToggleBreakpointCommand}" InputGestureText="F9" help:ContextHelp.Key="Command.ToggleBreakpoint" />
                 <MenuItem Header="Remove All Breakpoints" Command="{x:Static local:MainWindow.RemoveAllBreakpointsCommand}" help:ContextHelp.Key="Command.RemoveAllBreakpoints" />
