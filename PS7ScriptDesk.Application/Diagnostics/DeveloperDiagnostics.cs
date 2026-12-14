@@ -714,17 +714,45 @@ namespace PS7ScriptDesk.Application.Diagnostics
             {
             }
 
+            var writerTasks = Task.WhenAll(
+                state.WriterTask ?? Task.CompletedTask,
+                state.CriticalWriterTask ?? Task.CompletedTask);
+
             try
             {
-                // High-rate UI forensics fan out to the primary file, category
-                // file, readable log, and periodic summary. Give the writer a
-                // bounded but sufficient drain window before the session package
-                // is considered complete.
-                state.WriterTask?.Wait(TimeSpan.FromSeconds(10));
-                state.CriticalWriterTask?.Wait(TimeSpan.FromSeconds(10));
+                // Bound settings/shutdown latency. If either writer is still
+                // active, finalization continues only after both tasks complete.
+                writerTasks.Wait(TimeSpan.FromSeconds(10));
             }
-            catch
+            catch (AggregateException)
             {
+                // The task completion is inspected by FinalizeStoppedSession so
+                // any unexpected worker fault is recorded before ownership ends.
+            }
+
+            if (writerTasks.IsCompleted)
+            {
+                FinalizeStoppedSession(state, writerTasks);
+                return;
+            }
+
+            state.FinalizationTask = writerTasks.ContinueWith(
+                completed => FinalizeStoppedSession(state, completed),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        private static void FinalizeStoppedSession(SessionRuntimeState state, Task writerTasks)
+        {
+            if (!state.TryBeginFinalization())
+            {
+                return;
+            }
+
+            if (writerTasks.IsFaulted && writerTasks.Exception is { } exception)
+            {
+                AppLogger.Error("DeveloperDiagnostics", "A diagnostics writer faulted before session finalization.", exception.GetBaseException());
             }
 
             TryRefreshSummaryFile(state);
@@ -767,7 +795,7 @@ namespace PS7ScriptDesk.Application.Diagnostics
             }
             finally
             {
-                RefreshSummaryFile();
+                TryRefreshSummaryFile(state);
             }
         }
 
@@ -883,14 +911,17 @@ namespace PS7ScriptDesk.Application.Diagnostics
 
         private static void TryRefreshSummaryFile(SessionRuntimeState state)
         {
-            try
+            lock (state.SummarySyncRoot)
             {
-                _writeAllText(state.SummaryFilePath, BuildSummaryText(state), Encoding.UTF8);
-            }
-            catch (Exception ex)
-            {
-                state.DisableArtifact(state.SummaryFilePath);
-                ReportArtifactFailureOnce(state, "Summary", ex, primaryFailure: false);
+                try
+                {
+                    _writeAllText(state.SummaryFilePath, BuildSummaryText(state), Encoding.UTF8);
+                }
+                catch (Exception ex)
+                {
+                    state.DisableArtifact(state.SummaryFilePath);
+                    ReportArtifactFailureOnce(state, "Summary", ex, primaryFailure: false);
+                }
             }
         }
 
@@ -1603,6 +1634,12 @@ namespace PS7ScriptDesk.Application.Diagnostics
 
             private FileStream? ActiveSessionMarker { get; set; }
 
+            public object SummarySyncRoot { get; } = new();
+
+            private int _finalizationStarted;
+
+            public bool TryBeginFinalization() => Interlocked.Exchange(ref _finalizationStarted, 1) == 0;
+
             public void ReleaseActiveSessionMarker()
             {
                 ActiveSessionMarker?.Dispose();
@@ -1612,6 +1649,8 @@ namespace PS7ScriptDesk.Application.Diagnostics
             public Task? WriterTask { get; set; }
 
             public Task? CriticalWriterTask { get; set; }
+
+            public Task FinalizationTask { get; set; } = Task.CompletedTask;
 
             public long GeneralAcceptedEvents => Volatile.Read(ref _generalAcceptedEvents);
 

@@ -370,6 +370,64 @@ public sealed class DeveloperDiagnosticsReliabilityTests
     }
 
     [Fact]
+    public async Task StopSessionRetainsOwnershipUntilBlockedWriterCompletes()
+    {
+        var diagnosticsType = typeof(DeveloperDiagnostics);
+        var appendField = diagnosticsType.GetField("_appendLine", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var originalAppend = appendField.GetValue(null);
+        using var writerEntered = new ManualResetEventSlim();
+        using var allowWriterToFinish = new ManualResetEventSlim();
+        Task? writerTask = null;
+
+        try
+        {
+            StartDiagnostics("Blocked writer finalization test");
+            var sessionDirectory = DeveloperDiagnostics.CurrentSessionDirectory!;
+            var state = diagnosticsType.GetField("_sessionState", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            writerTask = (Task)state.GetType().GetProperty("WriterTask")!.GetValue(state)!;
+            appendField.SetValue(null, (Action<string, string>)((path, line) =>
+            {
+                if (path.EndsWith("developer-diagnostics.ndjson", StringComparison.OrdinalIgnoreCase))
+                {
+                    writerEntered.Set();
+                    if (!allowWriterToFinish.Wait(TimeSpan.FromSeconds(30)))
+                        throw new TimeoutException("The controlled diagnostics writer was not released.");
+                }
+
+                File.AppendAllText(path, line + Environment.NewLine);
+            }));
+
+            DeveloperDiagnostics.LogInfo("Reliability", "Blocked general writer finalization marker.");
+            Assert.True(writerEntered.Wait(TimeSpan.FromSeconds(5)), "The general diagnostics writer did not enter the controlled write.");
+
+            StopDiagnostics();
+
+            var activeMarkerPath = Path.Combine(sessionDirectory, ".active-session");
+            Assert.False(CanOpenExclusive(activeMarkerPath), "The session ownership marker was released while a writer was still active.");
+
+            var finalizationTask = (Task)state.GetType().GetProperty("FinalizationTask")!.GetValue(state)!;
+            allowWriterToFinish.Set();
+            await writerTask.WaitAsync(TimeSpan.FromSeconds(15));
+            await finalizationTask.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.True(CanOpenExclusive(activeMarkerPath), "The session ownership marker was not released after both writers completed.");
+
+            var persistedEvents = await File.ReadAllTextAsync(Path.Combine(sessionDirectory, "developer-diagnostics.ndjson"));
+            var summary = await File.ReadAllTextAsync(Path.Combine(sessionDirectory, "diagnostics-summary.txt"));
+            Assert.Contains("Blocked general writer finalization marker.", persistedEvents, StringComparison.Ordinal);
+            Assert.Contains("Blocked general writer finalization marker.", summary, StringComparison.Ordinal);
+        }
+        finally
+        {
+            allowWriterToFinish.Set();
+            appendField.SetValue(null, originalAppend);
+            if (DeveloperDiagnostics.IsEnabled)
+                StopDiagnostics();
+            if (writerTask is not null)
+                await writerTask.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+    }
+
+    [Fact]
     public async Task CriticalForensics_SanitizeNonFiniteMeasurementValues()
     {
         StartDiagnostics("Critical non-finite measurement test");
@@ -456,6 +514,19 @@ public sealed class DeveloperDiagnosticsReliabilityTests
         }
 
         Assert.True(condition(), "Expected diagnostics state transition was not observed within one second.");
+    }
+
+    private static bool CanOpenExclusive(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
     }
 
     private static int CountOccurrences(string text, string value)

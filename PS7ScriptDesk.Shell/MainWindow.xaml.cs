@@ -6472,11 +6472,11 @@ namespace PS7ScriptDesk.Shell
             }
         }
 
-        private void LaunchScriptDeskSession_Click(object sender, RoutedEventArgs e)
-            => PresentSessionLaunchResult(_sessionLaunchService.LaunchScriptDesk(administrator: false));
+        private async void LaunchScriptDeskSession_Click(object sender, RoutedEventArgs e)
+            => PresentSessionLaunchResult(await _sessionLaunchService.LaunchScriptDeskAsync(administrator: false));
 
-        private void LaunchScriptDeskAdministratorSession_Click(object sender, RoutedEventArgs e)
-            => PresentSessionLaunchResult(_sessionLaunchService.LaunchScriptDesk(administrator: true));
+        private async void LaunchScriptDeskAdministratorSession_Click(object sender, RoutedEventArgs e)
+            => PresentSessionLaunchResult(await _sessionLaunchService.LaunchScriptDeskAsync(administrator: true));
 
         private void LaunchPowerShellSession_Click(object sender, RoutedEventArgs e)
             => PresentSessionLaunchResult(_sessionLaunchService.LaunchPowerShell(ViewModel?.EffectiveRuntimeExecutablePath, administrator: false));

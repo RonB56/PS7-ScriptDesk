@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using PS7ScriptDesk.Application.Diagnostics;
 
@@ -349,17 +350,26 @@ public sealed class AppLoggerReliabilityTests
 
     private static async Task RunInIsolatedProcessAsync([CallerMemberName] string? testName = null)
     {
-        var repositoryRoot = FindRepositoryRoot();
-        var projectPath = Path.Combine(repositoryRoot, "PS7ScriptDesk.Tests", "PS7ScriptDesk.Tests.csproj");
-        var startInfo = new ProcessStartInfo("dotnet")
+        var context = ResolveIsolatedTestContext();
+        var startInfo = new ProcessStartInfo(context.DotNetExecutable)
         {
-            WorkingDirectory = repositoryRoot,
+            WorkingDirectory = context.RepositoryRoot,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false
         };
         startInfo.ArgumentList.Add("test");
-        startInfo.ArgumentList.Add(projectPath);
+        startInfo.ArgumentList.Add(context.ProjectPath);
+        startInfo.ArgumentList.Add("--configuration");
+        startInfo.ArgumentList.Add(context.Configuration);
+        startInfo.ArgumentList.Add("-p:Platform=" + context.Platform);
+        startInfo.ArgumentList.Add("-p:PlatformTarget=" + context.PlatformTarget);
+        if (!string.IsNullOrWhiteSpace(context.RuntimeIdentifier))
+        {
+            startInfo.ArgumentList.Add("--runtime");
+            startInfo.ArgumentList.Add(context.RuntimeIdentifier);
+        }
+
         startInfo.ArgumentList.Add("--no-restore");
         startInfo.ArgumentList.Add("--no-build");
         startInfo.ArgumentList.Add("--filter");
@@ -370,11 +380,109 @@ public sealed class AppLoggerReliabilityTests
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start isolated AppLogger test process.");
         var outputTask = process.StandardOutput.ReadToEndAsync();
         var errorTask = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        var output = await outputTask;
-        var error = await errorTask;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // The child exited between the timeout and process-tree check.
+            }
 
-        Assert.True(process.ExitCode == 0, $"Isolated AppLogger test failed.\n{output}\n{error}");
+            try
+            {
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (TimeoutException ex)
+            {
+                throw new TimeoutException($"Isolated AppLogger child did not exit after process-tree cleanup. Command: {context.CommandDescription}", ex);
+            }
+
+            var timedOutOutput = await outputTask.WaitAsync(TimeSpan.FromSeconds(5));
+            var timedOutError = await errorTask.WaitAsync(TimeSpan.FromSeconds(5));
+            throw new TimeoutException(
+                $"Isolated AppLogger child exceeded 45 seconds and was terminated. ExitCode={process.ExitCode}. Command: {context.CommandDescription}\n{timedOutOutput}\n{timedOutError}");
+        }
+
+        var output = await outputTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var error = await errorTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Console.WriteLine($"Isolated AppLogger child command: {context.CommandDescription}; ExitCode={process.ExitCode}");
+
+        Assert.True(process.ExitCode == 0, $"Isolated AppLogger child exited with code {process.ExitCode}. Command: {context.CommandDescription}\n{output}\n{error}");
+    }
+
+    private static IsolatedTestContext ResolveIsolatedTestContext()
+    {
+        var repositoryRoot = FindRepositoryRoot();
+        var projectPath = Path.Combine(repositoryRoot, "PS7ScriptDesk.Tests", "PS7ScriptDesk.Tests.csproj");
+        var outputDirectory = Path.GetFullPath(AppContext.BaseDirectory);
+        var binDirectory = Path.Combine(repositoryRoot, "PS7ScriptDesk.Tests", "bin");
+        var relativeOutputPath = Path.GetRelativePath(binDirectory, outputDirectory);
+        var pathSegments = relativeOutputPath.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        var configurationIndex = Array.FindIndex(pathSegments, segment =>
+            string.Equals(segment, "Debug", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(segment, "Release", StringComparison.OrdinalIgnoreCase));
+        if (configurationIndex < 0 || pathSegments.Length <= configurationIndex + 1)
+            throw new InvalidOperationException($"Could not resolve the active test configuration from the loaded test artifact directory: {outputDirectory}");
+
+        var platform = configurationIndex == 0 ? "AnyCPU" : pathSegments[configurationIndex - 1];
+        var configuration = pathSegments[configurationIndex];
+        var runtimeIdentifier = pathSegments.Length > configurationIndex + 2
+            ? pathSegments[configurationIndex + 2]
+            : ResolveRuntimeIdentifierFromDeps(outputDirectory);
+        var platformTarget = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.X64 => "x64",
+            Architecture.Arm64 => "ARM64",
+            Architecture.X86 => "x86",
+            _ => throw new PlatformNotSupportedException($"Unsupported AppLogger testhost architecture: {RuntimeInformation.ProcessArchitecture}.")
+        };
+
+        var assemblyPath = typeof(AppLoggerReliabilityTests).Assembly.Location;
+        var requiredArtifacts = new[]
+        {
+            assemblyPath,
+            Path.Combine(outputDirectory, "PS7ScriptDesk.Tests.deps.json"),
+            Path.Combine(outputDirectory, "PS7ScriptDesk.Tests.runtimeconfig.json"),
+            Path.Combine(outputDirectory, "testhost.runtimeconfig.json"),
+            Path.Combine(outputDirectory, "testhost.exe")
+        };
+        var missingArtifact = requiredArtifacts.FirstOrDefault(path => !File.Exists(path));
+        if (missingArtifact is not null)
+            throw new FileNotFoundException($"The active {configuration} {platform}/{runtimeIdentifier} test artifacts are incomplete.", missingArtifact);
+
+        var runtimeDirectory = new DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory());
+        var dotnetRoot = runtimeDirectory.Parent?.Parent?.Parent
+            ?? throw new InvalidOperationException($"Could not resolve the active .NET runtime root from {runtimeDirectory.FullName}.");
+        var dotnetExecutable = Path.Combine(dotnetRoot.FullName, "dotnet.exe");
+        if (!File.Exists(dotnetExecutable))
+            throw new FileNotFoundException("The dotnet host beside the active test runtime was not found.", dotnetExecutable);
+
+        var description = $"\"{dotnetExecutable}\" test \"{projectPath}\" --configuration {configuration} -p:Platform={platform} -p:PlatformTarget={platformTarget}" +
+            (string.IsNullOrWhiteSpace(runtimeIdentifier) ? string.Empty : $" --runtime {runtimeIdentifier}") +
+            " --no-restore --no-build --filter FullyQualifiedName=PS7ScriptDesk.Tests.AppLoggerReliabilityTests.<current-test>";
+        return new IsolatedTestContext(repositoryRoot, projectPath, dotnetExecutable, configuration, platform, platformTarget, runtimeIdentifier, description);
+    }
+
+    private static string? ResolveRuntimeIdentifierFromDeps(string outputDirectory)
+    {
+        var depsPath = Path.Combine(outputDirectory, "PS7ScriptDesk.Tests.deps.json");
+        using var stream = File.OpenRead(depsPath);
+        using var document = System.Text.Json.JsonDocument.Parse(stream);
+        var targetName = document.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString();
+        if (string.IsNullOrWhiteSpace(targetName))
+            throw new InvalidDataException($"The active test dependency manifest has no runtime target: {depsPath}");
+
+        var separator = targetName.LastIndexOf('/');
+        return separator >= 0 && separator < targetName.Length - 1 ? targetName[(separator + 1)..] : null;
     }
 
     private static string FindRepositoryRoot()
@@ -389,6 +497,16 @@ public sealed class AppLoggerReliabilityTests
 
         throw new DirectoryNotFoundException("Could not locate the PS7 ScriptDesk repository root for an isolated AppLogger test.");
     }
+
+    private sealed record IsolatedTestContext(
+        string RepositoryRoot,
+        string ProjectPath,
+        string DotNetExecutable,
+        string Configuration,
+        string Platform,
+        string PlatformTarget,
+        string? RuntimeIdentifier,
+        string CommandDescription);
 
     private static async Task WaitForAsync(Func<bool> condition)
     {
