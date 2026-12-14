@@ -27,7 +27,12 @@ public sealed class PsesProductionAdapterContractTests
             "2025.4.0");
 
         Assert.Contains("Visual Studio Code Host", arguments);
-        Assert.Contains("Microsoft.PS7ScriptDesk", arguments);
+        var hostNameIndex = Array.IndexOf(arguments.ToArray(), "-HostName");
+        var profileIdIndex = Array.IndexOf(arguments.ToArray(), "-HostProfileId");
+        Assert.True(hostNameIndex >= 0);
+        Assert.True(profileIdIndex >= 0);
+        Assert.Equal("Visual Studio Code Host", arguments[hostNameIndex + 1]);
+        Assert.Equal("PS7ScriptDesk", arguments[profileIdIndex + 1]);
         Assert.DoesNotContain("Microsoft.VSCode", arguments);
         Assert.Contains("-EnableConsoleRepl", arguments);
     }

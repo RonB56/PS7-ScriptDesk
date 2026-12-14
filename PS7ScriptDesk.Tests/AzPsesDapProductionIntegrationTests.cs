@@ -507,7 +507,7 @@ public sealed class AzPsesDapProductionIntegrationTests
         var userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
         var profilePath = string.IsNullOrWhiteSpace(userProfile)
             ? null
-            : Path.Combine(userProfile, "Documents", "PowerShell", "Microsoft.PS7ScriptDesk_profile.ps1");
+            : Path.Combine(userProfile, "Documents", "PowerShell", "PS7ScriptDesk_profile.ps1");
         var profileLoadState = loadProfilesAtStartup ? "1|True" : "|False";
         using var service = new PsesOwnedInteractiveSessionService(
             experimentalRunFileBridge: null,

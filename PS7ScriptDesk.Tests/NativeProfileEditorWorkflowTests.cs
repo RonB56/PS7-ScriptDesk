@@ -92,12 +92,32 @@ public sealed class NativeProfileEditorWorkflowTests
     }
 
     [Fact]
+    public async Task CreatingNewHostProfileLeavesPriorScriptDeskProfileFileUnchanged()
+    {
+        using var fixture = new ProfileFixture();
+        var path = fixture.ProfilePath("prior-name", createParent: false);
+        var parent = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(parent);
+        var priorPath = Path.Combine(parent, "Microsoft.PS7ScriptDesk_profile.ps1");
+        const string priorContent = "function Get-PriorScriptDeskProfileValue { 'keep this file' }\r\n";
+        await File.WriteAllTextAsync(priorPath, priorContent);
+
+        var result = await RunApprovedOpenAsync(path);
+
+        Assert.True(result.Result);
+        Assert.Equal([Path.GetFullPath(path)], result.OpenedPaths);
+        Assert.True(File.Exists(path));
+        Assert.Equal(string.Empty, await File.ReadAllTextAsync(path));
+        Assert.Equal(priorContent, await File.ReadAllTextAsync(priorPath));
+    }
+
+    [Fact]
     public async Task FilesystemFailureIsReportedAndDoesNotOpenMissingProfile()
     {
         using var fixture = new ProfileFixture();
         var conflictingFile = Path.Combine(fixture.Root, "parent-is-a-file");
         await File.WriteAllTextAsync(conflictingFile, "preserve");
-        var path = Path.Combine(conflictingFile, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var path = Path.Combine(conflictingFile, "PS7ScriptDesk_profile.ps1");
         Exception? reported = null;
         string? reportedPath = null;
         var openCount = 0;
@@ -227,7 +247,7 @@ public sealed class NativeProfileEditorWorkflowTests
             var parent = Path.Combine(Root, name, "Documents", "PowerShell");
             if (createParent)
                 Directory.CreateDirectory(parent);
-            return Path.Combine(parent, "Microsoft.PS7ScriptDesk_profile.ps1");
+            return Path.Combine(parent, "PS7ScriptDesk_profile.ps1");
         }
 
         public void Dispose()

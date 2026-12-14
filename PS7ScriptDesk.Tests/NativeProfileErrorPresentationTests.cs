@@ -8,7 +8,7 @@ public sealed class NativeProfileErrorPresentationTests
     [Fact]
     public void CreateFailureExplainsOperationDestinationAndPossibleWindowsSecurityRestriction()
     {
-        const string path = @"C:\Users\sample\Documents\PowerShell\Microsoft.PS7ScriptDesk_profile.ps1";
+        const string path = @"C:\Users\sample\Documents\PowerShell\PS7ScriptDesk_profile.ps1";
         var exception = new UnauthorizedAccessException("Access denied.");
 
         var message = NativeProfileErrorPresentation.FormatFailure("create the PowerShell profile", path, exception);
@@ -24,7 +24,7 @@ public sealed class NativeProfileErrorPresentationTests
     [Fact]
     public void DiagnosticPropertiesCaptureOperationPathAndHResultWithoutProfileContents()
     {
-        const string path = @"C:\Profiles\Microsoft.PS7ScriptDesk_profile.ps1";
+        const string path = @"C:\Profiles\PS7ScriptDesk_profile.ps1";
         var exception = new IOException("Filesystem detail.");
 
         var properties = NativeProfileErrorPresentation.CreateDiagnosticProperties("create the PowerShell profile", path, exception);

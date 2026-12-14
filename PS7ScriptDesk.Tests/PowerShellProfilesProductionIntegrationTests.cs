@@ -36,11 +36,15 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         var powerShellHome = Path.GetDirectoryName(runtime!.LaunchExecutablePath)!;
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(powerShellHome), StringComparison.OrdinalIgnoreCase);
         var allUsersAllHostsProfile = Path.Combine(powerShellHome, "profile.ps1");
-        var allUsersCurrentHostProfile = Path.Combine(powerShellHome, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var allUsersCurrentHostProfile = Path.Combine(powerShellHome, "PS7ScriptDesk_profile.ps1");
+        var previousAllUsersCurrentHostProfile = Path.Combine(powerShellHome, "Microsoft.PS7ScriptDesk_profile.ps1");
         var otherHostAllUsersProfile = Path.Combine(powerShellHome, "Microsoft.PowerShell_profile.ps1");
         var allHostsProfile = Path.Combine(userProfileDirectory, "profile.ps1");
-        var currentHostProfile = Path.Combine(userProfileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(userProfileDirectory, "PS7ScriptDesk_profile.ps1");
+        var previousCurrentUserCurrentHostProfile = Path.Combine(userProfileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
         var otherHostCurrentUserProfile = Path.Combine(userProfileDirectory, "Microsoft.PowerShell_profile.ps1");
+        const string previousAllUsersContent = "$global:SDPreviousAllUsersScriptDeskProfileRan = $true\n# preserve prior all-users host profile\n";
+        const string previousCurrentUserContent = "$global:SDPreviousCurrentUserScriptDeskProfileRan = $true\n# preserve prior current-user host profile\n";
         var referencedProfile = Path.Combine(fixtureRoot!, "compatible-shared-profile.ps1");
         var profileModuleRoot = Path.Combine(fixtureRoot!, "SDProfileModule");
         var profileModule = Path.Combine(profileModuleRoot, "SDProfileModule.psm1");
@@ -50,11 +54,15 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Directory.CreateDirectory(userProfileDirectory);
         Assert.False(File.Exists(allUsersAllHostsProfile));
         Assert.False(File.Exists(allUsersCurrentHostProfile));
+        Assert.False(File.Exists(previousAllUsersCurrentHostProfile));
         Assert.False(File.Exists(otherHostAllUsersProfile));
         Assert.False(File.Exists(allHostsProfile));
         Assert.False(File.Exists(currentHostProfile));
+        Assert.False(File.Exists(previousCurrentUserCurrentHostProfile));
         Assert.False(File.Exists(otherHostCurrentUserProfile));
 
+        await File.WriteAllTextAsync(previousAllUsersCurrentHostProfile, previousAllUsersContent);
+        await File.WriteAllTextAsync(previousCurrentUserCurrentHostProfile, previousCurrentUserContent);
         await File.WriteAllTextAsync(otherHostAllUsersProfile, "$global:SDOtherHostProfileRan = $true\n");
         await File.WriteAllTextAsync(otherHostCurrentUserProfile, "$global:SDOtherHostProfileRan = $true\n");
         await File.WriteAllTextAsync(referencedProfile,
@@ -140,9 +148,9 @@ public sealed class PowerShellProfilesProductionIntegrationTests
             stages.Add(new { stage = "execution-boundary-runtime", pid = service.ProcessId, path = runtime.LaunchExecutablePath, output = runtimeIdentity });
 
             var systemProfiles = await RunConsoleMarkerAsync(service, output,
-                "Write-Output ('PROFILE_PATHS=' + [string]($PROFILE.AllUsersAllHosts -eq '" + allUsersAllHostsProfile.Replace("'", "''", StringComparison.Ordinal) + "') + ',' + [string]($PROFILE.AllUsersCurrentHost -eq '" + allUsersCurrentHostProfile.Replace("'", "''", StringComparison.Ordinal) + "') + ',' + [string]($PROFILE.CurrentUserAllHosts -eq '" + allHostsProfile.Replace("'", "''", StringComparison.Ordinal) + "') + ',' + [string]($PROFILE.CurrentUserCurrentHost -eq '" + currentHostProfile.Replace("'", "''", StringComparison.Ordinal) + "'))",
+                "Write-Output ('PROFILE_PATHS=' + [string]($PROFILE.AllUsersAllHosts -eq '" + allUsersAllHostsProfile.Replace("'", "''", StringComparison.Ordinal) + "') + ',' + [string]($PROFILE.AllUsersCurrentHost -eq '" + allUsersCurrentHostProfile.Replace("'", "''", StringComparison.Ordinal) + "') + ',' + [string]($PROFILE.CurrentUserAllHosts -eq '" + allHostsProfile.Replace("'", "''", StringComparison.Ordinal) + "') + ',' + [string]($PROFILE.CurrentUserCurrentHost -eq '" + currentHostProfile.Replace("'", "''", StringComparison.Ordinal) + "') + ',' + [string]([string]$PROFILE -eq $PROFILE.CurrentUserCurrentHost))",
                 "PROFILE_PATHS=");
-            Assert.Contains("PROFILE_PATHS=True,True,True,True", systemProfiles, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("PROFILE_PATHS=True,True,True,True,True", systemProfiles, StringComparison.OrdinalIgnoreCase);
             stages.Add(new { stage = "native-profile-object-exposes-all-four-task-local-scope-paths", output = systemProfiles });
 
             await service.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20));
@@ -153,9 +161,11 @@ public sealed class PowerShellProfilesProductionIntegrationTests
             var generation = service.CurrentSessionGeneration;
             var processId = service.ProcessId;
             var loaded = await RunConsoleMarkerAsync(service, output,
-                "Write-Output ('PROFILE_STATE=' + $global:SDProfileAllUsersAllHostsCount + '|' + $global:SDProfileAllUsersCurrentHostCount + '|' + $global:SDProfileAllHostsCount + '|' + $global:SDProfileHostCount + '|' + ($global:SDProfileOrder -join ',') + '|' + $global:SDProfileScopePrecedence + '|' + [string]($null -ne (Get-Command Get-SDProfileValue -ErrorAction SilentlyContinue)) + '|' + [string]($null -ne (Get-Alias sdprofile -ErrorAction SilentlyContinue)) + '|' + [string]($null -ne (Get-Command Get-SDProfileModuleValue -ErrorAction SilentlyContinue)) + '|' + [string]($env:SD_PROFILE_ENVIRONMENT -eq 'CurrentUserAllHosts') + '|' + [string]($null -ne (Get-PSDrive SDProfile -ErrorAction SilentlyContinue)) + '|' + [string]($null -ne (Get-Command Get-SDReferencedProfileValue -ErrorAction SilentlyContinue)) + '|' + [string]($null -eq $global:SDOtherHostProfileRan))",
+                "Write-Output ('PROFILE_STATE=' + $global:SDProfileAllUsersAllHostsCount + '|' + $global:SDProfileAllUsersCurrentHostCount + '|' + $global:SDProfileAllHostsCount + '|' + $global:SDProfileHostCount + '|' + ($global:SDProfileOrder -join ',') + '|' + $global:SDProfileScopePrecedence + '|' + [string]($null -ne (Get-Command Get-SDProfileValue -ErrorAction SilentlyContinue)) + '|' + [string]($null -ne (Get-Alias sdprofile -ErrorAction SilentlyContinue)) + '|' + [string]($null -ne (Get-Command Get-SDProfileModuleValue -ErrorAction SilentlyContinue)) + '|' + [string]($env:SD_PROFILE_ENVIRONMENT -eq 'CurrentUserAllHosts') + '|' + [string]($null -ne (Get-PSDrive SDProfile -ErrorAction SilentlyContinue)) + '|' + [string]($null -ne (Get-Command Get-SDReferencedProfileValue -ErrorAction SilentlyContinue)) + '|' + [string]($null -eq $global:SDOtherHostProfileRan) + '|' + [string]($null -eq $global:SDPreviousAllUsersScriptDeskProfileRan) + '|' + [string]($null -eq $global:SDPreviousCurrentUserScriptDeskProfileRan))",
                 "PROFILE_STATE=");
-            Assert.Equal("PROFILE_STATE=1|1|1|1|AllUsersAllHosts,AllUsersCurrentHost,CurrentUserAllHosts,CurrentUserCurrentHost|CurrentUserCurrentHost|True|True|True|True|True|True|True", loaded);
+            Assert.Equal("PROFILE_STATE=1|1|1|1|AllUsersAllHosts,AllUsersCurrentHost,CurrentUserAllHosts,CurrentUserCurrentHost|CurrentUserCurrentHost|True|True|True|True|True|True|True|True|True", loaded);
+            Assert.Equal(previousAllUsersContent, await File.ReadAllTextAsync(previousAllUsersCurrentHostProfile));
+            Assert.Equal(previousCurrentUserContent, await File.ReadAllTextAsync(previousCurrentUserCurrentHostProfile));
             stages.Add(new { stage = "native-four-scope-load-order-precedence-and-imported-state", generation, processId, output = loaded });
 
             var readLineOptionState = await RunConsoleMarkerAsync(service, output,
@@ -373,7 +383,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
         var allHostsProfile = Path.Combine(profileDirectory, "profile.ps1");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var zoneIdentifier = currentHostProfile + ":Zone.Identifier";
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_POLICY_EVIDENCE_PATH");
         var output = new ConcurrentQueue<string>();
@@ -435,7 +445,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
         var allHostsProfile = Path.Combine(profileDirectory, "profile.ps1");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_POLICY_EVIDENCE_PATH");
         var originalProcessPolicy = Environment.GetEnvironmentVariable("PSExecutionPolicyPreference");
         var localProcessData = Path.Combine(fixtureRoot!, "application-data-all-signed-policy");
@@ -494,7 +504,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(userProfile!), StringComparison.OrdinalIgnoreCase);
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_RESTRICTED_EVIDENCE_PATH");
         var profileLoadMode = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_LOAD_MODE");
         var loadProfilesAtStartup = !string.Equals(profileLoadMode, "disabled", StringComparison.OrdinalIgnoreCase);
@@ -598,7 +608,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(userProfile!), StringComparison.OrdinalIgnoreCase);
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var enteredPath = Path.Combine(fixtureRoot!, "hanging-profile-entered.marker");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_ACTIVE_RECOVERY_EVIDENCE_PATH");
         var localProcessData = Path.Combine(fixtureRoot!, "application-data-active-recovery");
@@ -697,7 +707,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(userProfile!), StringComparison.OrdinalIgnoreCase);
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_RECOVERY_EVIDENCE_PATH");
         var localProcessData = Path.Combine(fixtureRoot!, "application-data-recovery");
         var output = new ConcurrentQueue<string>();
@@ -806,7 +816,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(fixtureRoot!), StringComparison.OrdinalIgnoreCase);
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(userProfile!), StringComparison.OrdinalIgnoreCase);
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_ERRORS_EVIDENCE_PATH");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-profile-errors");
         var output = new ConcurrentQueue<string>();
@@ -929,7 +939,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(fixtureRoot!), StringComparison.OrdinalIgnoreCase);
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(userProfile!), StringComparison.OrdinalIgnoreCase);
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var profileCountPath = Path.Combine(fixtureRoot!, "runtime-switch-profile-count.txt");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_RUNTIME_SWITCH_EVIDENCE_PATH");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-runtime-switch");
@@ -1003,7 +1013,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.False(string.IsNullOrWhiteSpace(userProfile));
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var enteredPath = Path.Combine(fixtureRoot!, "interactive-profile-entered.marker");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_INTERACTIVE_EVIDENCE_PATH");
         var profileLoadMode = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_LOAD_MODE");
@@ -1099,7 +1109,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(userProfile!), StringComparison.OrdinalIgnoreCase);
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var enteredPath = Path.Combine(fixtureRoot!, "secure-interactive-profile-entered.marker");
         var secureResultPath = Path.Combine(fixtureRoot!, "secure-interactive-profile-result.marker");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_SECURE_INTERACTIVE_EVIDENCE_PATH");
@@ -1195,7 +1205,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(fixtureRoot!), StringComparison.OrdinalIgnoreCase);
         Assert.StartsWith(taskRoot + Path.DirectorySeparatorChar, Path.GetFullPath(userProfile!), StringComparison.OrdinalIgnoreCase);
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var enteredPath = Path.Combine(fixtureRoot!, "secure-cancel-profile-entered.marker");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_SECURE_CANCEL_EVIDENCE_PATH");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-secure-cancel-profile");
@@ -1276,7 +1286,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.False(string.IsNullOrWhiteSpace(userProfile));
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_SLOW_EVIDENCE_PATH");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-slow-profile");
         var output = new ConcurrentQueue<string>();
@@ -1339,7 +1349,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.False(string.IsNullOrWhiteSpace(userProfile));
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_EXIT_EVIDENCE_PATH");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-exit-profile");
         var output = new ConcurrentQueue<string>();
@@ -1411,7 +1421,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         Assert.False(string.IsNullOrWhiteSpace(userProfile));
 
         var profileDirectory = Path.Combine(userProfile!, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var enteredPath = Path.Combine(fixtureRoot!, "shutdown-during-profile-entered.marker");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_SHUTDOWN_EVIDENCE_PATH");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-shutdown-profile");
@@ -1502,7 +1512,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
 
         var protectedUserProfile = Path.Combine(programFiles, "PS7ScriptDesk Profile Fixture");
         var profileDirectory = Path.Combine(protectedUserProfile, "Documents", "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-protected-profile");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_PROTECTED_PATH_EVIDENCE_PATH");
         var output = new ConcurrentQueue<string>();
@@ -1572,7 +1582,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         var unreachableUserProfile = Path.Combine(fixtureRoot!, "inaccessible-user-profile");
         var documentsPath = Path.Combine(unreachableUserProfile, "Documents");
         var profileDirectory = Path.Combine(documentsPath, "PowerShell");
-        var currentHostProfile = Path.Combine(profileDirectory, "Microsoft.PS7ScriptDesk_profile.ps1");
+        var currentHostProfile = Path.Combine(profileDirectory, "PS7ScriptDesk_profile.ps1");
         var evidencePath = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PROFILE_INACCESSIBLE_EVIDENCE_PATH");
         var processDataRoot = Path.Combine(fixtureRoot!, "application-data-inaccessible-profile");
         var output = new ConcurrentQueue<string>();

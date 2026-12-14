@@ -4009,7 +4009,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             // failures.  Keep the launch contract interactive, as the maintained
             // VS Code PSES host does.
             "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", startScript,
-            "-HostName", "Visual Studio Code Host", "-HostProfileId", "Microsoft.PS7ScriptDesk", "-HostVersion", hostVersion,
+            "-HostName", "Visual Studio Code Host", "-HostProfileId", "PS7ScriptDesk", "-HostVersion", hostVersion,
             "-BundledModulesPath", root, "-EnableConsoleRepl", "-SessionDetailsPath", sessionDetailsPath,
             "-LogPath", logDirectory, "-LogLevel", DeveloperDiagnostics.IsEnabled ? "Debug" : "Warning"
         };

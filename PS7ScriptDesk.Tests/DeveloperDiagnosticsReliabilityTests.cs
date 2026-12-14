@@ -46,7 +46,7 @@ public sealed class DeveloperDiagnosticsReliabilityTests
 
             var properties = NativeProfileErrorPresentation.CreateDiagnosticProperties(
                 "create the PowerShell profile",
-                @"C:\Profiles\Microsoft.PS7ScriptDesk_profile.ps1",
+                @"C:\Profiles\PS7ScriptDesk_profile.ps1",
                 exception);
             var createEvent = typeof(DeveloperDiagnostics).GetMethod("CreateEvent", BindingFlags.NonPublic | BindingFlags.Static)!;
             var diagnosticEvent = createEvent.Invoke(null,
@@ -67,7 +67,7 @@ public sealed class DeveloperDiagnosticsReliabilityTests
             Assert.Equal("System.IO.IOException", eventType.GetProperty("ExceptionType")!.GetValue(diagnosticEvent));
             Assert.Contains("Profile destination is unavailable.", (string)eventType.GetProperty("ExceptionMessage")!.GetValue(diagnosticEvent)!, StringComparison.Ordinal);
             Assert.False(string.IsNullOrWhiteSpace((string?)eventType.GetProperty("ExceptionStackTrace")!.GetValue(diagnosticEvent)));
-            Assert.Equal(@"C:\Profiles\Microsoft.PS7ScriptDesk_profile.ps1", eventProperties["profilePath"]);
+            Assert.Equal(@"C:\Profiles\PS7ScriptDesk_profile.ps1", eventProperties["profilePath"]);
             Assert.Equal($"0x{exception.HResult:X8}", eventProperties["hResult"]);
             var exceptionDetails = (IReadOnlyDictionary<string, object?>)eventType.GetProperty("ExceptionDetails")!.GetValue(diagnosticEvent)!;
             Assert.Equal($"0x{exception.HResult:X8}", exceptionDetails["hResult"]);
