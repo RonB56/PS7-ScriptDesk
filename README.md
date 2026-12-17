@@ -8,7 +8,7 @@
 
 ![PowerShell](https://img.shields.io/badge/PowerShell-7.x-0078D4?style=flat-square&logo=powershell&logoColor=white) ![Windows](https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square) ![License](https://img.shields.io/badge/License-Freeware-226B45?style=flat-square)
 
-[Overview](#overview) · [Features](#features) · [Screenshots](#a-closer-look) · [EXE Export](#exe-export) · [REST API Export](#rest-api-export) · [Installation](#installation) · [Support](#support) · [License](#license)
+[Overview](#overview) · [Development News](#latest-development-news) · [Features](#features) · [Screenshots](#a-closer-look) · [EXE Export](#exe-export) · [REST API Export](#rest-api-export) · [Installation](#installation) · [Support](#support) · [License](#license)
 
 </div>
 
@@ -23,6 +23,44 @@ PS7 ScriptDesk brings the familiar integrated scripting workflow of Windows Powe
 Develop scripts, test automation, troubleshoot problems and package supported scripts for deployment without switching between separate development tools.
 
 <a href="png/Screenshots/MainWindow-Dark.png"><img src="png/Screenshots/MainWindow-Dark.png" alt="PS7 ScriptDesk dark theme with PowerShell script and integrated console" width="100%"></a>
+
+## Latest Development News
+
+**December 17, 2026 — Remote PowerShell Development and Administration**
+
+One of the most significant upgrades to PS7 ScriptDesk is approaching completion: integrated remote PowerShell development and administration.
+
+The objective is to provide the familiar PowerShell ISE experience while working directly with remote computers, without requiring users to leave the ScriptDesk environment.
+
+### Remote PowerShell capabilities
+
+- Native PowerShell remoting integration over SSH.
+- Graphical connection management with persistent, searchable saved connections and quick access to recently connected computers.
+- Integrated Connect/Disconnect controls and prominent identification of the active remote computer.
+- Automatic recognition of manually established PowerShell remote sessions.
+- Interactive remote PowerShell console and execution of selected PowerShell code on the connected remote computer.
+- Remote filesystem browsing and navigation.
+- Opening, editing and saving remote PowerShell scripts.
+- Remote file and directory management.
+- Remote file properties, Linux ownership and access control list (ACL) management.
+- Protection against unintended local execution or saving of remote documents.
+- Remote connection interruption, disconnection and recovery handling.
+
+Development testing has included live connections to a Linux-based Raspberry Pi running PowerShell 7.7.1, with extensive testing of remote execution, filesystem operations, connection management and Linux permissions. The initial remote PowerShell foundation successfully completed 83 acceptance tests, and the latest focused Linux ACL acceptance testing has passed.
+
+Additional verification, reliability testing and final release preparation are underway. Windows PowerShell remoting through WinRM requires further endpoint validation.
+
+**Release status:** Remote PowerShell development is undergoing verification and has not yet been announced as a public release. The Microsoft Store download continues to provide the currently released version.
+
+### What's next?
+
+- Integrated HEX editor and universal file editing capabilities.
+- Remote PowerShell script debugging.
+- Integrated graphical PowerShell form designer.
+
+PS7 ScriptDesk remains focused on providing a dedicated, modern PowerShell scripting environment, leveraging native Microsoft PowerShell functionality wherever practical. The application remains free to use.
+
+---
 
 ## Features
 
