@@ -129,7 +129,8 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
 
         private int _blockingReadKeyActive;
 
-        private bool _resettingRunspace;
+        private volatile bool _resettingRunspace;
+        private long _runspaceChangeGeneration;
 
         static PsesInternalHost()
         {
@@ -234,6 +235,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         public Runspace Runspace => _runspaceStack.Peek().Runspace;
 
         public RunspaceInfo CurrentRunspace => CurrentFrame.RunspaceInfo;
+
+        /// <summary>
+        /// Gets the generation of the active runspace target. This changes on every
+        /// native runspace-stack transition, including a return to a prior runspace.
+        /// </summary>
+        public long RunspaceChangeGeneration => Interlocked.Read(ref _runspaceChangeGeneration);
+
+        internal bool IsRecoveringRunspace => _resettingRunspace;
 
         public PowerShell CurrentPowerShell => CurrentFrame.PowerShell;
 
@@ -637,6 +646,23 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             CancellationToken cancellationToken,
             PowerShellExecutionOptions executionOptions = null) => ExecutePSCommandAsync<PSObject>(psCommand, cancellationToken, executionOptions);
 
+        internal Task<IReadOnlyList<PSObject>> ExecuteEditorBridgeCommandAsync(
+            PSCommand psCommand,
+            PowerShellExecutionOptions executionOptions,
+            Guid expectedRunspaceInstanceId,
+            long expectedRunspaceChangeGeneration,
+            CancellationToken cancellationToken)
+        {
+            return InvokeTaskOnPipelineThreadAsync(new SynchronousPowerShellTask<PSObject>(
+                _logger,
+                this,
+                psCommand,
+                executionOptions,
+                cancellationToken,
+                expectedRunspaceInstanceId,
+                expectedRunspaceChangeGeneration));
+        }
+
         public TResult InvokeDelegate<TResult>(string representation, ExecutionOptions executionOptions, Func<CancellationToken, TResult> func, CancellationToken cancellationToken)
         {
             SynchronousDelegateTask<TResult> task = new(_logger, representation, executionOptions, func, cancellationToken);
@@ -667,6 +693,20 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
         {
             SynchronousPSDelegateTask task = new(_logger, this, representation, executionOptions, action, cancellationToken);
             task.ExecuteAndGetResult(cancellationToken);
+        }
+
+        internal Task<string> RequestNativeClearAsync(string marker, CancellationToken cancellationToken)
+        {
+            if (DebugContext.IsActive)
+            {
+                return Task.FromResult("DebugActive");
+            }
+            if (_readLineProvider.ReadLine is not PsrlReadLine readLine)
+            {
+                return Task.FromResult("PSReadLineUnavailable");
+            }
+
+            return readLine.RequestNativeClearAsync(marker, cancellationToken);
         }
 
         internal void AddToHistory(string historyEntry) => _readLineProvider.ReadLine.AddToHistory(historyEntry);
@@ -808,6 +848,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                 {
                     Runspace newRunspace = pwsh.Runspace;
                     _runspaceStack.Push(new RunspaceFrame(newRunspace, newRunspaceInfo));
+                    Interlocked.Increment(ref _runspaceChangeGeneration);
                     RunspaceChanged.Invoke(this, new RunspaceChangedEventArgs(RunspaceChangeAction.Enter, oldRunspaceFrame.RunspaceInfo, newRunspaceInfo));
                 }
             }
@@ -920,6 +961,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                     {
                         RunspaceFrame newRunspaceFrame = _runspaceStack.Peek();
                         AddRunspaceEventHandlers(newRunspaceFrame.Runspace);
+                        Interlocked.Increment(ref _runspaceChangeGeneration);
                         RunspaceChanged?.Invoke(
                             this,
                             new RunspaceChangedEventArgs(
@@ -1754,15 +1796,43 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
             if (!ShouldExitExecutionLoop && !_resettingRunspace && !runspaceStateEventArgs.RunspaceStateInfo.IsUsable())
             {
                 _resettingRunspace = true;
-                Task _ = PopOrReinitializeRunspaceAsync().HandleErrorsAsync(_logger);
+                _ = ObserveRunspaceRecoveryAsync(runspaceStateEventArgs.RunspaceStateInfo);
             }
         }
 
-        private Task PopOrReinitializeRunspaceAsync()
+        private async Task ObserveRunspaceRecoveryAsync(RunspaceStateInfo failedRunspaceState)
         {
-            _cancellationContext.CancelCurrentTaskStack();
-            RunspaceStateInfo oldRunspaceState = CurrentPowerShell.Runspace.RunspaceStateInfo;
+            try
+            {
+                try
+                {
+                    _cancellationContext.CancelCurrentTaskStack();
+                }
+                catch (Exception exception)
+                {
+                    // Cancellation callbacks must not prevent the foreground recovery
+                    // operation from unwinding the unusable native runspace frames.
+                    _logger.LogError(exception, "One or more cancellation callbacks failed while recovering an unusable runspace.");
+                }
 
+                await PopOrReinitializeRunspaceAsync(failedRunspaceState).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "PSES could not finish recovering an unusable runspace.");
+                UI.WriteErrorLine("PowerShell could not safely restore the previous runspace. Use Reset Console to start a new session.");
+            }
+            finally
+            {
+                // The state-change callback can run while a remote frame is being
+                // disposed. Never leave this admission guard permanently set when a
+                // cancellation, scheduler, callback, or disposal step fails.
+                _resettingRunspace = false;
+            }
+        }
+
+        private Task PopOrReinitializeRunspaceAsync(RunspaceStateInfo failedRunspaceState)
+        {
             // Rather than try to lock the PowerShell executor while we alter its state,
             // we simply run this on its thread, guaranteeing that no other action can occur
             return ExecuteDelegateAsync(
@@ -1770,33 +1840,56 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Host
                 new ExecutionOptions { RequiresForeground = true },
                 (_) =>
                 {
-                    while (_psFrameStack.Count > 0
-                        && !_psFrameStack.Peek().PowerShell.Runspace.RunspaceStateInfo.IsUsable())
+                    try
                     {
-                        PopPowerShell(RunspaceChangeAction.Shutdown);
+                        while (_psFrameStack.Count > 0
+                            && !_psFrameStack.Peek().PowerShell.Runspace.RunspaceStateInfo.IsUsable())
+                        {
+                            PowerShellContextFrame failedFrame = _psFrameStack.Peek();
+                            try
+                            {
+                                PopPowerShell(RunspaceChangeAction.Shutdown);
+                            }
+                            catch (Exception exception)
+                            {
+                                // PopPowerShell changes the native runspace stack before
+                                // disposing the failed PowerShell frame. Continue if that
+                                // frame was removed; stop if the stack itself did not move.
+                                _logger.LogError(exception, "PSES failed while disposing an unusable runspace frame.");
+                                if (_psFrameStack.Count > 0 && ReferenceEquals(_psFrameStack.Peek(), failedFrame))
+                                {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (_psFrameStack.Count == 0)
+                        {
+                            // If our main runspace was corrupted, we must reinitialize
+                            // our state. A remote frame disposal failure does not prevent
+                            // preserving a still-usable preceding local frame.
+                            (PowerShell pwsh, RunspaceInfo runspaceInfo, EngineIntrinsics engineIntrinsics) = CreateInitialPowerShellSession();
+                            _mainRunspaceEngineIntrinsics = engineIntrinsics;
+                            PushPowerShell(new PowerShellContextFrame(pwsh, runspaceInfo, PowerShellFrameType.Normal));
+
+                            _logger.LogError($"Top level runspace entered state '{failedRunspaceState.State}' for reason '{failedRunspaceState.Reason}' and was reinitialized."
+                                + " Please report this issue in the PowerShell/vscode-PowerShell GitHub repository with these logs.");
+                            UI.WriteErrorLine("The main runspace encountered an error and has been reinitialized. See the PowerShell extension logs for more details.");
+                        }
+                        else if (_psFrameStack.Peek().PowerShell.Runspace.RunspaceStateInfo.IsUsable())
+                        {
+                            _logger.LogError($"Current runspace entered state '{failedRunspaceState.State}' for reason '{failedRunspaceState.Reason}' and was popped.");
+                            UI.WriteErrorLine($"The current runspace entered state '{failedRunspaceState.State}' for reason '{failedRunspaceState.Reason}'."
+                                + " The session is now returning to the previous runspace.");
+                        }
+                        else
+                        {
+                            throw new InvalidOperationException("The unusable runspace frame could not be removed from the PSES runspace stack.");
+                        }
                     }
-
-                    _resettingRunspace = false;
-
-                    if (_psFrameStack.Count == 0)
+                    finally
                     {
-                        // If our main runspace was corrupted,
-                        // we must re-initialize our state.
-                        // TODO: Use runspace.ResetRunspaceState() here instead
-                        (PowerShell pwsh, RunspaceInfo runspaceInfo, EngineIntrinsics engineIntrinsics) = CreateInitialPowerShellSession();
-                        _mainRunspaceEngineIntrinsics = engineIntrinsics;
-                        PushPowerShell(new PowerShellContextFrame(pwsh, runspaceInfo, PowerShellFrameType.Normal));
-
-                        _logger.LogError($"Top level runspace entered state '{oldRunspaceState.State}' for reason '{oldRunspaceState.Reason}' and was reinitialized."
-                            + " Please report this issue in the PowerShell/vscode-PowerShell GitHub repository with these logs.");
-                        UI.WriteErrorLine("The main runspace encountered an error and has been reinitialized. See the PowerShell extension logs for more details.");
-                    }
-                    else
-                    {
-                        _logger.LogError($"Current runspace entered state '{oldRunspaceState.State}' for reason '{oldRunspaceState.Reason}' and was popped.");
-                        UI.WriteErrorLine($"The current runspace entered state '{oldRunspaceState.State}' for reason '{oldRunspaceState.Reason}'."
-                            + " If this occurred when using Ctrl+C in a Windows PowerShell remoting session, this is expected behavior."
-                            + " The session is now returning to the previous runspace.");
+                        _resettingRunspace = false;
                     }
                 },
                 CancellationToken.None);

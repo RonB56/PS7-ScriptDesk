@@ -146,7 +146,7 @@ public sealed class PowerShellCompletionTransportFramingTests
             return;
         }
 
-        using var service = new PowerShellCompletionService();
+        using var service = PowerShellCompletionTestRuntime.CreateService();
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var quickInfo = await service.GetCommandQuickInfoAsync("Get-ChildItem", runtime, requireParameters: false, cancellationToken: cancellation.Token);
 
@@ -169,17 +169,5 @@ public sealed class PowerShellCompletionTransportFramingTests
         Assert.Equal(expectedPayload, payload);
     }
 
-    private static string? ResolvePwshExecutablePath()
-    {
-        var candidates = new[]
-        {
-            Environment.GetEnvironmentVariable("PWSH"),
-            Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies", "native", "powershell", "pwsh.exe"),
-            @"C:\Program Files\PowerShell\7\pwsh.exe"
-        };
-
-        return candidates.FirstOrDefault(candidate => !string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate));
-    }
+    private static string? ResolvePwshExecutablePath() => PowerShellCompletionTestRuntime.ResolveExecutable();
 }

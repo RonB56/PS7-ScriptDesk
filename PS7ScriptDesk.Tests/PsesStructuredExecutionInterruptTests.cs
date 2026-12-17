@@ -362,11 +362,15 @@ public sealed class PsesStructuredExecutionInterruptTests
         {
             Operation = "ready",
             Status = "Authenticated",
-            ProtocolVersion = 1,
+            ProtocolVersion = 2,
             ProcessId = fixture.ProcessId,
             Generation = bridgeGeneration,
             HostInstanceId = hostInstanceId,
-            RunspaceInstanceId = runspaceInstanceId
+            RunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetRunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetGeneration = 0L,
+            IsRemoteRunspace = false,
+            ComputerName = "localhost"
         }));
 
         await using var bridge = await connect;
@@ -404,8 +408,14 @@ public sealed class PsesStructuredExecutionInterruptTests
             Generation = bridgeGeneration,
             HostInstanceId = hostInstanceId,
             RunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetRunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetGeneration = 0L,
+            AdmittedTargetRunspaceInstanceId = runspaceInstanceId,
+            AdmittedTargetGeneration = 0L,
+            IsRemoteRunspace = false,
+            ComputerName = "localhost",
             SessionGeneration = (long)fixture.TerminalGeneration,
-            ProtocolVersion = 1,
+            ProtocolVersion = 2,
             Status = "CancellationRequested"
         }));
         await writer.WriteLineAsync(JsonSerializer.Serialize(new
@@ -416,8 +426,14 @@ public sealed class PsesStructuredExecutionInterruptTests
             Generation = bridgeGeneration,
             HostInstanceId = hostInstanceId,
             RunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetRunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetGeneration = 0L,
+            AdmittedTargetRunspaceInstanceId = runspaceInstanceId,
+            AdmittedTargetGeneration = 0L,
+            IsRemoteRunspace = false,
+            ComputerName = "localhost",
             SessionGeneration = (long)fixture.TerminalGeneration,
-            ProtocolVersion = 1,
+            ProtocolVersion = 2,
             Status = "Cancelled"
         }));
         Assert.Equal(BridgeExecutionStatus.Cancelled, (await execution.WaitAsync(TimeSpan.FromSeconds(5))).Status);
@@ -449,11 +465,15 @@ public sealed class PsesStructuredExecutionInterruptTests
         {
             Operation = "ready",
             Status = "Authenticated",
-            ProtocolVersion = 1,
+            ProtocolVersion = 2,
             ProcessId = fixture.ProcessId,
             Generation = bridgeGeneration,
             HostInstanceId = hostInstanceId,
-            RunspaceInstanceId = runspaceInstanceId
+            RunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetRunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetGeneration = 0L,
+            IsRemoteRunspace = false,
+            ComputerName = "localhost"
         }));
 
         await using var bridge = await connect;
@@ -474,8 +494,14 @@ public sealed class PsesStructuredExecutionInterruptTests
             Generation = bridgeGeneration,
             HostInstanceId = hostInstanceId,
             RunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetRunspaceInstanceId = runspaceInstanceId,
+            ExecutionTargetGeneration = 0L,
+            AdmittedTargetRunspaceInstanceId = runspaceInstanceId,
+            AdmittedTargetGeneration = 0L,
+            IsRemoteRunspace = false,
+            ComputerName = "localhost",
             SessionGeneration = (long)fixture.TerminalGeneration,
-            ProtocolVersion = 1,
+            ProtocolVersion = 2,
             Status = "CancellationRequested"
         }));
 

@@ -103,7 +103,8 @@ public sealed class AuthoritativeSessionStructuredExecutionTests
             EditorExecutionMode mode = EditorExecutionMode.ScriptCall,
             bool directRunSelectionApproved = false,
             string? savedScriptPath = null,
-            bool directReadHostSelectionApproved = false)
+            bool directReadHostSelectionApproved = false,
+            EditorExecutionTarget? expectedTarget = null)
         {
             InvocationCount++;
             LastRequestId = requestId;

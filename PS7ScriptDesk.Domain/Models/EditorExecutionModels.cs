@@ -166,6 +166,8 @@ public sealed record EditorExecutionSourceInfo(
     int SelectionStart,
     int SelectionLength);
 
+public sealed record EditorExecutionTarget(Guid RunspaceInstanceId, long Generation);
+
 public sealed record EditorExecutionRequest(
     Guid RequestId,
     int SessionGeneration,
@@ -179,6 +181,7 @@ public sealed record EditorExecutionRequest(
     ExecutionCapabilityRequirements? CapabilityRequirements = null,
     EditorExecutionSourceInfo? SourceInfo = null)
 {
+    public EditorExecutionTarget? ExpectedTarget { get; init; }
     public bool IsRunSelection => Mode == EditorExecutionMode.RunSelection;
     public bool DirectRunSelectionApproved { get; init; }
     public bool DirectReadHostSelectionApproved { get; init; }

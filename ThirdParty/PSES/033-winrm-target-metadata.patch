@@ -1,0 +1,119 @@
+--- a/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
++++ b/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
+@@ -535,21 +535,41 @@
+ 
+         private async Task WriteAsync(BridgeResponse response, CancellationToken cancellationToken)
+         {
+-            // Only expose SSH configuration for the exact authenticated target.
++            // Only expose native connection metadata for the exact authenticated target.
+             RunspaceInfo target = _host.CurrentRunspace;
+             object connection = target.Runspace.ConnectionInfo;
+-            // PowerShellStandard does not reference SSHConnectionInfo. Inspect only
+-            // the native runtime type and its public configuration properties.
++            // PowerShellStandard does not reference the transport-specific types.
+             if (target.RunspaceOrigin == RunspaceOrigin.PSSession &&
+                 target.Runspace.InstanceId == response.ExecutionTargetRunspaceInstanceId &&
+-                _host.RunspaceChangeGeneration == response.ExecutionTargetGeneration &&
+-                connection?.GetType().FullName == "System.Management.Automation.Runspaces.SSHConnectionInfo")
+-            {
+-                Type type = connection.GetType();
+-                response.SshHost = type.GetProperty("ComputerName")?.GetValue(connection) as string;
+-                response.SshUserName = type.GetProperty("UserName")?.GetValue(connection) as string;
+-                response.SshPort = type.GetProperty("Port")?.GetValue(connection) is int port && port > 0 ? port : 22;
+-                response.SshKeyFilePath = type.GetProperty("KeyFilePath")?.GetValue(connection) as string;
++                _host.RunspaceChangeGeneration == response.ExecutionTargetGeneration)
++            {
++                string typeName = connection?.GetType().FullName;
++                if (typeName is "System.Management.Automation.Runspaces.SSHConnectionInfo" or
++                    "System.Management.Automation.Runspaces.WSManConnectionInfo")
++                {
++                    Type type = connection.GetType();
++                    response.ConnectionHost = type.GetProperty("ComputerName")?.GetValue(connection) as string;
++                    response.ConnectionPort = type.GetProperty("Port")?.GetValue(connection) is int port && port > 0 ? port : null;
++                    if (target.PowerShellVersionDetails.IsVerified)
++                    {
++                        response.RemotePowerShellVersion = target.PowerShellVersionDetails.Version.ToString();
++                    }
++                    if (typeName.EndsWith(".SSHConnectionInfo", StringComparison.Ordinal))
++                    {
++                        response.ConnectionMethod = "Ssh";
++                        response.SshHost = response.ConnectionHost;
++                        response.SshUserName = type.GetProperty("UserName")?.GetValue(connection) as string;
++                        response.SshPort = response.ConnectionPort ?? 22;
++                        response.SshKeyFilePath = type.GetProperty("KeyFilePath")?.GetValue(connection) as string;
++                    }
++                    else
++                    {
++                        response.ConnectionMethod = "WinRm";
++                        response.UseSsl = string.Equals(type.GetProperty("Scheme")?.GetValue(connection) as string,
++                            "https", StringComparison.OrdinalIgnoreCase);
++                        response.ConfigurationName = type.GetProperty("ShellUri")?.GetValue(connection) as string;
++                    }
++                }
+             }
+             await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+             try
+@@ -801,6 +821,12 @@
+             public string SshUserName { get; set; }
+             public int? SshPort { get; set; }
+             public string SshKeyFilePath { get; set; }
++            public string ConnectionMethod { get; set; }
++            public string ConnectionHost { get; set; }
++            public int? ConnectionPort { get; set; }
++            public bool? UseSsl { get; set; }
++            public string ConfigurationName { get; set; }
++            public string RemotePowerShellVersion { get; set; }
+         }
+     }
+ }
+--- a/src/PowerShellEditorServices/Services/PowerShell/Context/PowerShellVersionDetails.cs
++++ b/src/PowerShellEditorServices/Services/PowerShell/Context/PowerShellVersionDetails.cs
+@@ -25,18 +25,22 @@
+         /// Gets the PowerShell edition (generally Desktop or Core).
+         /// </summary>
+         public string Edition { get; }
++        public bool IsVerified { get; }
+ 
+         /// <summary>
+         /// Creates an instance of the PowerShellVersionDetails class.
+         /// </summary>
+         /// <param name="version">The version of the PowerShell runtime.</param>
+         /// <param name="editionString">The string representation of the PowerShell edition.</param>
++        /// <param name="isVerified">Whether the version was read from the runspace.</param>
+         public PowerShellVersionDetails(
+             Version version,
+-            string editionString)
++            string editionString,
++            bool isVerified = false)
+         {
+             Version = version;
+             Edition = editionString;
++            IsVerified = isVerified;
+         }
+ 
+         /// <summary>
+@@ -51,6 +55,7 @@
+         {
+             Version powerShellVersion = new(5, 0);
+             string powerShellEdition = "Desktop";
++            bool verified = false;
+ 
+             try
+             {
+@@ -79,6 +84,7 @@
+                         // Expected version string format is 6.0.0-alpha so build a simpler version from that
+                         powerShellVersion = new Version(version.ToString().Split('-')[0]);
+                     }
++                    verified = version != null;
+                 }
+             }
+             catch (Exception ex)
+@@ -87,7 +93,7 @@
+                     "Failed to look up PowerShell version, defaulting to version 5.\r\n\r\n" + ex.ToString());
+             }
+ 
+-            return new PowerShellVersionDetails(powerShellVersion, powerShellEdition);
++            return new PowerShellVersionDetails(powerShellVersion, powerShellEdition, verified);
+         }
+     }
+ }

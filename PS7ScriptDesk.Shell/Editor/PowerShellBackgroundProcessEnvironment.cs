@@ -76,14 +76,14 @@ namespace PS7ScriptDesk.Shell.Editor
         private const string AppFolderName = ApplicationBranding.InternalName;
         private const string BackgroundFolderName = "BackgroundPowerShell";
 
-        public static bool Apply(ProcessStartInfo startInfo, string purpose, string? runtimePath = null)
+        public static bool Apply(ProcessStartInfo startInfo, string purpose, string? runtimePath = null, string? localAppDataRoot = null)
         {
             if (startInfo is null)
             {
                 return false;
             }
 
-            if (!TryBuildEnvironmentInfo(purpose, runtimePath, createDirectories: true, out var environmentInfo, out var failureReason))
+            if (!TryBuildEnvironmentInfo(purpose, runtimePath, createDirectories: true, out var environmentInfo, out var failureReason, localAppDataRoot))
             {
                 AppLogger.Warning(
                     "PowerShellBackgroundEnvironment",
@@ -117,7 +117,7 @@ namespace PS7ScriptDesk.Shell.Editor
             string? runtimePath,
             bool createDirectories,
             out PowerShellBackgroundProcessEnvironmentInfo environmentInfo,
-            out string failureReason)
+            out string failureReason, string? localAppDataRoot = null)
         {
             environmentInfo = new PowerShellBackgroundProcessEnvironmentInfo(
                 purpose: string.Empty,
@@ -140,7 +140,7 @@ namespace PS7ScriptDesk.Shell.Editor
             try
             {
                 var normalizedPurpose = SanitizePathSegment(purpose);
-                var localAppData = ExternalProcessPathContract.DataRoot;
+                var localAppData = localAppDataRoot ?? ExternalProcessPathContract.DataRoot;
                 if (string.IsNullOrWhiteSpace(localAppData))
                 {
                     failureReason = "LocalAppData could not be resolved.";

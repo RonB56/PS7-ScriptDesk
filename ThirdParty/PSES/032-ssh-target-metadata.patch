@@ -1,0 +1,35 @@
+--- a/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
++++ b/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
+@@ -536,6 +536,21 @@
+         private async Task WriteAsync(BridgeResponse response, CancellationToken cancellationToken)
+         {
+             // Only expose SSH configuration for the exact authenticated target.
++            RunspaceInfo target = _host.CurrentRunspace;
++            object connection = target.Runspace.ConnectionInfo;
++            // PowerShellStandard does not reference SSHConnectionInfo. Inspect only
++            // the native runtime type and its public configuration properties.
++            if (target.RunspaceOrigin == RunspaceOrigin.PSSession &&
++                target.Runspace.InstanceId == response.ExecutionTargetRunspaceInstanceId &&
++                _host.RunspaceChangeGeneration == response.ExecutionTargetGeneration &&
++                connection?.GetType().FullName == "System.Management.Automation.Runspaces.SSHConnectionInfo")
++            {
++                Type type = connection.GetType();
++                response.SshHost = type.GetProperty("ComputerName")?.GetValue(connection) as string;
++                response.SshUserName = type.GetProperty("UserName")?.GetValue(connection) as string;
++                response.SshPort = type.GetProperty("Port")?.GetValue(connection) is int port && port > 0 ? port : 22;
++                response.SshKeyFilePath = type.GetProperty("KeyFilePath")?.GetValue(connection) as string;
++            }
+             await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+             try
+             {
+@@ -782,6 +797,10 @@
+             public bool ForegroundExecutionActive { get; set; }
+             public bool IsRemoteRunspace { get; set; }
+             public string ComputerName { get; set; }
++            public string SshHost { get; set; }
++            public string SshUserName { get; set; }
++            public int? SshPort { get; set; }
++            public string SshKeyFilePath { get; set; }
+         }
+     }
+ }

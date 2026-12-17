@@ -1,0 +1,27 @@
+--- a/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
++++ b/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
+@@ -568,6 +568,15 @@
+                         response.UseSsl = string.Equals(type.GetProperty("Scheme")?.GetValue(connection) as string,
+                             "https", StringComparison.OrdinalIgnoreCase);
+                         response.ConfigurationName = type.GetProperty("ShellUri")?.GetValue(connection) as string;
++                        // Record the configured mechanism and credential presence only.
++                        // Certificate authentication cannot be recreated by this dialog.
++                        System.Reflection.PropertyInfo credentialProperty = type.GetProperty("Credential");
++                        string certificate = type.GetProperty("CertificateThumbprint")?.GetValue(connection) as string;
++                        if (credentialProperty != null && string.IsNullOrEmpty(certificate))
++                        {
++                            response.WinRmAuthentication = type.GetProperty("AuthenticationMechanism")?.GetValue(connection)?.ToString();
++                            response.HasExplicitCredential = credentialProperty.GetValue(connection) != null;
++                        }
+                     }
+                 }
+             }
+@@ -827,6 +836,8 @@
+             public bool? UseSsl { get; set; }
+             public string ConfigurationName { get; set; }
+             public string RemotePowerShellVersion { get; set; }
++            public string WinRmAuthentication { get; set; }
++            public bool? HasExplicitCredential { get; set; }
+         }
+     }
+ }

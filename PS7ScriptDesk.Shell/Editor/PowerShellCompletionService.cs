@@ -32,6 +32,14 @@ namespace PS7ScriptDesk.Shell.Editor
         private const int MaxCommandCatalogEntries = 12000;
         private static readonly TimeSpan ColdCompletionResponseTimeout = TimeSpan.FromMilliseconds(5000);
 
+        internal string? LastTransportFailure { get; private set; }
+        private readonly string? _backgroundLocalAppDataRoot;
+        public PowerShellCompletionService() { }
+        internal PowerShellCompletionService(string backgroundLocalAppDataRoot)
+        {
+            _backgroundLocalAppDataRoot = Path.GetFullPath(backgroundLocalAppDataRoot);
+        }
+
         private readonly object _syncRoot = new();
         private readonly SemaphoreSlim _requestGate = new(1, 1);
         private readonly StringBuilder _sharedOutputTail = new();
@@ -123,6 +131,7 @@ namespace PS7ScriptDesk.Shell.Editor
             catch (Exception ex)
             {
                 stopwatch.Stop();
+                LastTransportFailure ??= ex.GetType().Name;
                 AppLogger.Warning("EditorCompletion", $"Completion request failed after {stopwatch.ElapsedMilliseconds:N0} ms: {ex.Message}");
                 return CompletionServiceResult.Empty;
             }
@@ -302,6 +311,7 @@ namespace PS7ScriptDesk.Shell.Editor
 
                 if (_process is not null &&
                     !_process.HasExited &&
+                    _readyCompletionSource?.Task is { IsCompletedSuccessfully: true, Result: true } &&
                     string.Equals(_activeRuntimePath, normalizedRuntimePath, StringComparison.OrdinalIgnoreCase))
                 {
                     _completionEngineReadyRuntimePath = normalizedRuntimePath;
@@ -1631,7 +1641,7 @@ namespace PS7ScriptDesk.Shell.Editor
                 StartInfo = new ProcessStartInfo
                 {
                     FileName = pwshExecutablePath,
-                    Arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -NoExit",
+                    Arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -",
                     UseShellExecute = false,
                     RedirectStandardInput = true,
                     RedirectStandardOutput = true,
@@ -1644,7 +1654,7 @@ namespace PS7ScriptDesk.Shell.Editor
                 EnableRaisingEvents = true,
             };
             process.Exited += (_, _) => HandleProcessExited(process);
-            PowerShellBackgroundProcessEnvironment.Apply(process.StartInfo, "Completion", pwshExecutablePath);
+            PowerShellBackgroundProcessEnvironment.Apply(process.StartInfo, "Completion", pwshExecutablePath, _backgroundLocalAppDataRoot);
             AppLogger.Info("EditorCompletion", $"Completion helper ProcessStartInfo.FileName='{process.StartInfo.FileName}'.");
 
             try { process.Start(); }
@@ -1854,6 +1864,7 @@ namespace PS7ScriptDesk.Shell.Editor
                             AppLogger.Debug("EditorCompletion", $"Quick-info/completion helper stderr before request abandonment. RequestId={request.RequestId}, StderrLength={request.ErrorCapture.Length}, StderrLineCount={request.ErrorCapture.ToString().Count(ch => ch == '\n') + 1}, Preview='{TrimForLog(request.ErrorCapture.ToString())}'.");
                         }
                         var requestCapture = request.Capture.ToString();
+                        LastTransportFailure = $"Timeout; stdoutChars={requestCapture.Length}; stderrChars={request.ErrorCapture.Length}; start={requestCapture.Contains(request.StartMarker, StringComparison.Ordinal)}; end={requestCapture.Contains(request.EndMarker, StringComparison.Ordinal)}; payloadLines={requestCapture.Split('\n').Count(line => line.Trim().StartsWith("PAYLOAD:", StringComparison.Ordinal))}";
                         var payloadPrefixCount = requestCapture.Split('\n').Count(line => line.Trim().StartsWith("PAYLOAD:", StringComparison.Ordinal));
                         AppLogger.Warning("EditorCompletion", $"Completion transport timeout diagnostics. RequestId={request.RequestId}, CaptureLength={requestCapture.Length}, HasStartMarker={requestCapture.Contains(request.StartMarker, StringComparison.Ordinal)}, HasEndMarker={requestCapture.Contains(request.EndMarker, StringComparison.Ordinal)}, PayloadPrefixCount={payloadPrefixCount}.");
                         AppLogger.Debug("EditorCompletion", $"Completion request abandoned. RequestId={request.RequestId}, ElapsedMs={request.ElapsedMilliseconds:N0}, Reason='{reason}'.");
@@ -2281,9 +2292,13 @@ function Invoke-ScriptDeskQuickInfo {
         private static string BuildReadinessCommand(string readyMarker)
         {
             var markerB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(readyMarker));
-            return "$qrm=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + markerB64 + "')); [Console]::Out.Write($qrm); [Console]::Out.Flush()";
+            return "$ErrorActionPreference = 'Stop'; " +
+                "$null = Get-Command -Name 'Get-*' -ErrorAction SilentlyContinue | Select-Object -First 100; " +
+                "$null = [System.Management.Automation.CommandCompletion]::CompleteInput('$t', 2, $null); " +
+                "$null = @{} | ConvertTo-Json -Compress; " +
+                "$qrm=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + markerB64 + "')); " +
+                "[Console]::Out.Write($qrm); [Console]::Out.Flush()";
         }
-
         internal static string BuildCommandQuickInfoCommand(string commandName, string startMarker, string endMarker, bool includeHelp)
         {
             var b64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(commandName));

@@ -147,7 +147,13 @@ namespace PS7ScriptDesk.Infrastructure.Services
 
                 File.Move(temporaryFilePath, _settingsFilePath, overwrite: true);
                 temporaryFilePath = null;
-                lock (_stateGate) _lastLoadedSettings = Clone(merged);
+                lock (_stateGate)
+                {
+                    _lastLoadedSettings = Clone(merged);
+                    // The caller retains its own snapshot. Keep its remote baseline so
+                    // subsequent saves cannot delete records added by another instance.
+                    _lastLoadedSettings.RemoteComputers = (settings.RemoteComputers ?? new()).ToList();
+                }
 
                 DeveloperDiagnostics.ConfigureFromSettings(merged, "Settings saved");
                 DeveloperDiagnostics.LogOperationStop(
@@ -201,8 +207,10 @@ namespace PS7ScriptDesk.Infrastructure.Services
             ApplicationSettings latest)
         {
             var merged = Clone(latest);
+            merged.RemoteComputers = PS7ScriptDesk.Application.Services.RemoteComputerPolicy.Merge(
+                baseline.RemoteComputers ?? new(), requested.RemoteComputers ?? new(), latest.RemoteComputers ?? new());
             foreach (var property in typeof(ApplicationSettings).GetProperties(BindingFlags.Instance | BindingFlags.Public)
-                         .Where(static property => property.CanRead && property.CanWrite))
+                         .Where(static property => property.CanRead && property.CanWrite && property.Name != nameof(ApplicationSettings.RemoteComputers)))
             {
                 var baselineJson = JsonSerializer.Serialize(property.GetValue(baseline), property.PropertyType, SerializerOptions);
                 var requestedJson = JsonSerializer.Serialize(property.GetValue(requested), property.PropertyType, SerializerOptions);

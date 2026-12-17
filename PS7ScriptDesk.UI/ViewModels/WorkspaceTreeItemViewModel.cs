@@ -37,6 +37,13 @@ namespace PS7ScriptDesk.UI.ViewModels
             _areChildrenLoaded = true;
         }
 
+        public string IconGlyph => IsPlaceholder ? "" : IsDirectory ? "\uE8B7" :
+            string.Equals(System.IO.Path.GetExtension(DisplayName), ".ps1", System.StringComparison.OrdinalIgnoreCase) ? "\uE756" : "\uE7C3";
+
+        public string IconKey => IsPlaceholder ? "" : IsDirectory ? "Filesystem.FolderIcon" :
+            string.Equals(System.IO.Path.GetExtension(DisplayName), ".ps1", System.StringComparison.OrdinalIgnoreCase)
+                ? "Filesystem.PowerShellIcon" : "Filesystem.FileIcon";
+
         public string DisplayName { get; }
 
         public string DisplayText => IsPlaceholder ? DisplayName : (IsDirectory ? $"{DisplayName}\\" : DisplayName);

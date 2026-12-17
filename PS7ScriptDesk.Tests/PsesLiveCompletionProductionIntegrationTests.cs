@@ -74,6 +74,12 @@ public sealed class PsesLiveCompletionProductionIntegrationTests
             .WaitAsync(TimeSpan.FromSeconds(45));
         try
         {
+            var readiness = await service.GetEditorExecutionReadinessAsync(CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            _output.WriteLine($"EditorReadiness={readiness.IsReady}; DebugServerActive={readiness.DebugServerActive}; DebuggerContextActive={readiness.DebuggerContextActive}; DebugExecutionActive={readiness.DebugExecutionActive}; DebuggerStopped={readiness.DebuggerStopped}; ForegroundExecutionActive={readiness.ForegroundExecutionActive}");
+            Assert.True(readiness.IsReady,
+                "The authenticated PSES bridge should admit editor execution when no debugger owns the runspace, even if the DAP transport is not active.");
+
             var failure = await service.ExecuteStructuredScriptAsync(
                 Guid.NewGuid(), service.SessionGeneration, "terminating-error-fixture",
                 "throw 'PS7SD_EXPECTED_TERMINATING_ERROR'",

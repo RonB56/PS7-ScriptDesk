@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>PS7ScriptDesk.HexEditor</RootNamespace>
+    <AssemblyName>PS7ScriptDesk.HexEditor</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="PS7ScriptDesk.HexEditor.VerificationHost" />
+  </ItemGroup>
+</Project>

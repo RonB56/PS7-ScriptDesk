@@ -122,6 +122,50 @@ namespace PowerShellEditorServices.Test.Session
         }
 
         [Fact]
+        public async Task UnusableNestedRunspaceIsPoppedAndOriginalRunspaceRemainsUsable()
+        {
+            Runspace originalRunspace = psesHost.Runspace;
+            psesHost.RunspaceChanged += (_, _) => { };
+            await psesHost.ExecutePSCommandAsync(new PSCommand().AddScript("$global:recoverySentinel = 'preserved'"), CancellationToken.None);
+
+            using Runspace failedRunspace = RunspaceFactory.CreateRunspace();
+            failedRunspace.Open();
+            psesHost.PushRunspace(failedRunspace);
+
+            await WaitUntilAsync(() => ReferenceEquals(psesHost.Runspace, failedRunspace));
+            Guid failedRunspaceId = failedRunspace.InstanceId;
+            long failedGeneration = psesHost.RunspaceChangeGeneration;
+            failedRunspace.Close();
+            await WaitUntilAsync(() => ReferenceEquals(psesHost.Runspace, originalRunspace));
+
+            Assert.Same(originalRunspace, psesHost.Runspace);
+            Assert.False(psesHost.IsRecoveringRunspace);
+            Assert.Equal(RunspaceState.Opened, originalRunspace.RunspaceStateInfo.State);
+            Assert.Equal("preserved", (await psesHost.ExecutePSCommandAsync<string>(
+                new PSCommand().AddScript("$global:recoverySentinel"), CancellationToken.None))[0]);
+
+            await Assert.ThrowsAsync<StaleExecutionTargetException>(() => psesHost.ExecuteEditorBridgeCommandAsync(
+                new PSCommand().AddScript("$global:recoverySentinel = 'stale request ran locally'"),
+                new PowerShellExecutionOptions { IsEditorBridgeRequest = true, RequiresForeground = true },
+                failedRunspaceId,
+                failedGeneration,
+                CancellationToken.None));
+            Assert.Equal("preserved", (await psesHost.ExecutePSCommandAsync<string>(
+                new PSCommand().AddScript("$global:recoverySentinel"), CancellationToken.None))[0]);
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> condition)
+        {
+            using CancellationTokenSource timeout = new(millisecondsDelay: 15000);
+            while (!condition() && !timeout.IsCancellationRequested)
+            {
+                await Task.Delay(10, timeout.Token);
+            }
+
+            Assert.True(condition(), "Timed out waiting for native PSES runspace recovery.");
+        }
+
+        [Fact]
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "Explicitly checking task cancellation status.")]
         public async Task CanCancelExecutionWithMethod()
         {

@@ -17,6 +17,7 @@ public sealed class AzPsesDapProductionIntegrationTests
     [Fact(Timeout = 150_000)]
     public async Task SameFileBreakpoint_StopRunDebugAgainAndNaturalRun_PreservesAuthoritativeSession()
     {
+        Assert.False(DeveloperDiagnostics.IsEnabled, "This regression must run with developer diagnostics disabled.");
         var runtime = FindRuntime() ?? throw new InvalidOperationException("An explicit production PowerShell runtime is required.");
         var root = Environment.GetEnvironmentVariable("PS7SCRIPTDESK_PSES_ROOT")
             ?? throw new InvalidOperationException("The production PSES root is required.");
@@ -40,8 +41,10 @@ public sealed class AzPsesDapProductionIntegrationTests
         var breakpointDefinition = new DebugBreakpointInfo(scriptPath, 3);
         var output = new ConcurrentQueue<string>();
         var completionEvents = new ConcurrentQueue<Guid>();
-        _ = EnableProductionDeveloperDiagnostics();
-        using var service = new PsesOwnedInteractiveSessionService();
+        using var service = new PsesOwnedInteractiveSessionService(
+            experimentalRunFileBridge: null, experimentalRunSelectionBridge: null,
+            editorBridgeFeatureGate: null, loadProfilesAtStartup: false,
+            externalProcessDataRootResolver: TestRepositoryPaths.CreatePsesDataRoot);
         var evidence = new List<object>();
         try
         {
@@ -478,6 +481,9 @@ public sealed class AzPsesDapProductionIntegrationTests
         var coordinatedConsoleFollowupVerified = false;
         var coordinatedStartSentinelObserved = false;
         var coordinatedStartOutputObserved = false;
+        var coordinatedStartCommandInProgress = false;
+        var coordinatedCommandHistoryObservedAtStart = false;
+        var coordinatedCommandHistoryObservedAfterCompletion = false;
         var coordinatedFollowupExecutionObserved = false;
         var coordinatedFollowupOutputObserved = false;
         var structuredStartSentinelObserved = false;
@@ -556,6 +562,41 @@ public sealed class AzPsesDapProductionIntegrationTests
             processId = service.ProcessId!.Value;
             processStartTimeUtc = Process.GetProcessById(processId).StartTime.ToUniversalTime().ToString("O");
             sessionGeneration = service.SessionGeneration;
+            var historyOptionsPath = Path.Combine(
+                Path.GetDirectoryName(ResolveProductionEvidencePath("R7_HistoryAndRuntimeBoundary")!)!,
+                "R7_DAP_RUNTIME_BOUNDARY_LATEST.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(taskLocalHistoryPath)!);
+            var historyOptionsScript =
+                "$originalOptions = Get-PSReadLineOption -ErrorAction Stop; " +
+                "$originalHistoryPath = [string]$originalOptions.HistorySavePath; Set-PSReadLineOption -HistorySavePath " +
+                QuoteForPowerShell(taskLocalHistoryPath) + "; $options = Get-PSReadLineOption -ErrorAction Stop; " +
+                "$assemblies = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -like 'Microsoft.PowerShell.EditorServices*' } | ForEach-Object { " +
+                "[pscustomobject]@{ Name = $_.GetName().Name; Version = $_.GetName().Version.ToString(); Location = $_.Location; SHA256 = (Get-FileHash -LiteralPath $_.Location -Algorithm SHA256).Hash } }); " +
+                "$historyOptions = [pscustomobject]@{ PowerShellVersion = $PSVersionTable.PSVersion.ToString(); ExecutablePath = (Get-Process -Id $PID).Path; " +
+                "ProcessId = $PID; OriginalHistorySavePath = $originalHistoryPath; HistorySavePath = [string]$options.HistorySavePath; " +
+                "HistorySaveStyle = [string]$options.HistorySaveStyle; AppData = [Environment]::GetEnvironmentVariable('APPDATA'); " +
+                "HostName = $Host.Name; Assemblies = $assemblies }; $historyOptions | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath " +
+                QuoteForPowerShell(historyOptionsPath) + "; Write-Output 'R7_HISTORY_OPTIONS_READY'";
+            var historyOptionsSubmission = await service.ExecuteConsoleCommandAsync(
+                historyOptionsScript, record => output.Enqueue(record.Text)).WaitAsync(TimeSpan.FromSeconds(15));
+            Check(historyOptionsSubmission.Outcome == LiveConsoleCommandOutcome.Submitted,
+                "PSReadLine history-path probe is admitted through the PSES console");
+            await WaitForAsync(() => File.Exists(historyOptionsPath) && TerminalContainsMarkerLine(output, "R7_HISTORY_OPTIONS_READY"),
+                TimeSpan.FromSeconds(15));
+            using (var historyOptionsDocument = JsonDocument.Parse(await File.ReadAllTextAsync(historyOptionsPath)))
+            {
+                var historyOptions = historyOptionsDocument.RootElement;
+                var effectiveHistoryPath = historyOptions.GetProperty("HistorySavePath").GetString();
+                taskLocalHistoryPath = ResolveTaskLocalHistoryPath(effectiveHistoryPath);
+                fixtureEvidence.Enqueue(new
+                {
+                    stage = "effective-psreadline-history-path",
+                    historySavePath = taskLocalHistoryPath,
+                    historySaveStyle = historyOptions.GetProperty("HistorySaveStyle").GetString(),
+                    appData = historyOptions.GetProperty("AppData").GetString(),
+                    hostName = historyOptions.GetProperty("HostName").GetString()
+                });
+            }
             await VerifyProfileAutoloadAsync("startup");
             debugServicePipePublished = !string.IsNullOrWhiteSpace(service.DebugServicePipeName);
             var escapedFixturePath = directory.FullName.Replace("'", "''", StringComparison.Ordinal);
@@ -626,22 +667,31 @@ public sealed class AzPsesDapProductionIntegrationTests
                         record => output.Enqueue(record.Text), coordinatedRequestId).WaitAsync(TimeSpan.FromSeconds(10));
                     Check(coordinatedSubmission.Outcome == LiveConsoleCommandOutcome.Submitted,
                         "coordinated console command admission returns Submitted before prompt completion");
-                    await WaitForAsync(() => File.Exists(coordinatedStartSentinel) && service.IsCommandInProgress &&
-                        TerminalContainsMarkerLine(output, coordinatedMarker) &&
-                        TaskLocalHistoryContains(taskLocalHistoryPath, coordinatedCommand),
+                    var coordinatedCommandStarted = await TryWaitForAsync(
+                        () => File.Exists(coordinatedStartSentinel) && TerminalContainsMarkerLine(output, coordinatedMarker),
                         TimeSpan.FromSeconds(15));
                     coordinatedStartSentinelObserved = File.Exists(coordinatedStartSentinel);
                     coordinatedStartOutputObserved = TerminalContainsMarkerLine(output, coordinatedMarker);
-                    Check(coordinatedStartSentinelObserved && coordinatedStartOutputObserved &&
-                        TaskLocalHistoryContains(taskLocalHistoryPath, coordinatedCommand),
-                        "coordinated start command text is intact, its file and output markers are observed, and it is still running before interruption");
+                    coordinatedStartCommandInProgress = service.IsCommandInProgress;
+                    coordinatedCommandHistoryObservedAtStart = TaskLocalHistoryContains(taskLocalHistoryPath, coordinatedCommand);
+                    Check(coordinatedCommandStarted && coordinatedStartSentinelObserved && coordinatedStartOutputObserved &&
+                        coordinatedStartCommandInProgress,
+                        $"coordinated command start observed={coordinatedCommandStarted}, file={coordinatedStartSentinelObserved}, output={coordinatedStartOutputObserved}, inProgress={coordinatedStartCommandInProgress}");
                     var coordinatedInterruptResult = await service.StopConsoleAsync(record => output.Enqueue(record.Text))
                         .WaitAsync(TimeSpan.FromSeconds(20));
-                    var coordinatedCommandResult = await coordinatedCompletion.Task.WaitAsync(TimeSpan.FromSeconds(20));
-                    coordinatedConsoleCommandCancelled = coordinatedInterruptResult &&
-                        coordinatedCommandResult.Outcome == LiveConsoleCommandOutcome.Interrupted;
+                    var coordinatedCompletionObserved = await TryWaitForAsync(
+                        () => coordinatedCompletion.Task.IsCompleted, TimeSpan.FromSeconds(20));
+                    var coordinatedCommandResult = coordinatedCompletionObserved
+                        ? await coordinatedCompletion.Task
+                        : null;
+                    coordinatedCommandHistoryObservedAfterCompletion = await TryWaitForAsync(
+                        () => TaskLocalHistoryContains(taskLocalHistoryPath, coordinatedCommand), TimeSpan.FromSeconds(5));
+                    coordinatedConsoleCommandCancelled = coordinatedInterruptResult && coordinatedCompletionObserved &&
+                        coordinatedCommandResult?.Outcome == LiveConsoleCommandOutcome.Interrupted;
+                    Check(coordinatedCommandHistoryObservedAfterCompletion,
+                        $"coordinated console command history is intact after completion (observedAtStart={coordinatedCommandHistoryObservedAtStart})");
                     Check(coordinatedConsoleCommandCancelled,
-                        "coordinated console-command interruption settles the reserved command as interrupted");
+                        $"coordinated console-command interruption settled as interrupted (interrupt={coordinatedInterruptResult}, completion={coordinatedCompletionObserved}, outcome={coordinatedCommandResult?.Outcome})");
                 }
                 finally
                 {
@@ -716,10 +766,12 @@ public sealed class AzPsesDapProductionIntegrationTests
                 var structuredExecution = service.ExecuteStructuredScriptAsync(
                     structuredRequestId, service.SessionGeneration, "R7 structured interrupt fixture", structuredScript,
                     executeInCurrentScope: false, record => output.Enqueue(record.Text), structuredCancellation.Token);
-                await WaitForAsync(() => File.Exists(structuredStartSentinel), TimeSpan.FromSeconds(15));
+                var structuredCommandStarted = await TryWaitForAsync(
+                    () => File.Exists(structuredStartSentinel), TimeSpan.FromSeconds(15));
                 structuredStartSentinelObserved = File.Exists(structuredStartSentinel);
                 structuredStartOutputObserved = output.Any(text => text.Contains(structuredStartMarker, StringComparison.Ordinal));
-                Check(structuredStartOutputObserved, "structured editor cancellation start output is visible");
+                Check(structuredCommandStarted && structuredStartSentinelObserved && structuredStartOutputObserved,
+                    $"structured editor cancellation start observed={structuredCommandStarted}, file={structuredStartSentinelObserved}, output={structuredStartOutputObserved}");
                 var structuredOwnership = service.GetDebuggerOwnershipSnapshot();
                 var structuredInterruptSent = await service.InterruptStructuredExecutionAsync(
                     structuredRequestId,
@@ -836,6 +888,9 @@ public sealed class AzPsesDapProductionIntegrationTests
                     coordinatedStartSentinel,
                     coordinatedStartSentinelObserved,
                     coordinatedStartOutputObserved,
+                    coordinatedStartCommandInProgress,
+                    coordinatedCommandHistoryObservedAtStart,
+                    coordinatedCommandHistoryObservedAfterCompletion,
                     coordinatedFollowupSentinel,
                     coordinatedFollowupExecutionObserved,
                     coordinatedFollowupOutputObserved,
@@ -1479,7 +1534,7 @@ public sealed class AzPsesDapProductionIntegrationTests
             .Count(line => string.Equals(line.Trim(), marker, StringComparison.Ordinal));
     }
 
-    private static string ResolveTaskLocalHistoryPath()
+    private static string ResolveTaskLocalHistoryPath(string? effectiveHistoryPath = null)
     {
         var appData = Environment.GetEnvironmentVariable("APPDATA");
         if (string.IsNullOrWhiteSpace(appData) || !Path.IsPathFullyQualified(appData))
@@ -1490,7 +1545,14 @@ public sealed class AzPsesDapProductionIntegrationTests
         if (!fullAppData.Contains(taskEvidenceSegment, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("PSReadLine history inspection is limited to the authorized task-local evidence tree.");
 
-        return Path.Combine(fullAppData, "Microsoft", "Windows", "PowerShell", "PSReadLine", "Visual Studio Code Host_history.txt");
+        var expectedHistoryDirectory = Path.GetFullPath(Path.Combine(
+            fullAppData, "Microsoft", "Windows", "PowerShell", "PSReadLine"));
+        var historyPath = string.IsNullOrWhiteSpace(effectiveHistoryPath)
+            ? Path.Combine(expectedHistoryDirectory, "Visual Studio Code Host_history.txt")
+            : Path.GetFullPath(effectiveHistoryPath);
+        if (!historyPath.StartsWith(expectedHistoryDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The effective PSReadLine history path must remain inside task-local APPDATA.");
+        return historyPath;
     }
 
     private static bool TaskLocalHistoryContains(string historyPath, string expectedCommand)

@@ -7,6 +7,7 @@
   <Project Path="PS7ScriptDesk.AcceptanceRunner/PS7ScriptDesk.AcceptanceRunner.csproj" />
   <Project Path="PS7ScriptDesk.Domain/PS7ScriptDesk.Domain.csproj" />
   <Project Path="PS7ScriptDesk.Editor/PS7ScriptDesk.Editor.csproj" />
+  <Project Path="PS7ScriptDesk.HexEditor/PS7ScriptDesk.HexEditor.csproj" />
   <Project Path="PS7ScriptDesk.Infrastructure/PS7ScriptDesk.Infrastructure.csproj" />
   <Project Path="PS7ScriptDesk.Package/PS7ScriptDesk.Package.wapproj" Type="c7167f0d-bc9f-4e6e-afe1-012c56b48db5" Id="ce979ae6-f20b-4504-9446-2f4017dca8b9">
     <Deploy />

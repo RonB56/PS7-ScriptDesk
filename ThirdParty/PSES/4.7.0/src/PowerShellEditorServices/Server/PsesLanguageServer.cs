@@ -124,6 +124,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     .WithHandler<GetCommentHelpHandler>()
                     .WithHandler<EvaluateHandler>()
                     .WithHandler<GetCurrentUserCurrentHostProfilePathHandler>()
+                    .WithHandler<NativeClearHandler>()
                     .WithHandler<CancelConsoleCommandHandler>()
                     .WithHandler<GetCommandHandler>()
                     .WithHandler<GetModuleHandler>()

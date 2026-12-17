@@ -16,6 +16,8 @@ namespace PS7ScriptDesk.Domain.Models
 
         public bool IsExplorerVisible { get; set; }
 
+        public List<RemoteComputer> RemoteComputers { get; set; } = new();
+
         /// <summary>Whether new interactive PSES sessions load native PowerShell profiles.</summary>
         public bool LoadProfilesAtStartup { get; set; }
 
@@ -59,6 +61,12 @@ namespace PS7ScriptDesk.Domain.Models
 
         public double? OpenTabsSectionHeight { get; set; }
 
+        public bool IsExplorerFloating { get; set; }
+        public double? ExplorerWindowWidth { get; set; }
+        public double? ExplorerWindowHeight { get; set; }
+        public double? ExplorerWindowLeft { get; set; }
+        public double? ExplorerWindowTop { get; set; }
+
         public double? DebugPaneWindowWidth { get; set; }
 
         public double? DebugPaneWindowHeight { get; set; }
@@ -90,6 +98,9 @@ namespace PS7ScriptDesk.Domain.Models
         public string? SelectedTabFilePath { get; set; }
 
         public List<string> RecentFilePaths { get; set; } = new();
+        public List<RemoteDocumentIdentity> RemoteRecentFiles { get; set; } = new();
+        public List<RemoteDocumentIdentity> RemoteOpenDocuments { get; set; } = new();
+        public RemoteDocumentIdentity? RemoteWorkspace { get; set; }
 
         public List<string> ReopenFilePaths { get; set; } = new();
 

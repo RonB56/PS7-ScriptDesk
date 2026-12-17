@@ -3,12 +3,13 @@ namespace PS7ScriptDesk.Tests;
 public sealed class TerminalAtRootCauseContractTests
 {
     [Fact]
-    public void RendererOnlyClearUsesSingleXtermResetOperation()
+    public void RemoteClearDoesNotReconstructEditableInput()
     {
         var source = ReadRepositoryFile("PS7ScriptDesk.Shell", "Controls", "TerminalControl.xaml.cs");
-
         Assert.Contains("try { term.reset(); }", source, StringComparison.Ordinal);
-        Assert.DoesNotContain("term.write('\\x1b[2J\\x1b[3J\\x1b[H')", source, StringComparison.Ordinal);
+        Assert.Contains("postScreenStateSnapshot('prompt-boundary'", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("clearRemotePrompt: function", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("remote_prompt_clear_completed", source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -39,11 +40,12 @@ public sealed class TerminalAtRootCauseContractTests
     {
         var terminalSource = ReadRepositoryFile("PS7ScriptDesk.Shell", "Controls", "TerminalControl.xaml.cs");
         var viewModelSource = ReadRepositoryFile("PS7ScriptDesk.UI", "ViewModels", "MainWindowViewModel.cs");
-
         Assert.Contains("reconcile_authoritative_clear", terminalSource, StringComparison.Ordinal);
         Assert.Contains("term.scrollToBottom()", terminalSource, StringComparison.Ordinal);
-        Assert.Contains("preservesSession", terminalSource, StringComparison.Ordinal);
-        Assert.Contains("_reconcileAuthoritativeClearSink?.Invoke()", viewModelSource, StringComparison.Ordinal);
+        Assert.Contains("_clearNativeRemoteSink!", viewModelSource, StringComparison.Ordinal);
+        Assert.Contains("term.write('\\x1b[3J'", terminalSource, StringComparison.Ordinal);
+        Assert.Contains("registerOscHandler(633", terminalSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("_clearRemotePromptSink", viewModelSource, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -61,12 +63,28 @@ public sealed class TerminalAtRootCauseContractTests
     {
         var source = ReadRepositoryFile("PS7ScriptDesk.PowerShell", "Services", "PsesOwnedInteractiveSessionService.cs");
 
-        Assert.Contains("PSES-owned ExecuteScriptAsync entered through DAP staging and foreground PSES execution.", source, StringComparison.Ordinal);
-        Assert.Contains("rawMultilineTerminalInjection", source, StringComparison.Ordinal);
+        Assert.Contains("var result = await ExecuteStructuredScriptAsync(", source, StringComparison.Ordinal);
+        Assert.Contains("EditorExecutionMode.RunSelection", source, StringComparison.Ordinal);
+        Assert.Contains("EditorExecutionMode.ScriptCall", source, StringComparison.Ordinal);
         Assert.Contains("_commandInProgress", source, StringComparison.Ordinal);
-        Assert.Contains("_activeCommandCancellation", source, StringComparison.Ordinal);
-        Assert.Contains("activeCommandCancellation?.Cancel()", source, StringComparison.Ordinal);
+        Assert.Contains("_activeStructuredRequestId != requestId", source, StringComparison.Ordinal);
+        Assert.Contains("brokerCancellation?.Invoke()", source, StringComparison.Ordinal);
+        Assert.Contains("_structuredInterruptReservationRequestId", source, StringComparison.Ordinal);
         Assert.Contains("ExecuteStructuredScriptAsync(", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NativeRunspaceRecoverySettlesCancellationErrorsAndRejectsStaleAdmissions()
+    {
+        var host = ReadRepositoryFile("ThirdParty", "PSES", "4.7.0", "src", "PowerShellEditorServices", "Services", "PowerShell", "Host", "PsesInternalHost.cs");
+        var cancellation = ReadRepositoryFile("ThirdParty", "PSES", "4.7.0", "src", "PowerShellEditorServices", "Services", "PowerShell", "Utility", "CancellationContext.cs");
+        var task = ReadRepositoryFile("ThirdParty", "PSES", "4.7.0", "src", "PowerShellEditorServices", "Services", "PowerShell", "Execution", "SynchronousPowerShellTask.cs");
+        var bridge = ReadRepositoryFile("ThirdParty", "PSES", "4.7.0", "src", "PowerShellEditorServices", "Server", "EditorExecutionBridge.cs");
+
+        Assert.Contains("cancellationErrors ??= new List<Exception>()", cancellation, StringComparison.Ordinal);
+        Assert.Contains("finally\n                    {\n                        _resettingRunspace = false;", host, StringComparison.Ordinal);
+        Assert.Contains("_psesHost.IsRecoveringRunspace", task, StringComparison.Ordinal);
+        Assert.Contains("The active runspace became unusable before the editor request could settle.", bridge, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -107,7 +125,7 @@ public sealed class TerminalAtRootCauseContractTests
         Assert.Contains("recovery.SignalDelivered", interruptDelivery, StringComparison.Ordinal);
 
         var interruptStart = viewModel.IndexOf("private async Task OnStopAsync()", StringComparison.Ordinal);
-        var interruptEnd = viewModel.IndexOf("private async Task OnRestartConsoleAsync()", interruptStart, StringComparison.Ordinal);
+        var interruptEnd = viewModel.IndexOf("private async Task OnRestartConsoleAsync(bool waitForRecoveryGate = false)", interruptStart, StringComparison.Ordinal);
         Assert.True(interruptStart >= 0 && interruptEnd > interruptStart, "Could not locate the OnStopAsync source section.");
         var interrupt = viewModel[interruptStart..interruptEnd];
         Assert.Contains("_executionCoordinator?.ActiveExecution is null", interrupt, StringComparison.Ordinal);

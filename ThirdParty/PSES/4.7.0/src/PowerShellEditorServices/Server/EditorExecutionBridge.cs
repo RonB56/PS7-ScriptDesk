@@ -14,6 +14,7 @@ using Microsoft.PowerShell.EditorServices.Logging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Debugging;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution;
 using Microsoft.PowerShell.EditorServices.Services.PowerShell.Host;
+using Microsoft.PowerShell.EditorServices.Services.PowerShell.Runspace;
 using Newtonsoft.Json;
 
 namespace Microsoft.PowerShell.EditorServices.Server
@@ -29,9 +30,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
         private const string AuthenticationEnvironmentVariable = "PS7SD_EDITOR_BRIDGE_AUTH";
         private const string ClientProcessIdEnvironmentVariable = "PS7SD_EDITOR_BRIDGE_CLIENT_PID";
         private const int MaximumMessageLength = 4 * 1024 * 1024;
-        private const int ProtocolVersion = 1;
+        private const int ProtocolVersion = 2;
 
         private readonly PsesInternalHost _host;
+        private Guid _transportRunspaceInstanceId;
         private readonly ConcurrentDictionary<string, ActiveRequest> _activeRequests = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, Task> _executionTasks = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim _executionAdmission = new(1, 1);
@@ -68,6 +70,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 throw new InvalidOperationException("Both ScriptDesk editor bridge environment values must be supplied together.");
             }
 
+            // The language server resolves this bridge from DI before PsesInternalHost.TryStartAsync
+            // initializes its runspace stack. Capture the stable transport identity only after the
+            // host has started and the active execution target exists.
+            _transportRunspaceInstanceId = _host.Runspace.InstanceId;
             _listenerTask = ListenAsync(_lifetime.Token);
             return Task.CompletedTask;
         }
@@ -140,7 +146,11 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 ProcessId = Process.GetCurrentProcess().Id,
                 Generation = _generation,
                 HostInstanceId = _host.InstanceId,
-                RunspaceInstanceId = _host.Runspace.InstanceId,
+                RunspaceInstanceId = _transportRunspaceInstanceId,
+                ExecutionTargetRunspaceInstanceId = _host.Runspace.InstanceId,
+                ExecutionTargetGeneration = _host.RunspaceChangeGeneration,
+                IsRemoteRunspace = IsRemoteRunspace,
+                ComputerName = _host.CurrentRunspace.SessionDetails.ComputerName,
             }, cancellationToken).ConfigureAwait(false);
 
             while (!cancellationToken.IsCancellationRequested)
@@ -182,7 +192,13 @@ namespace Microsoft.PowerShell.EditorServices.Server
                             ProcessId = Process.GetCurrentProcess().Id,
                             Generation = _generation,
                             HostInstanceId = _host.InstanceId,
-                            RunspaceInstanceId = _host.Runspace.InstanceId,
+                            RunspaceInstanceId = _transportRunspaceInstanceId,
+                            ExecutionTargetRunspaceInstanceId = _host.Runspace.InstanceId,
+                            ExecutionTargetGeneration = _host.RunspaceChangeGeneration,
+                            AdmittedTargetRunspaceInstanceId = active.TargetRunspaceInstanceId,
+                            AdmittedTargetGeneration = active.TargetGeneration,
+                            IsRemoteRunspace = IsRemoteRunspace,
+                            ComputerName = _host.CurrentRunspace.SessionDetails.ComputerName,
                             SessionGeneration = request.SessionGeneration,
                         }, cancellationToken)).ConfigureAwait(false);
                     }
@@ -208,8 +224,11 @@ namespace Microsoft.PowerShell.EditorServices.Server
                     PowerShellDebugContext debugger = _host.DebugContext;
                     bool debuggerStopped = debugger.IsStopped || _host.Runspace.Debugger.InBreakpoint;
                     bool bridgeExecutionActive = _activeRequests.Count != 0 || _executionTasks.Values.Any(task => !task.IsCompleted);
+                    // The DAP transport can still be initializing when the shared LSP/console
+                    // session is already usable. Transport absence alone does not mean a debugger
+                    // owns the runspace; actual debugger activity and unsettled breakpoints do.
                     bool ready = !debugger.IsActive && !debugger.IsDebugExecutionActive && !debuggerStopped &&
-                        debugger.IsDebugServerActive && debugger.AreDebugBreakpointsSettled && !bridgeExecutionActive;
+                        debugger.AreDebugBreakpointsSettled && !bridgeExecutionActive;
                     await WriteAsync(new BridgeResponse
                     {
                         Operation = "readiness",
@@ -224,7 +243,11 @@ namespace Microsoft.PowerShell.EditorServices.Server
                         ProcessId = Process.GetCurrentProcess().Id,
                         Generation = _generation,
                         HostInstanceId = _host.InstanceId,
-                        RunspaceInstanceId = _host.Runspace.InstanceId,
+                        RunspaceInstanceId = _transportRunspaceInstanceId,
+                        ExecutionTargetRunspaceInstanceId = _host.Runspace.InstanceId,
+                        ExecutionTargetGeneration = _host.RunspaceChangeGeneration,
+                        IsRemoteRunspace = IsRemoteRunspace,
+                        ComputerName = _host.CurrentRunspace.SessionDetails.ComputerName,
                         SessionGeneration = request.SessionGeneration,
                         ProtocolVersion = ProtocolVersion,
                     }, cancellationToken).ConfigureAwait(false);
@@ -246,7 +269,13 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 ProcessId = Process.GetCurrentProcess().Id,
                 Generation = _generation,
                 HostInstanceId = _host.InstanceId,
-                RunspaceInstanceId = _host.Runspace.InstanceId,
+                RunspaceInstanceId = _transportRunspaceInstanceId,
+                ExecutionTargetRunspaceInstanceId = _host.Runspace.InstanceId,
+                ExecutionTargetGeneration = _host.RunspaceChangeGeneration,
+                AdmittedTargetRunspaceInstanceId = request.ExecutionTargetRunspaceInstanceId,
+                AdmittedTargetGeneration = request.ExecutionTargetGeneration,
+                IsRemoteRunspace = IsRemoteRunspace,
+                ComputerName = _host.CurrentRunspace.SessionDetails.ComputerName,
                 SessionGeneration = request.SessionGeneration,
             };
 
@@ -274,7 +303,17 @@ namespace Microsoft.PowerShell.EditorServices.Server
                 return;
             }
 
-            ActiveRequest requestCancellation = new(request.SessionGeneration, lifetimeToken);
+            if (!IsExecutionTargetCurrent(request))
+            {
+                _executionAdmission.Release();
+                response.Status = "Rejected";
+                response.Error = "The active runspace changed before the editor request was admitted.";
+                await WriteAsync(response, lifetimeToken).ConfigureAwait(false);
+                return;
+            }
+
+            ActiveRequest requestCancellation = new(request.SessionGeneration, request.ExecutionTargetRunspaceInstanceId,
+                request.ExecutionTargetGeneration, lifetimeToken);
             if (!_activeRequests.TryAdd(request.RequestId, requestCancellation))
             {
                 _executionAdmission.Release();
@@ -286,31 +325,62 @@ namespace Microsoft.PowerShell.EditorServices.Server
 
             try
             {
-                PSCommand command = request.Scope == "File"
-                    ? new PSCommand().AddCommand(request.Script)
+                PSCommand command = request.Scope == "Filesystem"
+                    ? new PSCommand().AddScript(RemoteFilesystemBridge.Script, true).AddArgument(request.Script)
+                    : request.Scope == "File"
+                    ? IsRemoteRunspace
+                        ? new PSCommand()
+                            .AddScript("param($scriptPath,$expectedHash) if (-not [IO.File]::Exists($scriptPath)) { throw 'Remote script missing.' }; $sha=[Security.Cryptography.SHA256]::Create(); try { $actual=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($scriptPath)))).Replace('-','') } finally { $sha.Dispose() }; if ($actual -cne $expectedHash) { throw 'Remote script changed.' }; & $scriptPath")
+                            .AddArgument(request.Script).AddArgument(request.ExpectedContentHash)
+                        : new PSCommand().AddCommand(request.Script)
                     : new PSCommand().AddScript(request.Script, request.Scope == "Script");
                 PowerShellExecutionOptions options = new()
                 {
                     IsEditorBridgeRequest = true,
                     RequiresForeground = true,
                     WriteInputToHost = false,
-                    WriteOutputToHost = true,
+                    WriteOutputToHost = request.Scope != "Filesystem",
                     AddToHistory = false,
-                    ThrowOnError = false,
+                    ThrowOnError = request.Scope == "Filesystem",
                     ThrowOnTerminatingError = true,
                 };
 
-                await _host.ExecutePSCommandAsync(command, requestCancellation.Token, options).ConfigureAwait(false);
+                System.Collections.Generic.IReadOnlyList<PSObject> output = await _host.ExecuteEditorBridgeCommandAsync(command, options,
+                    request.ExecutionTargetRunspaceInstanceId, request.ExecutionTargetGeneration,
+                    requestCancellation.Token).ConfigureAwait(false);
+                if (request.Scope == "Filesystem")
+                {
+                    if (output.Count != 1 || output[0]?.BaseObject is not string data || data.Length > 3000000)
+                    {
+                        throw new InvalidDataException("Invalid filesystem result.");
+                    }
+                    response.FilesystemResult = data;
+                }
                 response.Status = "Completed";
+            }
+            catch (StaleExecutionTargetException)
+            {
+                response.Status = "Rejected";
+                response.Error = "The active runspace changed before the editor request began executing.";
             }
             catch (OperationCanceledException)
             {
-                response.Status = "Cancelled";
+                if (_host.IsRecoveringRunspace || !IsExecutionTargetCurrent(request))
+                {
+                    response.Status = "Rejected";
+                    response.Error = "The active runspace became unusable before the editor request could settle.";
+                }
+                else
+                {
+                    response.Status = "Cancelled";
+                }
             }
             catch (Exception exception)
             {
                 response.Status = "Failed";
-                response.Error = exception.GetType().Name;
+                response.Error = request.Scope == "Filesystem"
+                    ? RemoteFilesystemBridge.GetFilesystemFailureKind(exception)
+                    : exception.GetType().Name;
             }
             finally
             {
@@ -345,17 +415,25 @@ namespace Microsoft.PowerShell.EditorServices.Server
             }
         }
 
+        private bool IsRemoteRunspace => _host.CurrentRunspace.RunspaceOrigin != RunspaceOrigin.Local;
+
+        private bool IsExecutionTargetCurrent(BridgeRequest request) =>
+            request.ExecutionTargetRunspaceInstanceId == _host.Runspace.InstanceId &&
+            request.ExecutionTargetGeneration == _host.RunspaceChangeGeneration;
+
         private bool IsValid(BridgeRequest request) =>
             !string.IsNullOrWhiteSpace(request.RequestId)
             && request.ProcessId == Process.GetCurrentProcess().Id
             && string.Equals(request.Generation, _generation, StringComparison.Ordinal)
             && request.HostInstanceId == _host.InstanceId
-            && request.RunspaceInstanceId == _host.Runspace.InstanceId
+            && request.RunspaceInstanceId == _transportRunspaceInstanceId
+            && IsExecutionTargetCurrent(request)
             && request.SessionGeneration > 0
             && request.ProtocolVersion == ProtocolVersion
             && request.Operation == "execute"
             && (request.Scope is "Current" or "Script" ||
-                request.Scope == "File" && !string.IsNullOrWhiteSpace(request.Script) && Path.IsPathRooted(request.Script) && File.Exists(request.Script))
+                request.Scope == "Filesystem" && request.Script != null && request.Script.Length <= 3000000 ||
+                request.Scope == "File" && IsValidFileRequest(request))
             && request.Script is not null;
 
         private bool IsValidCancel(BridgeRequest request) =>
@@ -363,7 +441,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
             && request.ProcessId == Process.GetCurrentProcess().Id
             && string.Equals(request.Generation, _generation, StringComparison.Ordinal)
             && request.HostInstanceId == _host.InstanceId
-            && request.RunspaceInstanceId == _host.Runspace.InstanceId
+            && request.RunspaceInstanceId == _transportRunspaceInstanceId
             && request.SessionGeneration > 0
             && request.ProtocolVersion == ProtocolVersion;
 
@@ -372,10 +450,29 @@ namespace Microsoft.PowerShell.EditorServices.Server
             && request.ProcessId == Process.GetCurrentProcess().Id
             && string.Equals(request.Generation, _generation, StringComparison.Ordinal)
             && request.HostInstanceId == _host.InstanceId
-            && request.RunspaceInstanceId == _host.Runspace.InstanceId
+            && request.RunspaceInstanceId == _transportRunspaceInstanceId
             && request.SessionGeneration > 0
             && request.ProtocolVersion == ProtocolVersion
             && request.Operation == "readiness";
+
+        private bool IsValidFileRequest(BridgeRequest request)
+        {
+            if (string.IsNullOrWhiteSpace(request.Script))
+            {
+                return false;
+            }
+
+            if (IsRemoteRunspace)
+            {
+                // The target runspace validates the actual filesystem path.
+                return request.ExpectedContentHash?.Length == 64 && (request.Script.StartsWith("/", StringComparison.Ordinal) ||
+                    (request.Script.Length >= 3 && char.IsLetter(request.Script[0]) && request.Script[1] == ':' &&
+                     (request.Script[2] == '\\' || request.Script[2] == '/')) ||
+                    request.Script.StartsWith(@"\\", StringComparison.Ordinal));
+            }
+
+            return Path.IsPathRooted(request.Script) && File.Exists(request.Script);
+        }
 
         private static async Task<string> ReadBoundedLineAsync(StreamReader reader, CancellationToken cancellationToken)
         {
@@ -452,6 +549,51 @@ namespace Microsoft.PowerShell.EditorServices.Server
 
         private async Task WriteAsync(BridgeResponse response, CancellationToken cancellationToken)
         {
+            // Only expose native connection metadata for the exact authenticated target.
+            RunspaceInfo target = _host.CurrentRunspace;
+            object connection = target.Runspace.ConnectionInfo;
+            // PowerShellStandard does not reference the transport-specific types.
+            if (target.RunspaceOrigin == RunspaceOrigin.PSSession &&
+                target.Runspace.InstanceId == response.ExecutionTargetRunspaceInstanceId &&
+                _host.RunspaceChangeGeneration == response.ExecutionTargetGeneration)
+            {
+                string typeName = connection?.GetType().FullName;
+                if (typeName is "System.Management.Automation.Runspaces.SSHConnectionInfo" or
+                    "System.Management.Automation.Runspaces.WSManConnectionInfo")
+                {
+                    Type type = connection.GetType();
+                    response.ConnectionHost = type.GetProperty("ComputerName")?.GetValue(connection) as string;
+                    response.ConnectionPort = type.GetProperty("Port")?.GetValue(connection) is int port && port > 0 ? port : null;
+                    if (target.PowerShellVersionDetails.IsVerified)
+                    {
+                        response.RemotePowerShellVersion = target.PowerShellVersionDetails.Version.ToString();
+                    }
+                    if (typeName.EndsWith(".SSHConnectionInfo", StringComparison.Ordinal))
+                    {
+                        response.ConnectionMethod = "Ssh";
+                        response.SshHost = response.ConnectionHost;
+                        response.SshUserName = type.GetProperty("UserName")?.GetValue(connection) as string;
+                        response.SshPort = response.ConnectionPort ?? 22;
+                        response.SshKeyFilePath = type.GetProperty("KeyFilePath")?.GetValue(connection) as string;
+                    }
+                    else
+                    {
+                        response.ConnectionMethod = "WinRm";
+                        response.UseSsl = string.Equals(type.GetProperty("Scheme")?.GetValue(connection) as string,
+                            "https", StringComparison.OrdinalIgnoreCase);
+                        response.ConfigurationName = type.GetProperty("ShellUri")?.GetValue(connection) as string;
+                        // Record the configured mechanism and credential presence only.
+                        // Certificate authentication cannot be recreated by this dialog.
+                        System.Reflection.PropertyInfo credentialProperty = type.GetProperty("Credential");
+                        string certificate = type.GetProperty("CertificateThumbprint")?.GetValue(connection) as string;
+                        if (credentialProperty != null && string.IsNullOrEmpty(certificate))
+                        {
+                            response.WinRmAuthentication = type.GetProperty("AuthenticationMechanism")?.GetValue(connection)?.ToString();
+                            response.HasExplicitCredential = credentialProperty.GetValue(connection) != null;
+                        }
+                    }
+                }
+            }
             await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -583,8 +725,11 @@ namespace Microsoft.PowerShell.EditorServices.Server
             public string Generation { get; set; }
             public Guid HostInstanceId { get; set; }
             public Guid RunspaceInstanceId { get; set; }
+            public Guid ExecutionTargetRunspaceInstanceId { get; set; }
+            public long ExecutionTargetGeneration { get; set; }
             public string Scope { get; set; }
             public string Script { get; set; }
+            public string ExpectedContentHash { get; set; }
             public string Token { get; set; }
             public long SessionGeneration { get; set; }
             public int ProtocolVersion { get; set; }
@@ -599,10 +744,16 @@ namespace Microsoft.PowerShell.EditorServices.Server
             private bool _settled;
             private Task _pendingAcknowledgment = Task.CompletedTask;
 
-            public ActiveRequest(long sessionGeneration, CancellationToken lifetimeToken)
+            public Guid TargetRunspaceInstanceId { get; }
+
+            public long TargetGeneration { get; }
+
+            public ActiveRequest(long sessionGeneration, Guid targetRunspaceInstanceId, long targetGeneration, CancellationToken lifetimeToken)
             {
                 _source = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
                 _sessionGeneration = sessionGeneration;
+                TargetRunspaceInstanceId = targetRunspaceInstanceId;
+                TargetGeneration = targetGeneration;
             }
 
             public CancellationToken Token => _source.Token;
@@ -668,6 +819,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
 
         private sealed class BridgeResponse
         {
+            public string FilesystemResult { get; set; }
             public string Operation { get; set; }
             public string RequestId { get; set; }
             public string Status { get; set; }
@@ -676,6 +828,10 @@ namespace Microsoft.PowerShell.EditorServices.Server
             public string Generation { get; set; }
             public Guid HostInstanceId { get; set; }
             public Guid RunspaceInstanceId { get; set; }
+            public Guid ExecutionTargetRunspaceInstanceId { get; set; }
+            public long ExecutionTargetGeneration { get; set; }
+            public Guid AdmittedTargetRunspaceInstanceId { get; set; }
+            public long AdmittedTargetGeneration { get; set; }
             public long SessionGeneration { get; set; }
             public int ProtocolVersion { get; set; }
             public long DebugServerGeneration { get; set; }
@@ -684,6 +840,20 @@ namespace Microsoft.PowerShell.EditorServices.Server
             public bool DebuggerStopped { get; set; }
             public bool DebugServerActive { get; set; }
             public bool ForegroundExecutionActive { get; set; }
+            public bool IsRemoteRunspace { get; set; }
+            public string ComputerName { get; set; }
+            public string SshHost { get; set; }
+            public string SshUserName { get; set; }
+            public int? SshPort { get; set; }
+            public string SshKeyFilePath { get; set; }
+            public string ConnectionMethod { get; set; }
+            public string ConnectionHost { get; set; }
+            public int? ConnectionPort { get; set; }
+            public bool? UseSsl { get; set; }
+            public string ConfigurationName { get; set; }
+            public string RemotePowerShellVersion { get; set; }
+            public string WinRmAuthentication { get; set; }
+            public bool? HasExplicitCredential { get; set; }
         }
     }
 }

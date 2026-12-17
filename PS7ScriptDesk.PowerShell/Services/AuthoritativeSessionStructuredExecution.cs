@@ -108,7 +108,8 @@ public sealed class AuthoritativeSessionStructuredExecutionAdapter : IEditorExec
                 request.Mode,
                 request.DirectRunSelectionApproved,
                 request.SavedScriptPath,
-                request.DirectReadHostSelectionApproved).ConfigureAwait(false);
+                request.DirectReadHostSelectionApproved,
+                request.ExpectedTarget).ConfigureAwait(false);
             var endedAt = DateTimeOffset.UtcNow;
             var executionEvent = result.Status switch
             {

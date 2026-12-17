@@ -1,0 +1,25 @@
+--- a/src/PowerShellEditorServices/Server/RemoteFilesystemBridge.cs
++++ b/src/PowerShellEditorServices/Server/RemoteFilesystemBridge.cs
+@@ -103,8 +103,11 @@
+         $fields = $records[0] -split ':', 4
+         if ($fields.Count -lt 3 -or $fields[0] -cne $principal -or $fields[2] -notmatch '^[0-9]+$') { throw 'The requested Linux principal could not be resolved on the remote system.' }
+         return $fields[2]
+     }
++    function New-ResolvedNativeAclChange($edit, [string] $identityId) {
++        return @{ action=[string]$edit.action; type=([string]$edit.type).ToUpperInvariant(); identityId=$identityId; rights=[string]$edit.rights }
++    }
+     function Assert-NativeAclMutation($beforeEntries, $afterEntries, $changes, [bool] $isWindowsPlatform) {
+         if (!$isWindowsPlatform -and $changes.Count -gt 0 -and !$afterEntries) { throw 'Native ACL read-back retrieval failed after mutation.' }
+         foreach ($edit in $changes) {
+             if ($edit.action -eq 'Add') {
+@@ -448,9 +451,9 @@
+                     $principal = if ($edit.type -eq 'User') { 'u' } else { 'g' }
+                     if ($edit.action -eq 'Add') { $arguments += @('-m', ($principal + ':' + $identityId + ':' + $edit.rights)) }
+                     elseif ($edit.action -eq 'Remove') { $arguments += @('-x', ($principal + ':' + $identityId)) }
+                     else { throw 'Unsupported native Unix ACL operation.' }
+-                    $resolvedAclChanges += @{ action=$edit.action; type=$principal.ToUpperInvariant(); identityId=$identityId; rights=$edit.rights }
++                    $resolvedAclChanges += New-ResolvedNativeAclChange $edit $identityId
+                 }
+                 & setfacl @arguments -- $p
+                 if ($LASTEXITCODE -ne 0) { throw 'The native Unix ACL update failed.' }
+             }

@@ -47,11 +47,11 @@ public sealed class PsesPackageRuntimeStagerTests
             File.WriteAllText(Path.Combine(common, "Microsoft.PowerShell.EditorServices.Hosting.dll"), "hosting dependency");
             File.WriteAllText(Path.Combine(module, "PowerShellEditorServices.psd1"), "ModuleVersion = '4.7.0'");
             File.WriteAllText(Path.Combine(module, "Start-EditorServices.ps1"), "# startup fixture");
-            File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.protocol"), ["PSES=4.7.0", "Protocol=1"]);
+            File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.protocol"), ["PSES=4.7.0", "Protocol=2"]);
             var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(assembly)));
             File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.manifest"),
             [
-                "PSES=4.7.0", "Protocol=1",
+                "PSES=4.7.0", "Protocol=2",
                 "Assembly=PowerShellEditorServices/bin/Common/Microsoft.PowerShell.EditorServices.dll",
                 $"SHA256={hash}"
             ]);
@@ -102,11 +102,11 @@ public sealed class PsesPackageRuntimeStagerTests
             File.WriteAllText(assembly, "superseded runtime fixture");
             File.WriteAllText(Path.Combine(module, "PowerShellEditorServices.psd1"), "ModuleVersion = '99.0.0'");
             File.WriteAllText(Path.Combine(module, "Start-EditorServices.ps1"), "# legacy startup fixture");
-            File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.protocol"), ["PSES=99.0.0", "Protocol=1"]);
+            File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.protocol"), ["PSES=99.0.0", "Protocol=2"]);
             var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(assembly)));
             File.WriteAllLines(Path.Combine(source, "ScriptDeskEditorBridge.manifest"),
             [
-                "PSES=99.0.0", "Protocol=1", $"Assembly={assemblyRelativePath}", $"SHA256={hash}"
+                "PSES=99.0.0", "Protocol=2", $"Assembly={assemblyRelativePath}", $"SHA256={hash}"
             ]);
 
             Assert.False(PsesEditorBridgeRuntimeContract.TryValidate(source, out _));

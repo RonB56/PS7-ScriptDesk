@@ -697,6 +697,8 @@ namespace PS7ScriptDesk.Shell
             ArgumentNullException.ThrowIfNull(viewModel);
             Dispatcher.VerifyAccess();
             Volatile.Write(ref _viewModel, viewModel);
+            viewModel.RemoteSaveAsRequested = SaveRemoteAsForTabAsync;
+            viewModel.RemoteComputersChanged += SaveRemoteComputers;
             if (_liveConsoleServiceForObservation is IPowerShellProfileSessionControl profileSessionControl)
             {
                 _powerShellProfilesMenuController = new PowerShellProfilesMenuController(
@@ -1518,6 +1520,7 @@ namespace PS7ScriptDesk.Shell
                 DeveloperDiagnostics.LogInfo("Startup", "ViewModel bound to synchronization context and PropertyChanged handler attached.");
                 ContextHelp.ValidateWindowTopics(this);
                 ApplyExplorerVisibilityLayout();
+                RestoreFloatingExplorer();
                 RefreshDebugCommandAvailability(false);
                 BeginIntelliSenseReadinessIndicator();
                 StartEditorMetadataWarmup();
@@ -1542,7 +1545,9 @@ namespace PS7ScriptDesk.Shell
                         TerminalConsole.RestoreTerminalFocusAsync(generation, cancellationToken),
                     reconcileAuthoritativeClear: () => Dispatcher.BeginInvoke(() =>
                         TerminalConsole.ReconcileAuthoritativeClear()),
-                    requestTerminalWarmStart: reason => RequestConsoleWarmStart(reason));
+                    requestTerminalWarmStart: reason => RequestConsoleWarmStart(reason),
+                    clearNativeRemote: (requestId, requestNative) => Dispatcher.InvokeAsync(
+                        () => TerminalConsole.ClearNativeRemoteAsync(requestId, requestNative)).Task.Unwrap());
 
                 EnableBoundedPsesTerminalIngress();
                 ViewModel.PromptReadyForTerminalDiagnostics += generation => TerminalConsole.ObservePromptBoundary(generation);
@@ -2612,7 +2617,7 @@ namespace PS7ScriptDesk.Shell
             }), System.Windows.Threading.DispatcherPriority.Input);
         }
 
-        private void OpenFile_Click(object sender, RoutedEventArgs e)
+        private async void OpenFile_Click(object sender, RoutedEventArgs e)
         {
             if (ViewModel is null)
             {
@@ -2620,6 +2625,18 @@ namespace PS7ScriptDesk.Shell
             }
 
             DeveloperDiagnostics.LogEventHandlerEntry("UI", "OpenFile_Click", "OpenFile menu/toolbar handler entered.");
+            if (ViewModel.IsRemoteSessionActive)
+            {
+                try
+                {
+                    var context = await ViewModel.GetRemoteFilesystemAsync(CancellationToken.None);
+                    var browser = new Dialogs.RemoteFilesystemBrowser(this, ViewModel, context.Target, context.Endpoint, context.Capabilities, false, false);
+                    if (browser.ShowDialog() == true && browser.Result is { } path)
+                        await ViewModel.OpenRemoteFileAsync(context.Endpoint, context.Capabilities.User, path, CancellationToken.None, context.Target);
+                }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, "Remote open"); }
+                return;
+            }
             var dialog = new Microsoft.Win32.OpenFileDialog
             {
                 Title = "Open Script File",
@@ -2663,8 +2680,17 @@ namespace PS7ScriptDesk.Shell
                 }
             }
 
-            var recentPaths = ViewModel?.GetRecentFilePathsSnapshot() ?? Array.Empty<string>();
-            var hasRecentPaths = recentPaths.Count > 0;
+            var localPaths = ViewModel?.GetRecentFilePathsSnapshot() ?? Array.Empty<string>();
+            LocalRecentScriptsMenu.Items.Clear();
+            foreach (var path in localPaths)
+            {
+                var local = new WpfMenuItem { Header = EscapeMenuItemHeader(path), Tag = RecentScriptMenuItemTagPrefix + path };
+                local.Click += RecentScriptMenuItem_Click; LocalRecentScriptsMenu.Items.Add(local);
+            }
+            LocalRecentScriptsMenu.IsEnabled = localPaths.Count > 0;
+            var recentPaths = ViewModel?.IsVerifiedRemoteConnection == true ? Array.Empty<string>() : localPaths;
+            var remoteRecent = ViewModel?.GetCurrentRemoteRecentFiles() ?? [];
+            var hasRecentPaths = recentPaths.Count > 0 || remoteRecent.Count > 0;
             RecentScriptsSectionTopSeparator.Visibility = Visibility.Visible;
             RecentScriptsSectionHeaderMenuItem.Visibility = Visibility.Visible;
             RecentScriptsSectionBottomSeparator.Visibility = Visibility.Visible;
@@ -2693,15 +2719,33 @@ namespace PS7ScriptDesk.Shell
                 menuItem.Click += RecentScriptMenuItem_Click;
                 FileMenuItem.Items.Insert(insertIndex + index, menuItem);
             }
+            for (var index = 0; index < remoteRecent.Count; index++)
+            {
+                var document = remoteRecent[index];
+                var menuItem = new WpfMenuItem
+                {
+                    Header = EscapeMenuItemHeader($"{document.Endpoint.Host} — {document.Path}"),
+                    Tag = RecentScriptMenuItemTagPrefix + "remote", DataContext = document
+                };
+                menuItem.Click += RecentScriptMenuItem_Click;
+                FileMenuItem.Items.Insert(insertIndex + recentPaths.Count + index, menuItem);
+            }
         }
 
-        private void RecentScriptMenuItem_Click(object sender, RoutedEventArgs e)
+        private async void RecentScriptMenuItem_Click(object sender, RoutedEventArgs e)
         {
             if (ViewModel is null ||
                 sender is not WpfMenuItem menuItem ||
                 menuItem.Tag is not string taggedPath ||
                 !taggedPath.StartsWith(RecentScriptMenuItemTagPrefix, StringComparison.Ordinal))
             {
+                return;
+            }
+
+            if (menuItem.DataContext is PS7ScriptDesk.Domain.Models.RemoteDocumentIdentity remote)
+            {
+                try { await ViewModel.OpenRecentRemoteFileAsync(remote); FocusActiveEditorSoon(); }
+                catch (Exception ex) { System.Windows.MessageBox.Show(this, ex.Message, "Open remote file"); }
                 return;
             }
 
@@ -2777,13 +2821,19 @@ namespace PS7ScriptDesk.Shell
             DeveloperDiagnostics.LogEventHandlerExit("UI", "OpenFolder_Click", "OpenFolder handler exited.");
         }
 
-        private void SaveFile_Click(object sender, RoutedEventArgs e)
+        private async void SaveFile_Click(object sender, RoutedEventArgs e)
         {
             if (ViewModel is null || ViewModel.SelectedTab is null)
             {
                 return;
             }
 
+            if (ViewModel.SelectedTab.RemoteDocument is { Path: { } remotePath } remote)
+            {
+                try { await ViewModel.SaveRemoteDocumentAsync(ViewModel.SelectedTab, remotePath, true, CancellationToken.None); }
+                catch (Exception ex) { new Dialogs.IdeMessageDialog(this, "Remote save", ex.Message, intent: Dialogs.IdeMessageIntent.Warning).ShowDialog(); }
+                return;
+            }
             DeveloperDiagnostics.LogUserAction(
                 "Editor",
                 "DocumentSaveRequested",
@@ -2802,13 +2852,27 @@ namespace PS7ScriptDesk.Shell
             ViewModel.SaveSelectedTab();
         }
 
-        private void SaveFileAs_Click(object sender, RoutedEventArgs e)
+        private async void SaveFileAs_Click(object sender, RoutedEventArgs e)
         {
             if (ViewModel is null || ViewModel.SelectedTab is null)
             {
                 return;
             }
 
+            if (ViewModel.SelectedTab.RemoteDocument is { } remote)
+            {
+                try
+                {
+                    var context = await ViewModel.GetRemoteFilesystemAsync(CancellationToken.None);
+                    if (!remote.Endpoint.Matches(context.Endpoint)) throw new IOException("The original endpoint is unavailable.");
+                    var browser = new Dialogs.RemoteFilesystemBrowser(this, ViewModel, context.Target, context.Endpoint, context.Capabilities,
+                        false, true, ViewModel.SelectedTab.Title, remote.Path);
+                    if (browser.ShowDialog() == true && browser.Result is { } path)
+                        await ViewModel.SaveRemoteDocumentAsync(ViewModel.SelectedTab, path, true, CancellationToken.None, context.Target);
+                }
+                catch (Exception ex) { new Dialogs.IdeMessageDialog(this, "Remote Save As", ex.Message, intent: Dialogs.IdeMessageIntent.Warning).ShowDialog(); }
+                return;
+            }
             DeveloperDiagnostics.LogUserAction("Editor", "DocumentSaveAsRequested", "Save As requested.");
             var dialog = new Microsoft.Win32.SaveFileDialog
             {
@@ -6201,7 +6265,8 @@ namespace PS7ScriptDesk.Shell
         private static IReadOnlyList<ParseErrorInfo> BuildParseErrorsFromTab(EditorTabViewModel tab)
         {
             return tab.SyntaxDiagnosticSpans
-                .Select(diagnostic => new ParseErrorInfo(diagnostic.Message, diagnostic.StartOffset, diagnostic.EndOffset))
+                .Select(diagnostic => new ParseErrorInfo(diagnostic.Message, diagnostic.StartOffset, diagnostic.EndOffset,
+                    diagnostic.Severity, diagnostic.SourceId, diagnostic.RuleId))
                 .ToList();
         }
 
@@ -8595,6 +8660,16 @@ namespace PS7ScriptDesk.Shell
                 return;
             }
 
+            if (ViewModel.IsRemoteSessionActive)
+            {
+                ViewModel.StatusText = "Debug is unavailable for a remote PowerShell runspace. The remote console remains connected.";
+                RefreshDebugCommandAvailability(false);
+                DeveloperDiagnostics.LogDecision("Debugger", "StartDebugRemoteTargetRejected",
+                    "Start Debug was rejected because the authoritative active runspace is remote.",
+                    "RemoteDebuggerUnsupported", new Dictionary<string, object?> { ["contentOmitted"] = true });
+                return;
+            }
+
             if (!ViewModel.RunCommand.CanExecute(null))
             {
                 DeveloperDiagnostics.LogDecision(
@@ -9243,6 +9318,9 @@ namespace PS7ScriptDesk.Shell
             {
                 return false;
             }
+
+            if (ViewModel.IsRemoteSessionActive)
+                return false;
 
             if (ViewModel.EffectiveRuntimeInfo is null)
             {
@@ -10405,6 +10483,7 @@ namespace PS7ScriptDesk.Shell
                 _bottomToolWindow?.CloseForOwnerShutdown();
                 _gitWorkspaceWindow?.Close();
                 _debugPaneWindow?.CloseForOwnerShutdown();
+                _explorerWindow?.CloseForOwnerShutdown();
                 _exportProgressWindow?.CloseForOwnerShutdown();
                 DisposeLiveSyntaxPumps();
                 DisposeAuthoringDiagnosticsPumps();
@@ -10436,6 +10515,14 @@ namespace PS7ScriptDesk.Shell
                     "AwaitExistingShutdown");
                 return;
             }
+
+            if (_remoteClosePreparationInProgress) return;
+            _remoteClosePreparationInProgress = true;
+            try
+            {
+                if (ViewModel is not null && !await ViewModel.TryPrepareRemoteDocumentsForCloseAsync()) return;
+            }
+            finally { _remoteClosePreparationInProgress = false; }
 
             if (!TryPrepareForWindowClose())
             {
@@ -11984,7 +12071,12 @@ namespace PS7ScriptDesk.Shell
         {
             using var layoutTransition = _layoutCoordinator.BeginTransition("ExplorerVisibility");
             CaptureConceptualLayoutState("BeforeExplorerVisibility");
-            var isVisible = ViewModel?.IsExplorerVisible ?? true;
+            var isVisible = (ViewModel?.IsExplorerVisible ?? true) && _explorerWindow is null;
+            if (_explorerWindow is not null)
+            {
+                if (ViewModel?.IsExplorerVisible == true && !_explorerWindow.IsVisible) _explorerWindow.Show();
+                else if (ViewModel?.IsExplorerVisible != true) _explorerWindow.Hide();
+            }
 
             if (isVisible)
             {
@@ -12173,6 +12265,7 @@ namespace PS7ScriptDesk.Shell
 
             settings.StartMaximized = WindowState == WindowState.Maximized;
             settings.IsExplorerVisible = ViewModel?.IsExplorerVisible ?? settings.IsExplorerVisible;
+            SaveExplorerWindowSettings(settings);
             settings.UiScalePercent = _uiScaleService.CurrentPercentage;
             settings.IsContextHelpEnabled = IsContextHelpEnabled;
             CopyDeveloperDiagnosticsSettings(_loadedSettings, settings);

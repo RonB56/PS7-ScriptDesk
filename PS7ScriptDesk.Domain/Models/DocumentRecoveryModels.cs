@@ -27,7 +27,11 @@ namespace PS7ScriptDesk.Domain.Models
         DateTime? OriginalLastWriteTimeUtc,
         long? OriginalLength,
         string? OriginalContentSha256,
-        bool IsUntitled);
+        bool IsUntitled,
+        RemoteDocumentIdentity? RemoteDocument = null,
+        string? RemoteContentHash = null,
+        int? RemoteEncodingCodePage = null,
+        bool RemoteEncodingPreamble = false);
 
     public sealed record DocumentRecoveryCandidate(
         string RecoveryId,
@@ -41,5 +45,9 @@ namespace PS7ScriptDesk.Domain.Models
         string? OriginalContentSha256,
         bool IsUntitled,
         DocumentRecoveryFileStatus OriginalFileStatus,
-        string StatusDescription);
+        string StatusDescription,
+        RemoteDocumentIdentity? RemoteDocument = null,
+        string? RemoteContentHash = null,
+        int? RemoteEncodingCodePage = null,
+        bool RemoteEncodingPreamble = false);
 }

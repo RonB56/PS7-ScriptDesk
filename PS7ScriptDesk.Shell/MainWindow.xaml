@@ -293,7 +293,14 @@
                 <MenuItem Header="_Close Tab" InputGestureText="Ctrl+W" Command="{Binding CloseTabCommand}" help:ContextHelp.Key="Command.CloseTab" />
                 <MenuItem Header="Close _All" InputGestureText="Ctrl+Shift+W" Command="{Binding CloseAllTabsCommand}" help:ContextHelp.Key="Command.CloseAll" />
                 <MenuItem Header="_Open..." InputGestureText="Ctrl+O" Click="OpenFile_Click" help:ContextHelp.Key="Command.OpenFile" />
-                <MenuItem Header="Open _Folder..." InputGestureText="Ctrl+Shift+O" Command="{Binding OpenWorkspaceFolderCommand}" help:ContextHelp.Key="Command.OpenFolder" />
+                <MenuItem Header="Open _Folder..." InputGestureText="Ctrl+Shift+O" Click="BrowseWorkspace_Click" help:ContextHelp.Key="Command.OpenFolder" />
+                <MenuItem Header="Local filesystem">
+                    <MenuItem Header="New Local Script" Click="NewLocalScript_Click" />
+                    <MenuItem Header="Open Local File..." Click="OpenLocalFile_Click" />
+                    <MenuItem Header="Open Local Folder..." Click="OpenLocalFolder_Click" />
+                    <MenuItem x:Name="LocalRecentScriptsMenu" Header="Recent Local Scripts" />
+                    <MenuItem Header="Save Local Copy..." Click="SaveLocalCopy_Click" />
+                </MenuItem>
                 <Separator x:Name="RecentScriptsSectionTopSeparator" />
                 <MenuItem x:Name="RecentScriptsSectionHeaderMenuItem"
                           Header="Recent _Scripts"
@@ -306,6 +313,7 @@
                 <Separator />
                 <MenuItem Header="_Save" InputGestureText="Ctrl+S" Click="SaveFile_Click" IsEnabled="{Binding IsDocumentEditingAvailable}" help:ContextHelp.Key="Command.Save" />
                 <MenuItem Header="Save _As..." InputGestureText="Ctrl+Shift+S" Click="SaveFileAs_Click" IsEnabled="{Binding IsDocumentEditingAvailable}" help:ContextHelp.Key="Command.SaveAs" />
+                <MenuItem Header="Save All" Click="SaveAllDocuments_Click" />
                 <MenuItem Header="Publish as _API" help:ContextHelp.Key="Command.PublishRestApi">
                     <MenuItem Header="_REST API..." Command="{Binding PublishRestApiCommand}" help:ContextHelp.Key="Command.PublishRestApi" />
                 </MenuItem>
@@ -492,6 +500,11 @@
                 <Separator />
                 <MenuItem Header="New PowerShell Session" Click="LaunchPowerShellSession_Click" />
                 <MenuItem Header="New PowerShell Session (Administrator)" Click="LaunchPowerShellAdministratorSession_Click" />
+                <Separator />
+                <MenuItem Header="Connect to Remote Computer..." Click="RemoteConnect_Click" IsEnabled="{Binding CanConnectRemote}"/>
+                <MenuItem x:Name="RemoteRecentMenuItem" Header="Recent Remote Connections" SubmenuOpened="RemoteRecent_SubmenuOpened"/>
+                <MenuItem Header="Manage Remote Connections..." Click="RemoteManage_Click"/>
+                <MenuItem Header="Disconnect Remote Session" Click="RemoteDisconnect_Click" IsEnabled="{Binding CanDisconnectRemote}"/>
             </MenuItem>
 
             <MenuItem Header="_Debug" help:ContextHelp.Key="Debug.Area">
@@ -628,7 +641,7 @@
                     </StackPanel>
                 </Button>
 
-                <Button Command="{Binding OpenWorkspaceFolderCommand}"
+                <Button Click="BrowseWorkspace_Click"
                         help:ContextHelp.Key="Command.OpenFolder"
                         Style="{StaticResource IdeToolbarButtonStyle}"
                         ToolTip="Open Folder (Ctrl+Shift+O)">
@@ -884,6 +897,71 @@
 
                 <Separator Style="{StaticResource IdeToolbarSeparatorStyle}" />
 
+                <!-- Remote connections -->
+                <Button x:Name="RemoteConnectionButton" Click="RemoteConnection_Click"
+                        AutomationProperties.AutomationId="RemoteConnectionButton"
+                        AutomationProperties.Name="Remote connection control"
+                        IsEnabled="{Binding CanUseRemoteConnectionButton}">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource IdeToolbarButtonStyle}">
+                            <Setter Property="ToolTip" Value="Connect to a remote computer"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsVerifiedRemoteConnection}" Value="True">
+                                    <Setter Property="ToolTip" Value="Disconnect remote session"/>
+                                    <Setter Property="Background" Value="#1769AA"/>
+                                    <Setter Property="Foreground" Value="White"/>
+                                    <DataTrigger.EnterActions>
+                                        <BeginStoryboard x:Name="RemoteBlink">
+                                            <Storyboard>
+                                                <ColorAnimation Storyboard.TargetProperty="(Control.Background).(SolidColorBrush.Color)"
+                                                                 From="#1769AA" To="#2C83C9" Duration="0:0:1.25"
+                                                                 AutoReverse="True" RepeatBehavior="Forever"/>
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </DataTrigger.EnterActions>
+                                    <DataTrigger.ExitActions>
+                                        <RemoveStoryboard BeginStoryboardName="RemoteBlink"/>
+                                    </DataTrigger.ExitActions>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                    <StackPanel Orientation="Horizontal">
+                        <Viewbox Style="{StaticResource ToolbarIconViewboxStyle}">
+                            <Path Data="M 2,7 H 10 V 3 L 16,8 L 10,13 V 9 H 2 Z" Style="{StaticResource ToolbarIconPositivePathStyle}"/>
+                        </Viewbox>
+                        <TextBlock VerticalAlignment="Center">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Text" Value="Connect"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsVerifiedRemoteConnection}" Value="True">
+                                            <Setter Property="Text" Value="Disconnect"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="RemoteRecentButton" Click="RemoteRecent_Click"
+                        ToolTip="Recent remote connections"
+                        AutomationProperties.Name="Remote connection options">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource IdeToolbarButtonStyle}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsVerifiedRemoteConnection}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                    <Button.ContextMenu>
+                        <ContextMenu />
+                    </Button.ContextMenu>
+                    <TextBlock Text="▾"/>
+                </Button>
+                <Separator Style="{StaticResource IdeToolbarSeparatorStyle}"/>
                 <!-- Help group -->
                 <Button Click="HelpOverview_Click"
                         help:ContextHelp.Key="App.Overview"
@@ -922,13 +1000,33 @@
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0"
-                               Text="{Binding ApplicationStatusText}"
-                               TextWrapping="NoWrap"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center"
-                               ToolTip="{Binding ApplicationStatusText}" />
+                    <Border Grid.Column="0" Padding="5,1" CornerRadius="3" BorderThickness="1">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Background" Value="Transparent" />
+                                <Setter Property="BorderBrush" Value="Transparent" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Warning">
+                                        <Setter Property="Background" Value="{DynamicResource Theme.Status.Warning.Background}" />
+                                        <Setter Property="BorderBrush" Value="{DynamicResource Theme.Status.Warning.Border}" />
+                                        <Setter Property="TextElement.Foreground" Value="{DynamicResource Theme.Status.Warning.Foreground}" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Error">
+                                        <Setter Property="Background" Value="{DynamicResource Theme.Status.Error.Background}" />
+                                        <Setter Property="BorderBrush" Value="{DynamicResource Theme.Status.Error.Border}" />
+                                        <Setter Property="TextElement.Foreground" Value="{DynamicResource Theme.Status.Error.Foreground}" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding StatusSeverity}" Value="Success">
+                                        <Setter Property="TextElement.Foreground" Value="{DynamicResource Theme.State.Success}" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <StackPanel Orientation="Horizontal"><TextBlock FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0" VerticalAlignment="Center"><TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Text" Value="" /><Style.Triggers><DataTrigger Binding="{Binding StatusSeverity}" Value="Warning"><Setter Property="Text" Value="&#xE7BA;" /></DataTrigger><DataTrigger Binding="{Binding StatusSeverity}" Value="Error"><Setter Property="Text" Value="&#xEA39;" /></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock><TextBlock Text="{Binding ApplicationStatusText}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" ToolTip="{Binding ApplicationStatusText}" /></StackPanel>
+                    </Border>
                     <TextBlock Grid.Column="1"
                                Margin="8,0,0,0"
                                MaxWidth="180"
@@ -948,7 +1046,7 @@
                                Text="{Binding ExecutionProgressText}"
                                Foreground="{DynamicResource Theme.Status.Warning.Foreground}"
                                FontWeight="SemiBold" />
-                <StatusBarItem Grid.Column="4" x:Name="EditorMetadataStatusItem" MaxWidth="220"
+                <StatusBarItem Grid.Column="5" x:Name="EditorMetadataStatusItem" MaxWidth="220"
                                help:ContextHelp.Key="Editor.Metadata"
                                Visibility="Collapsed">
                     <Border x:Name="EditorMetadataStatusBadge"
@@ -975,7 +1073,7 @@
                         </StackPanel>
                     </Border>
                 </StatusBarItem>
-                <StatusBarItem Grid.Column="5" Style="{StaticResource IdeStatusBarGroupStartItemStyle}"
+                <StatusBarItem Grid.Column="6" Style="{StaticResource IdeStatusBarGroupStartItemStyle}"
                                help:ContextHelp.Key="Help.Context">
                     <ToggleButton Style="{StaticResource StatusBarHelpToggleButtonStyle}"
                                   ToolTip="Turn advanced context help on or off"
@@ -1094,6 +1192,10 @@
                         <TextBlock DockPanel.Dock="Left"
                                    Text="Explorer"
                                    Style="{StaticResource IdeSectionHeaderTextStyle}" />
+                        <Button x:Name="PopOutExplorerButton" DockPanel.Dock="Right"
+                                Content="Pop Out" Style="{StaticResource IdeSecondaryButtonStyle}"
+                                ToolTip="Pop out Explorer" AutomationProperties.Name="Pop out Explorer"
+                                Click="PopOutExplorerButton_Click" />
                         <Button x:Name="CloseExplorerPanelButton"
                                 DockPanel.Dock="Right"
                                 Style="{StaticResource PanelCloseButtonStyle}"
@@ -1294,7 +1396,7 @@
 
                                 <Button help:ContextHelp.Key="Command.OpenFolder"
                                         Content="Open Folder"
-                                        Command="{Binding OpenWorkspaceFolderCommand}"
+                                        Click="BrowseWorkspace_Click"
                                         IsEnabled="{Binding IsWorkspaceCommandsEnabled}"
                                         Style="{StaticResource IdeSecondaryButtonStyle}"
                                         Margin="0,0,4,4"
@@ -1305,10 +1407,20 @@
                                         Content="Show in Explorer"
                                         Command="{Binding ShowWorkspaceFolderInExplorerCommand}"
                                         IsEnabled="{Binding IsWorkspaceCommandsEnabled}"
-                                        Style="{StaticResource IdeSecondaryButtonStyle}"
+
                                         Margin="0,0,0,4"
                                         MinWidth="96"
-                                        ToolTip="Open the current workspace folder in Windows Explorer. If a file is selected, Windows Explorer will highlight it there." />
+                                        ToolTip="Open the current workspace folder in Windows Explorer. If a file is selected, Windows Explorer will highlight it there.">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource IdeSecondaryButtonStyle}">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding HasRemoteWorkspace}" Value="True">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                </Button>
                             </WrapPanel>
                         </Grid>
                     </StackPanel>
@@ -1330,6 +1442,8 @@
                                        Margin="0,0,0,4" />
 
                             <TreeView x:Name="WorkspaceTree"
+                                      PreviewMouseRightButtonDown="WorkspaceTree_RightClick"
+                                      PreviewKeyDown="WorkspaceTree_KeyDown"
                                       help:ContextHelp.Key="Explorer.WorkspaceTree"
                                       Grid.Row="1"
                                       MinHeight="0"
@@ -1350,7 +1464,12 @@
                                 </TreeView.ItemContainerStyle>
                                 <TreeView.ItemTemplate>
                                     <HierarchicalDataTemplate ItemsSource="{Binding Children}">
-                                        <TextBlock Text="{Binding DisplayText}" Style="{StaticResource ExplorerTreeItemTextStyle}" />
+                                        <StackPanel Orientation="Horizontal">
+                                            <Path Width="15" Height="15" Margin="0,0,6,0" VerticalAlignment="Center"
+                                                  Fill="{DynamicResource Theme.Text.Secondary}"
+                                                  Data="{Binding IconKey, Converter={StaticResource FilesystemIconResourceConverter}}" />
+                                            <TextBlock Text="{Binding DisplayName}" Style="{StaticResource ExplorerTreeItemTextStyle}" />
+                                        </StackPanel>
                                     </HierarchicalDataTemplate>
                                 </TreeView.ItemTemplate>
                             </TreeView>
@@ -1465,6 +1584,8 @@
                             <TabControl.ItemTemplate>
                                 <DataTemplate>
                                     <StackPanel Orientation="Horizontal" help:ContextHelp.Key="Editor.TabStrip">
+                                        <TextBlock Text="&#xE7F8;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0" VerticalAlignment="Center"
+                                                   Visibility="{Binding IsRemoteOwned, Converter={StaticResource BooleanToVisibilityConverter}}" ToolTip="{Binding EditorTabToolTip}" />
                                         <TextBlock Text="{Binding DisplayTitle}"
                                                    Style="{StaticResource IdeEditorTabTitleStyle}"
                                                    VerticalAlignment="Center"
@@ -1699,12 +1820,27 @@
                                     Orientation="Horizontal"
                                     VerticalAlignment="Center"
                                     HorizontalAlignment="Right">
-                            <TextBlock x:Name="ConsoleRuntimeVersionTextBlock"
-                                       Text="{Binding EffectiveRuntimeInfo.VersionText, TargetNullValue=PowerShell 7}"
+                            <TextBlock x:Name="ConsoleRemoteEndpointTextBlock"
+                                       Text="{Binding RemoteSessionIndicatorText}"
+                                       Visibility="{Binding IsVerifiedRemoteConnection, Converter={StaticResource BooleanToVisibilityConverter}}"
                                        Style="{StaticResource IdeToolWindowMetaTextStyle}"
                                        Margin="0,0,10,0"
+                                       AutomationProperties.Name="Remote computer and connection address"/>
+                            <TextBlock x:Name="ConsoleRuntimeVersionTextBlock"
+                                       Margin="0,0,10,0"
                                        ToolTip="Active PowerShell runtime version"
-                                       AutomationProperties.Name="PowerShell runtime version" />
+                                       AutomationProperties.Name="PowerShell runtime version">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock" BasedOn="{StaticResource IdeToolWindowMetaTextStyle}">
+                                        <Setter Property="Text" Value="{Binding EffectiveRuntimeInfo.VersionText, TargetNullValue=PowerShell 7}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsVerifiedRemoteConnection}" Value="True">
+                                                <Setter Property="Text" Value="{Binding RemotePowerShellVersionText}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
                             <TextBlock x:Name="ConsoleSessionStatusTextBlock"
                                        Text="{Binding ConsoleSessionText, NotifyOnTargetUpdated=True}"
                                        TargetUpdated="ConsoleSessionStatusTextBlock_TargetUpdated"

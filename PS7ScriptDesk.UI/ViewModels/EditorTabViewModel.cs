@@ -48,12 +48,14 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         public ScriptDocumentIdentity DiagnosticDocument { get; } = new();
 
-        public EditorTabViewModel(string title, string content, string? filePath = null, string? recoveryId = null)
+        public EditorTabViewModel(string title, string content, string? filePath = null, string? recoveryId = null,
+            RemoteDocumentIdentity? remoteDocument = null)
         {
             _title = title;
             _content = content;
-            _filePath = filePath;
-            _language = DocumentLanguageClassifier.ClassifyPath(filePath ?? title);
+            RemoteDocument = remoteDocument;
+            _filePath = remoteDocument is null ? filePath : remoteDocument.Path;
+            _language = DocumentLanguageClassifier.ClassifyPath(_filePath ?? title);
             _isDirty = false;
             _recoveryId = string.IsNullOrWhiteSpace(recoveryId) ? Guid.NewGuid().ToString("N") : recoveryId;
             _lineNumbersText = "1";
@@ -70,6 +72,33 @@ namespace PS7ScriptDesk.UI.ViewModels
         }
 
         public event PropertyChangedEventHandler? PropertyChanged;
+
+        public RemoteDocumentIdentity? RemoteDocument { get; private set; }
+        public bool IsRemoteOwned => RemoteDocument is not null;
+        private bool _isRemoteEndpointAvailable;
+        public bool IsRemoteEndpointAvailable
+        {
+            get => _isRemoteEndpointAvailable;
+            set
+            {
+                if (_isRemoteEndpointAvailable == value) return;
+                _isRemoteEndpointAvailable = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(EditorTabToolTip));
+            }
+        }
+        public string? RemoteContentHash { get; set; }
+        public System.Text.Encoding RemoteEncoding { get; set; } = new System.Text.UTF8Encoding(false);
+
+        public void CommitRemoteIdentity(RemoteDocumentIdentity identity, string displayName)
+        {
+            if (RemoteDocument is null || !RemoteDocument.Endpoint.Matches(identity.Endpoint))
+                throw new InvalidOperationException("Remote document ownership cannot be changed.");
+            RemoteDocument = identity;
+            FilePath = identity.Path;
+            Title = displayName;
+            OnPropertyChanged(nameof(RemoteDocument));
+        }
 
         public string Title
         {
@@ -287,7 +316,9 @@ namespace PS7ScriptDesk.UI.ViewModels
         {
             get
             {
-                var pathText = string.IsNullOrWhiteSpace(FilePath) ? "Unsaved document" : FilePath;
+                var pathText = RemoteDocument is { } remote
+                    ? $"{remote.Endpoint.Host} — {remote.Endpoint.Method} {remote.Endpoint.Port}\n{remote.Path ?? "Unsaved remote document"}\n{(IsRemoteEndpointAvailable ? "Endpoint available" : "Endpoint unavailable")}"
+                    : string.IsNullOrWhiteSpace(FilePath) ? "Unsaved document" : FilePath;
                 return IsDebugSourceStale
                     ? $"This document changed after debugging started. The debugger is using an older source snapshot. Restart debugging to restore accurate source navigation.\n\n{pathText}"
                     : pathText;

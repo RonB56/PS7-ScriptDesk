@@ -41,7 +41,8 @@ public interface IAuthoritativeSessionStructuredExecution
         EditorExecutionMode mode = EditorExecutionMode.ScriptCall,
         bool directRunSelectionApproved = false,
         string? savedScriptPath = null,
-        bool directReadHostSelectionApproved = false);
+        bool directReadHostSelectionApproved = false,
+        EditorExecutionTarget? expectedTarget = null);
 }
 
 public sealed record AuthoritativeStructuredExecutionResult(

@@ -401,7 +401,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             return;
         }
 
-        using var service = new PowerShellCompletionService();
+        using var service = PowerShellCompletionTestRuntime.CreateService();
         var initializing = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = CreateReadinessHandler(initializing, null, pwshExecutablePath);
         service.CompletionEngineStatusChanged += handler;
@@ -418,7 +418,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
                 requestCancellation.Token,
                 TimeSpan.FromMilliseconds(350));
 
-            Assert.NotEmpty(result.Items);
+            Assert.True(result.Items.Count > 0, service.LastTransportFailure ?? "No transport failure recorded.");
         }
         finally
         {
@@ -435,7 +435,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             return;
         }
 
-        using var service = new PowerShellCompletionService();
+        using var service = PowerShellCompletionTestRuntime.CreateService();
         await StartWarmupAndWaitForReadyAsync(service, pwshExecutablePath);
 
         using var requestCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -446,7 +446,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             requestCancellation.Token,
             TimeSpan.FromMilliseconds(350));
 
-        Assert.NotEmpty(result.Items);
+        Assert.True(result.Items.Count > 0, service.LastTransportFailure ?? "No transport failure recorded.");
     }
 
     [Fact]
@@ -458,7 +458,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             return;
         }
 
-        using var service = new PowerShellCompletionService();
+        using var service = PowerShellCompletionTestRuntime.CreateService();
         var initializing = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = CreateReadinessHandler(initializing, ready, pwshExecutablePath);
@@ -488,7 +488,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
                 requestCancellation.Token,
                 TimeSpan.FromMilliseconds(350));
 
-            Assert.NotEmpty(result.Items);
+            Assert.True(result.Items.Count > 0, service.LastTransportFailure ?? "No transport failure recorded.");
         }
         finally
         {
@@ -505,7 +505,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             return;
         }
 
-        using var service = new PowerShellCompletionService();
+        using var service = PowerShellCompletionTestRuntime.CreateService();
         var initializing = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var readyCount = 0;
         var handler = new EventHandler<PowerShellCompletionEngineStatusChangedEventArgs>((_, args) =>
@@ -555,7 +555,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             return;
         }
 
-        using var service = new PowerShellCompletionService();
+        using var service = PowerShellCompletionTestRuntime.CreateService();
         await StartWarmupAndWaitForReadyAsync(service, pwshExecutablePath);
 
         using (var shortRequestCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
@@ -569,6 +569,8 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             Assert.Empty(timedOutResult.Items);
         }
 
+        // The response budget starts after the replacement helper is ready.
+        await StartWarmupAndWaitForReadyAsync(service, pwshExecutablePath);
         using var requestCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var recoveredResult = await service.GetCompletionsAsync(
             "Get-Ch",
@@ -577,7 +579,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             requestCancellation.Token,
             TimeSpan.FromMilliseconds(350));
 
-        Assert.NotEmpty(recoveredResult.Items);
+        Assert.True(recoveredResult.Items.Count > 0, service.LastTransportFailure ?? "No transport failure recorded.");
     }
 
     [Fact]
@@ -589,7 +591,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
             return;
         }
 
-        using var service = new PowerShellCompletionService();
+        using var service = PowerShellCompletionTestRuntime.CreateService();
         using var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
         var trueResult = await service.GetCompletionsAsync("$t", 2, pwshExecutablePath, cancellationTokenSource.Token);
@@ -602,43 +604,7 @@ public sealed class PowerShellIntelliSenseStartupReadinessTests
         Assert.Contains(lastExitCodeResult.Items, item => item.CompletionText == "$LASTEXITCODE");
     }
 
-    private static string? ResolvePwshExecutablePath()
-    {
-        var candidates = new[]
-        {
-            Environment.GetEnvironmentVariable("PWSH"),
-            Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".cache",
-                "codex-runtimes",
-                "codex-primary-runtime",
-                "dependencies",
-                "native",
-                "powershell",
-                "pwsh.exe"),
-            @"C:\Program Files\PowerShell\7\pwsh.exe"
-        };
-
-        foreach (var candidate in candidates)
-        {
-            if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        var pathValue = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-        foreach (var pathEntry in pathValue.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var candidate = Path.Combine(pathEntry, "pwsh.exe");
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return null;
-    }
+    private static string? ResolvePwshExecutablePath() => PowerShellCompletionTestRuntime.ResolveExecutable();
 
     private static async Task StartWarmupAndWaitForReadyAsync(PowerShellCompletionService service, string pwshExecutablePath)
     {

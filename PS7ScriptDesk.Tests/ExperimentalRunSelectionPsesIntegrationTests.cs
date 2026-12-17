@@ -29,7 +29,9 @@ public sealed class ExperimentalRunSelectionPsesIntegrationTests
         var requestId = Guid.NewGuid();
         using var service = new PsesOwnedInteractiveSessionService(
             new ExperimentalRunFileBridgeFeatureGate(false),
-            new ExperimentalRunSelectionBridgeFeatureGate(true));
+            new ExperimentalRunSelectionBridgeFeatureGate(true),
+            editorBridgeFeatureGate: null, loadProfilesAtStartup: false,
+            externalProcessDataRootResolver: TestRepositoryPaths.CreatePsesDataRoot);
         service.RawOutputReceived += (_, text) => output.Enqueue(text);
         try
         {

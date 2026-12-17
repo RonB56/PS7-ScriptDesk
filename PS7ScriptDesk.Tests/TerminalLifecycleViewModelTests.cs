@@ -1353,6 +1353,60 @@ public sealed class TerminalLifecycleViewModelTests
     }
 
     [Fact]
+    public async Task RemoteClearWithoutNativeServiceDoesNotChangeExecutionState()
+    {
+        var console = new RecordingLiveConsoleService { IsSessionRunning = true };
+        var terminal = new InteractiveTerminalCoordinator();
+        var viewModel = await CreateViewModelAsync(console, CreateRuntime(), terminal);
+        console.PrimeSession(1);
+        console.RaisePromptReady(1, @"C:\");
+        console.SetExecutionTarget(new PsesExecutionTargetInfo(Guid.NewGuid(), 4, true, "remote-test-host"));
+        await WaitUntilAsync(() => viewModel.IsRemoteSessionActive);
+        var state = terminal.State;
+        viewModel.ClearConsoleCommand.Execute(null);
+        await WaitUntilAsync(() => viewModel.StatusText.Contains("native remote clear service", StringComparison.Ordinal));
+        Assert.Equal(state, terminal.State);
+        Assert.False(viewModel.IsExecutionRunning);
+        Assert.Empty(console.CommandTexts);
+        Assert.Empty(console.RawInputs);
+        viewModel.Dispose();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoteNativeClearPreservesEditingAndExecutionState(bool succeeds)
+    {
+        var console = new RecordingLiveConsoleService { IsSessionRunning = true };
+        var terminal = new InteractiveTerminalCoordinator();
+        var viewModel = await CreateViewModelAsync(console, CreateRuntime(), terminal);
+        console.PrimeSession(1);
+        console.RaisePromptReady(1, @"C:");
+        console.SetExecutionTarget(new PsesExecutionTargetInfo(Guid.NewGuid(), 4, true, "remote-test-host"));
+        await WaitUntilAsync(() => viewModel.IsRemoteSessionActive);
+        terminal.SetState(InteractiveTerminalState.InteractiveInputEditing, "unfinished input");
+        var calls = 0;
+        console.NativeClear = (id, generation, _) =>
+        {
+            Assert.NotEqual(Guid.Empty, id);
+            Assert.Equal(1, generation);
+            calls++;
+            return succeeds ? Task.FromResult(true) : Task.FromException<bool>(new IOException("Renderer unavailable."));
+        };
+        viewModel.SetTerminalSessionControls(() => throw new InvalidOperationException("Unexpected reset"),
+            clearNativeRemote: async (_, request) => { await request(CancellationToken.None); });
+        viewModel.ClearConsoleCommand.Execute(null);
+        await WaitUntilAsync(() => viewModel.StatusText.Contains(
+            succeeds ? "Remote console cleared." : "Remote clear could not be confirmed.", StringComparison.Ordinal));
+        Assert.Equal(1, calls);
+        Assert.Equal(InteractiveTerminalState.InteractiveInputEditing, terminal.State);
+        Assert.False(viewModel.IsExecutionRunning);
+        Assert.Empty(console.CommandTexts);
+        Assert.Empty(console.RawInputs);
+        viewModel.Dispose();
+    }
+
+    [Fact]
     public async Task ResetPromptObservedDuringReset_IsReconciledAfterReplacementStarts()
     {
         var coordinator = new InteractiveTerminalCoordinator();
@@ -1602,6 +1656,96 @@ public sealed class TerminalLifecycleViewModelTests
         viewModel.Dispose();
     }
 
+    [Fact]
+    public async Task RemoteHistoryRequiresVerifiedSshAndPreservesNickname()
+    {
+        var console = new RecordingLiveConsoleService { IsSessionRunning = true };
+        var vm = await CreateViewModelAsync(console, CreateRuntime(), new InteractiveTerminalCoordinator());
+        try
+        {
+            console.PrimeSession(1);
+            console.RaisePromptReady(1, @"C:\");
+            console.SetExecutionTarget(new PsesExecutionTargetInfo(Guid.NewGuid(), 2, true, "entered-process"));
+            await WaitUntilAsync(() => vm.IsRemoteSessionActive);
+            Assert.Empty(vm.RecentRemoteComputers);
+            var ssh = new PsesExecutionTargetInfo(Guid.NewGuid(), 3, true, "reported-name", "HOST.example", "user", 2222);
+            console.SetExecutionTarget(ssh);
+            await WaitUntilAsync(() => vm.RecentRemoteComputers.Count == 1);
+            var saved = vm.RecentRemoteComputers[0];
+            vm.SaveRemoteComputer(saved with { Nickname = "My server" });
+            Assert.Contains("My server", vm.RemoteConnectionStateText);
+            Assert.Contains("HOST.example:2222", vm.RemoteConnectionStateText);
+            console.SetExecutionTarget(ssh with { RunspaceInstanceId = Guid.NewGuid(), Generation = 4 });
+            Assert.Single(vm.RemoteComputers);
+            Assert.Equal("My server", vm.RemoteComputers[0].Nickname);
+            console.RaiseStaleExecutionTarget(PsesExecutionTargetInfo.Local);
+            Assert.True(vm.IsRemoteSessionActive);
+            console.SetExecutionTarget(PsesExecutionTargetInfo.Local);
+            await WaitUntilAsync(() => !vm.IsRemoteSessionActive);
+            Assert.Equal("LOCAL SESSION", vm.RemoteConnectionStateText);
+        }
+        finally { vm.Dispose(); }
+    }
+
+    [Fact]
+    public async Task RemoteCancellationDoesNotCreateSuccessfulHistory()
+    {
+        var console = new RecordingLiveConsoleService { IsSessionRunning = true };
+        var terminal = new InteractiveTerminalCoordinator();
+        var vm = await CreateViewModelAsync(console, CreateRuntime(), terminal);
+        try
+        {
+            console.PrimeSession(1);
+            console.RaisePromptReady(1, @"C:\");
+            terminal.SetState(InteractiveTerminalState.InteractiveIdleAtPrompt, "ready");
+            await WaitUntilAsync(() => vm.CanConnectRemote);
+            var computer = PS7ScriptDesk.Application.Services.RemoteComputerPolicy.Validate(new RemoteComputer
+            { Nickname = "Test", Address = "host.example", Username = "user" });
+            vm.SaveRemoteComputer(computer);
+            await vm.ConnectRemoteAsync(computer);
+            Assert.False(vm.CanConnectRemote);
+            Assert.StartsWith("CONNECTING:", vm.RemoteConnectionStateText);
+            Assert.Empty(vm.RecentRemoteComputers);
+            console.RaiseInteractiveCommandCompleted(console.CommandRequestIds.Single(), LiveConsoleCommandOutcome.Interrupted);
+            await WaitUntilAsync(() => !vm.RemoteConnectionStateText.StartsWith("CONNECTING:", StringComparison.Ordinal));
+            Assert.Empty(vm.RecentRemoteComputers);
+            Assert.True(console.IsSessionRunning);
+        }
+        finally { vm.Dispose(); }
+    }
+
+    [Fact]
+    public async Task StaleRemoteVerificationFailureCannotAffectReplacementRequest()
+    {
+        var console = new RecordingLiveConsoleService { IsSessionRunning = true };
+        var terminal = new InteractiveTerminalCoordinator();
+        var vm = await CreateViewModelAsync(console, CreateRuntime(), terminal);
+        var verification = new TaskCompletionSource<PsesExecutionTargetInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+        console.RefreshTarget = _ => verification.Task;
+        try
+        {
+            console.PrimeSession(1);
+            console.RaisePromptReady(1, @"C:\");
+            terminal.SetState(InteractiveTerminalState.InteractiveIdleAtPrompt, "ready");
+            await WaitUntilAsync(() => vm.CanConnectRemote);
+            var computer = PS7ScriptDesk.Application.Services.RemoteComputerPolicy.Validate(new RemoteComputer
+                { Nickname = "Test", Address = "host.example", Username = "user" });
+            await vm.ConnectRemoteAsync(computer);
+            var first = console.CommandRequestIds.Single();
+            console.RaiseInteractiveCommandCompleted(first);
+            // Simulate the session reset that invalidates the pending verification.
+            typeof(MainWindowViewModel).GetMethod("ResetRemoteSessionState",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(vm, null);
+            terminal.SetState(InteractiveTerminalState.InteractiveIdleAtPrompt, "ready");
+            await WaitUntilAsync(() => vm.CanConnectRemote);
+            await vm.ConnectRemoteAsync(computer);
+            verification.SetException(new IOException("old verification failed"));
+            await Task.Delay(100);
+            Assert.StartsWith("CONNECTING:", vm.RemoteConnectionStateText);
+            Assert.False(vm.CanConnectRemote);
+        }
+        finally { vm.Dispose(); }
+    }
     private static Task<MainWindowViewModel> CreateViewModelAsync(
         RecordingLiveConsoleService console,
         PowerShellRuntimeInfo? runtime = null,
@@ -1727,8 +1871,12 @@ public sealed class TerminalLifecycleViewModelTests
     }
 }
 
-internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStructuredPromptReadinessSource, IPowerShellProfileSessionControl
+internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStructuredPromptReadinessSource, IPowerShellProfileSessionControl, IAuthoritativePsesExecutionTargetSource, IAuthoritativePsesExecutionTargetRefresh, INativeConsoleClear, IWorkspaceFilesystem
 {
+    public event Action? AvailabilityChanged;
+    public Func<PsesExecutionTargetInfo, FilesystemRequest, CancellationToken, Task<FilesystemResult>>? FilesystemHandler { get; set; }
+    public Task<FilesystemResult> ExecuteAsync(PsesExecutionTargetInfo target, FilesystemRequest request, CancellationToken cancellationToken) =>
+        FilesystemHandler?.Invoke(target, request, cancellationToken) ?? throw new NotSupportedException();
     public int? ProcessId { get; private set; }
     public int CurrentSessionGeneration { get; private set; }
     public bool IsSessionRunning { get; set; }
@@ -1740,11 +1888,15 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
     public bool IsCommandInProgress { get; set; }
     public bool IsHostAttached => true;
     public PowerShellRuntimeInfo? ActiveRuntime { get; private set; }
+    public PsesExecutionTargetInfo CurrentExecutionTarget { get; private set; } = PsesExecutionTargetInfo.Local;
     public string? CurrentWorkingDirectory => null;
     public List<string> Operations { get; } = new();
     public List<string> RawInputs { get; } = new();
     public List<string> CommandTexts { get; } = new();
     public List<Guid> CommandRequestIds { get; } = new();
+    public Func<Guid, int, CancellationToken, Task<bool>>? NativeClear { get; set; }
+    public Task<bool> RequestNativeClearAsync(Guid requestId, int generation, CancellationToken cancellationToken) =>
+        NativeClear?.Invoke(requestId, generation, cancellationToken) ?? Task.FromResult(false);
     public Exception? RawInputException { get; set; }
     public Action? BeforeRawInputWrite { get; set; }
     public LiveConsoleInterruptResult InterruptResult { get; set; } = new(
@@ -1773,6 +1925,7 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
     public event Action<int>? TerminalSessionStarted;
     public event Action<int>? TerminalSessionStopping;
     public event Action<int, string>? PromptReadyObserved;
+    public event Action<PsesExecutionTargetInfo>? ExecutionTargetChanged;
     public event Action<int, string>? RawOutputReceived;
     public event Action<StructuredPromptReadyObservation>? StructuredPromptReadyObserved;
     public event Func<int, string, bool, Task<bool>>? EditorOpenRequested { add { } remove { } }
@@ -1923,6 +2076,20 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
     public void RaiseRawOutput(string text) => RawOutputReceived?.Invoke(1, text);
 
     public void RaisePromptReady(int generation, string path) => PromptReadyObserved?.Invoke(generation, path);
+    public Func<CancellationToken, Task<PsesExecutionTargetInfo>>? RefreshTarget { get; set; }
+    public Task<PsesExecutionTargetInfo> RefreshExecutionTargetAsync(CancellationToken cancellationToken) =>
+        RefreshTarget?.Invoke(cancellationToken) ?? Task.FromResult(CurrentExecutionTarget);
+    public void RaiseStaleExecutionTarget(PsesExecutionTargetInfo target) => ExecutionTargetChanged?.Invoke(target);
+    public void SetExecutionTarget(PsesExecutionTargetInfo target)
+    {
+        CurrentExecutionTarget = target;
+        ExecutionTargetChanged?.Invoke(target);
+    }
+    public void SetFilesystemCommandInProgress(bool value)
+    {
+        IsCommandInProgress = value;
+        AvailabilityChanged?.Invoke();
+    }
     public void RaiseStructuredPromptReady(Guid requestId)
         => StructuredPromptReadyObserved?.Invoke(new StructuredPromptReadyObservation(
             requestId, CurrentSessionGeneration, ProcessId ?? 0, "C:\\"));

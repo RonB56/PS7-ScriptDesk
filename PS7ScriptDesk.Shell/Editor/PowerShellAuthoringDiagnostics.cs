@@ -104,15 +104,17 @@ namespace PS7ScriptDesk.Shell.Editor
                 // reporting.  Do not fall back to regex command scanning in that case because
                 // it is less accurate for modern PowerShell and can create false positives on
                 // large valid scripts.
-                return results;
+                return AsAuthoringWarnings(results);
             }
 
             AddDuplicateFunctionDiagnosticsFallback(scriptText, results);
             AddSuspiciousCommandDiagnosticsFallback(scriptText, results);
 
-            return results;
+            return AsAuthoringWarnings(results);
         }
 
+        private static IReadOnlyList<ParseErrorInfo> AsAuthoringWarnings(IEnumerable<ParseErrorInfo> diagnostics)
+            => diagnostics.Select(d => d with { Severity = ParseErrorInfo.WarningSeverity, SourceId = "Authoring" }).ToArray();
         private static void AddDuplicateFunctionDiagnosticsFromFacts(
             ScriptAuthoringFacts facts,
             string scriptText,

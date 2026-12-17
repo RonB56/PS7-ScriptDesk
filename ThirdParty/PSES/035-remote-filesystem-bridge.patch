@@ -1,0 +1,264 @@
+--- a/src/PowerShellEditorServices/Services/PowerShell/Host/PsesInternalHost.cs
++++ b/src/PowerShellEditorServices/Services/PowerShell/Host/PsesInternalHost.cs
+@@ -646,7 +646,7 @@
+             CancellationToken cancellationToken,
+             PowerShellExecutionOptions executionOptions = null) => ExecutePSCommandAsync<PSObject>(psCommand, cancellationToken, executionOptions);
+ 
+-        internal Task ExecuteEditorBridgeCommandAsync(
++        internal Task<IReadOnlyList<PSObject>> ExecuteEditorBridgeCommandAsync(
+             PSCommand psCommand,
+             PowerShellExecutionOptions executionOptions,
+             Guid expectedRunspaceInstanceId,
+--- a/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
++++ b/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
+@@ -325,11 +325,13 @@
+ 
+             try
+             {
+-                PSCommand command = request.Scope == "File"
++                PSCommand command = request.Scope == "Filesystem"
++                    ? new PSCommand().AddScript(RemoteFilesystemBridge.Script, true).AddArgument(request.Script)
++                    : request.Scope == "File"
+                     ? IsRemoteRunspace
+                         ? new PSCommand()
+-                            .AddScript("param($scriptPath) if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'The remote script path does not identify an existing file.' }; & $scriptPath")
+-                            .AddArgument(request.Script)
++                            .AddScript("param($scriptPath,$expectedHash) if (-not [IO.File]::Exists($scriptPath)) { throw 'Remote script missing.' }; $sha=[Security.Cryptography.SHA256]::Create(); try { $actual=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($scriptPath)))).Replace('-','') } finally { $sha.Dispose() }; if ($actual -cne $expectedHash) { throw 'Remote script changed.' }; & $scriptPath")
++                            .AddArgument(request.Script).AddArgument(request.ExpectedContentHash)
+                         : new PSCommand().AddCommand(request.Script)
+                     : new PSCommand().AddScript(request.Script, request.Scope == "Script");
+                 PowerShellExecutionOptions options = new()
+@@ -337,15 +339,23 @@
+                     IsEditorBridgeRequest = true,
+                     RequiresForeground = true,
+                     WriteInputToHost = false,
+-                    WriteOutputToHost = true,
++                    WriteOutputToHost = request.Scope != "Filesystem",
+                     AddToHistory = false,
+-                    ThrowOnError = false,
++                    ThrowOnError = request.Scope == "Filesystem",
+                     ThrowOnTerminatingError = true,
+                 };
+ 
+-                await _host.ExecuteEditorBridgeCommandAsync(command, options,
++                System.Collections.Generic.IReadOnlyList<PSObject> output = await _host.ExecuteEditorBridgeCommandAsync(command, options,
+                     request.ExecutionTargetRunspaceInstanceId, request.ExecutionTargetGeneration,
+                     requestCancellation.Token).ConfigureAwait(false);
++                if (request.Scope == "Filesystem")
++                {
++                    if (output.Count != 1 || output[0]?.BaseObject is not string data || data.Length > 3000000)
++                    {
++                        throw new InvalidDataException("Invalid filesystem result.");
++                    }
++                    response.FilesystemResult = data;
++                }
+                 response.Status = "Completed";
+             }
+             catch (StaleExecutionTargetException)
+@@ -420,6 +430,7 @@
+             && request.ProtocolVersion == ProtocolVersion
+             && request.Operation == "execute"
+             && (request.Scope is "Current" or "Script" ||
++                request.Scope == "Filesystem" && request.Script != null && request.Script.Length <= 3000000 ||
+                 request.Scope == "File" && IsValidFileRequest(request))
+             && request.Script is not null;
+ 
+@@ -451,10 +462,11 @@
+ 
+             if (IsRemoteRunspace)
+             {
+-                // A remote Linux path must never be checked through this Windows process.
+-                // PSES executes the path in the current native remote runspace.
+-                return request.Script.StartsWith("/", StringComparison.Ordinal) &&
+-                    !request.Script.Contains('\\');
++                // The target runspace validates the actual filesystem path.
++                return request.ExpectedContentHash?.Length == 64 && (request.Script.StartsWith("/", StringComparison.Ordinal) ||
++                    (request.Script.Length >= 3 && char.IsLetter(request.Script[0]) && request.Script[1] == ':' &&
++                     (request.Script[2] == '\\' || request.Script[2] == '/')) ||
++                    request.Script.StartsWith(@"\\", StringComparison.Ordinal));
+             }
+ 
+             return Path.IsPathRooted(request.Script) && File.Exists(request.Script);
+@@ -715,6 +727,7 @@
+             public long ExecutionTargetGeneration { get; set; }
+             public string Scope { get; set; }
+             public string Script { get; set; }
++            public string ExpectedContentHash { get; set; }
+             public string Token { get; set; }
+             public long SessionGeneration { get; set; }
+             public int ProtocolVersion { get; set; }
+@@ -804,6 +817,7 @@
+ 
+         private sealed class BridgeResponse
+         {
++            public string FilesystemResult { get; set; }
+             public string Operation { get; set; }
+             public string RequestId { get; set; }
+             public string Status { get; set; }
+--- /dev/null
++++ b/src/PowerShellEditorServices/Server/RemoteFilesystemBridge.cs
+@@ -0,0 +1,164 @@
++// Copyright (c) Microsoft Corporation.
++// Licensed under the MIT License.
++
++namespace Microsoft.PowerShell.EditorServices.Server
++{
++    // Fixed script executed by the existing serialized host pipeline. All user data
++    // is passed as one argument. No path is interpolated into executable source.
++    internal static class RemoteFilesystemBridge
++    {
++        internal const string Script = @"
++param([string] $requestJson)
++$ErrorActionPreference = 'Stop'
++$r = ConvertFrom-Json -InputObject $requestJson
++$user = [Environment]::UserName
++$windows = [IO.Path]::DirectorySeparatorChar -eq '\'
++if ($windows) { $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
++if ($r.operation -ne 'capabilities' -and $r.user -cne $user) { throw 'Remote security context changed.' }
++function FullPath([string] $p) {
++    if ([string]::IsNullOrWhiteSpace($p) -or ![IO.Path]::IsPathRooted($p)) { throw 'An absolute filesystem path is required.' }
++    return [IO.Path]::GetFullPath($p)
++}
++function HashFile([string] $p) {
++    if (![IO.File]::Exists($p)) { return $null }
++    $sha = [Security.Cryptography.SHA256]::Create()
++    $stream = [IO.File]::OpenRead($p)
++    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
++    finally { $stream.Dispose(); $sha.Dispose() }
++}
++function ItemInfo($i) {
++    $length = $null
++    if (!$i.PSIsContainer -and $i -is [IO.FileInfo]) { $length = $i.Length }
++    return @{ name=$i.Name; path=$i.FullName; directory=($i -is [IO.DirectoryInfo]);
++        length=$length; created=$i.CreationTimeUtc.ToString('o'); modified=$i.LastWriteTimeUtc.ToString('o');
++        attributes=$i.Attributes.ToString() }
++}
++function SafeTree([string] $p) {
++    $stack = New-Object 'System.Collections.Generic.Stack[string]'
++    $stack.Push($p)
++    $count = 0
++    while ($stack.Count -gt 0) {
++        $current = $stack.Pop()
++        $attr = [IO.File]::GetAttributes($current)
++        if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Links and junctions cannot be mutated.' }
++        if (++$count -gt 10000) { throw 'Directory exceeds the operation limit.' }
++        if (($attr -band [IO.FileAttributes]::Directory) -ne 0) {
++            foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($current)) { $stack.Push($child) }
++        }
++    }
++}
++function SafeAncestors([string] $p) {
++    $current = [IO.Path]::GetDirectoryName($p)
++    while ($current) {
++        if ([IO.Directory]::Exists($current) -and (([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
++            throw 'Links and junctions cannot be traversed for mutations.'
++        }
++        $next = [IO.Path]::GetDirectoryName($current)
++        if ($next -eq $current) { break }
++        $current = $next
++    }
++}
++function CopySafe([string] $src, [string] $dst) {
++    if ([IO.Directory]::Exists($src)) {
++        [void][IO.Directory]::CreateDirectory($dst)
++        foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($src)) {
++            CopySafe $child ([IO.Path]::Combine($dst, [IO.Path]::GetFileName($child)))
++        }
++    } else { [IO.File]::Copy($src, $dst, $false) }
++}
++$result = @{ user=$user; windows=$windows }
++switch ($r.operation) {
++    'capabilities' {
++        $result.location = (Get-Location).ProviderPath
++        $result.roots = @([IO.DriveInfo]::GetDrives() | Where-Object IsReady | ForEach-Object { $_.RootDirectory.FullName })
++    }
++    'list' {
++        $p = FullPath $r.path
++        $dir = New-Object IO.DirectoryInfo($p)
++        if (!$dir.Exists) { throw 'Directory does not exist.' }
++        $items = @($dir.EnumerateFileSystemInfos() | Select-Object -First 2001)
++        if ($items.Count -gt 2000) { throw 'Directory exceeds the listing limit.' }
++        $result.items = @($items | ForEach-Object { ItemInfo $_ })
++        $result.path = $dir.FullName
++        $result.parent = if ($dir.Parent) { $dir.Parent.FullName } else { $null }
++    }
++    'read' {
++        $p = FullPath $r.path
++        $info = New-Object IO.FileInfo($p)
++        if (!$info.Exists -or $info.Length -gt 1048576) { throw 'File is missing or exceeds the transfer limit.' }
++        $bytes = [IO.File]::ReadAllBytes($p)
++        if ($bytes.Length -gt 1048576) { throw 'File exceeds the transfer limit.' }
++        $result.data = [Convert]::ToBase64String($bytes)
++        $result.hash = HashFile $p
++        $result.item = ItemInfo $info
++        $sha = [Security.Cryptography.SHA256]::Create()
++        try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
++        if ($actual -ne $result.hash) { throw 'File changed during read.' }
++    }
++    'save' {
++        $p = FullPath $r.path
++        SafeAncestors $p
++        if ([IO.File]::Exists($p) -and (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Linked files cannot be replaced.' }
++        $bytes = [Convert]::FromBase64String($r.data)
++        if ($bytes.Length -gt 1048576) { throw 'File exceeds the transfer limit.' }
++        if ((HashFile $p) -cne $r.expectedHash) { throw 'Destination changed.' }
++        $parent = [IO.Path]::GetDirectoryName($p)
++        $temp = [IO.Path]::Combine($parent, '.ps7sd-' + [Guid]::NewGuid().ToString('N') + '.tmp')
++        $created = $false
++        try {
++            $stream = [IO.File]::Open($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
++            $created = $true
++            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }
++            if ((HashFile $p) -cne $r.expectedHash) { throw 'Destination changed before replacement.' }
++            if ($null -eq $r.expectedHash) { [IO.File]::Move($temp, $p) }
++            else { [IO.File]::Replace($temp, $p, [System.Management.Automation.Language.NullString]::Value) }
++            $created = $false
++            $result.hash = HashFile $p
++            $sha = [Security.Cryptography.SHA256]::Create()
++            try { $expected = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
++            if ($result.hash -cne $expected) { throw 'Write could not be confirmed.' }
++        } finally { if ($created -and [IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
++    }
++    'stat' {
++        $p = FullPath $r.path
++        $result.hash = HashFile $p
++        if ([IO.File]::Exists($p) -or [IO.Directory]::Exists($p)) { $result.item = ItemInfo (Get-Item -LiteralPath $p) }
++    }
++    'newFile' {
++        $p = FullPath $r.path
++        SafeAncestors $p
++        $stream = [IO.File]::Open($p, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
++        $stream.Dispose()
++    }
++    'newFolder' {
++        $p = FullPath $r.path
++        SafeAncestors $p
++        if ([IO.File]::Exists($p) -or [IO.Directory]::Exists($p)) { throw 'Destination exists.' }
++        [void][IO.Directory]::CreateDirectory($p)
++    }
++    { $_ -in 'copy','move','delete' } {
++        $p = FullPath $r.path
++        if ([IO.Path]::GetPathRoot($p) -eq $p) { throw 'Filesystem roots are protected.' }
++        SafeAncestors $p
++        SafeTree $p
++        if ($null -ne $r.expectedHash -and (HashFile $p) -cne $r.expectedHash) { throw 'Source changed.' }
++        if ($r.operation -eq 'delete') {
++            if ([IO.Directory]::Exists($p)) { [IO.Directory]::Delete($p, $true) } else { [IO.File]::Delete($p) }
++        } else {
++            $dst = FullPath $r.destination
++            SafeAncestors $dst
++            $comparison = if ($windows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
++            $prefix = $p.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
++            if ($dst.Equals($p, $comparison) -or $dst.StartsWith($prefix, $comparison)) { throw 'Destination is inside the source.' }
++            if ([IO.File]::Exists($dst) -or [IO.Directory]::Exists($dst)) { throw 'Destination exists.' }
++            if ($r.operation -eq 'copy') { CopySafe $p $dst }
++            elseif ([IO.Directory]::Exists($p)) { [IO.Directory]::Move($p, $dst) }
++            else { [IO.File]::Move($p, $dst) }
++        }
++    }
++    default { throw 'Unsupported filesystem operation.' }
++}
++ConvertTo-Json -InputObject $result -Depth 8 -Compress
++";
++    }
++}

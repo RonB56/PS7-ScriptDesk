@@ -23,13 +23,15 @@ using PS7ScriptDesk.UI.Commands;
 
 namespace PS7ScriptDesk.UI.ViewModels
 {
-    public class MainWindowViewModel : INotifyPropertyChanged, IDisposable
+    public partial class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     {
         private const int MaximumRecentFiles = 10;
         private const string GitDiagnosticsDocumentTitle = "Git Diagnostics.txt";
         private readonly IFileDocumentService _fileDocumentService;
         private readonly IRuntimeService _runtimeService;
         private readonly ILiveConsoleService _liveConsoleService;
+        private readonly IAuthoritativePsesExecutionTargetSource? _psesExecutionTargetSource;
+        private PsesExecutionTargetInfo _psesExecutionTarget = PsesExecutionTargetInfo.Local;
         private readonly IPowerShellRuntimeSessionCoordinator? _runtimeSessionCoordinator;
         private readonly IWorkspaceFolderService _workspaceFolderService;
         private readonly IGitService? _gitService;
@@ -60,6 +62,7 @@ namespace PS7ScriptDesk.UI.ViewModels
         private Guid? _structuredInterruptRequestId;
         private Guid? _activeCoordinatorExecutionRequestId;
         private Guid? _activeInternalTerminalCommandRequestId;
+        private int _remoteClearInProgress;
         private int _activeInternalTerminalCommandGeneration;
         private int? _activeInternalTerminalCommandProcessId;
         private readonly IStructuredPromptReadinessSource? _structuredPromptReadinessSource;
@@ -117,6 +120,7 @@ namespace PS7ScriptDesk.UI.ViewModels
         private string _terminalDisplayText;
         private string _applicationActivityText = string.Empty;
         private string _debuggerOutputText = string.Empty;
+        private Func<Guid, Func<CancellationToken, Task<bool>>, Task>? _clearNativeRemoteSink;
         private Action?         _clearTerminalSink;
         private Action?         _focusTerminalSink;
         private Action<string>?  _terminalWarmStartRequestSink;
@@ -269,6 +273,12 @@ namespace PS7ScriptDesk.UI.ViewModels
                 _gitWorkspaceCoordinator.RefreshRequested += GitWorkspaceCoordinator_RefreshRequested;
             _userPromptService = userPromptService;
             _liveConsoleService = liveConsoleService;
+            _psesExecutionTargetSource = liveConsoleService as IAuthoritativePsesExecutionTargetSource;
+            if (_psesExecutionTargetSource is not null)
+            {
+                _psesExecutionTarget = _psesExecutionTargetSource.CurrentExecutionTarget;
+                _psesExecutionTargetSource.ExecutionTargetChanged += OnPsesExecutionTargetChanged;
+            }
             _structuredPromptReadinessSource = liveConsoleService as IStructuredPromptReadinessSource;
             _runtimeSessionCoordinator = runtimeSessionCoordinator;
             _exeExportService = exeExportService;
@@ -325,8 +335,8 @@ namespace PS7ScriptDesk.UI.ViewModels
             SourceControl = new SourceControlViewModel();
 
             NewScriptCommand = new RelayCommand(OnNewScript);
-            CloseTabCommand = new RelayCommand(OnCloseTab);
-            _closeAllTabsCommand = new RelayCommand(OnCloseAllTabs, CanCloseAllTabs);
+            CloseTabCommand = new RelayCommand(async parameter => await OnCloseTabAsync(parameter));
+            _closeAllTabsCommand = new RelayCommand(async () => await OnCloseAllTabsAsync(), CanCloseAllTabs);
             CloseAllTabsCommand = _closeAllTabsCommand;
             _runCommand = new RelayCommand(async () => await OnRunAsync(), CanRunScript);
             RunCommand = _runCommand;
@@ -400,6 +410,8 @@ namespace PS7ScriptDesk.UI.ViewModels
             // the user called 'exit' before the sentinel was echoed).
             _liveConsoleService.CommandExecutionCompleted += OnTerminalCommandCompleted;
             _liveConsoleService.InteractiveCommandCompleted += OnInteractiveCommandCompleted;
+            if (_liveConsoleService is IWorkspaceFilesystem workspaceFilesystem)
+                workspaceFilesystem.AvailabilityChanged += OnWorkspaceFilesystemAvailabilityChanged;
             _liveConsoleService.SessionTerminated       += OnSessionTerminated;
             _liveConsoleService.TerminalSessionStarted   += OnTerminalSessionStarted;
             _liveConsoleService.TerminalSessionStopping  += OnTerminalSessionStopping;
@@ -466,6 +478,8 @@ namespace PS7ScriptDesk.UI.ViewModels
             get => _statusText;
             set
             {
+                if (!_publishingImportantStatus && DateTime.UtcNow < _statusHoldUntil) return;
+                if (!_publishingImportantStatus) SetStatusSeverity("Information");
                 if (_statusText != value || _lastStatusWasGitNotification != _settingGitNotification)
                 {
                     var previousApplicationStatus = ApplicationStatusText;
@@ -495,6 +509,12 @@ namespace PS7ScriptDesk.UI.ViewModels
         public void SetGitNotificationStatus(string message) => GitNotificationStatusText = message;
 
         public string ApplicationStatusText => _lastStatusWasGitNotification || IsRoutineStatus(_statusText) ? "Ready" : _statusText;
+
+        public string RemoteSessionIndicatorText => IsVerifiedRemoteConnection
+            ? $"{_psesExecutionTarget.ComputerName} — {RemoteEndpointText}"
+            : string.Empty;
+
+        public bool IsRemoteSessionActive => _psesExecutionTarget.IsRemote;
 
         private static bool IsRoutineStatus(string text)
         {
@@ -836,7 +856,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             }
         }
 
-        public bool CanSwitchBranches => !OpenTabs.Any(tab => tab is not DiffTabViewModel && tab.IsDirty && !string.IsNullOrWhiteSpace(tab.FilePath));
+        public bool CanSwitchBranches => !OpenTabs.Any(tab => !tab.IsRemoteOwned && tab is not DiffTabViewModel && tab.IsDirty && !string.IsNullOrWhiteSpace(tab.FilePath));
 
         public string BranchSwitchDisabledReason => CanSwitchBranches ? string.Empty : "One or more open documents have unsaved changes. Save or close them before switching branches.";
 
@@ -989,7 +1009,7 @@ namespace PS7ScriptDesk.UI.ViewModels
         {
             var attemptId = Guid.NewGuid().ToString("N");
             var safetySnapshot = OpenTabs
-                .Where(tab => tab is not DiffTabViewModel && !string.IsNullOrWhiteSpace(tab.FilePath))
+                .Where(tab => !tab.IsRemoteOwned && tab is not DiffTabViewModel && !string.IsNullOrWhiteSpace(tab.FilePath))
                 .Select(tab => new
                 {
                     Tab = tab,
@@ -1080,7 +1100,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private void ReloadCleanOpenDocuments()
         {
-            foreach (var tab in OpenTabs.Where(tab => tab is not DiffTabViewModel && !tab.IsDirty && !string.IsNullOrWhiteSpace(tab.FilePath)).ToArray())
+            foreach (var tab in OpenTabs.Where(tab => !tab.IsRemoteOwned && tab is not DiffTabViewModel && !tab.IsDirty && !string.IsNullOrWhiteSpace(tab.FilePath)).ToArray())
             {
                 if (File.Exists(tab.FilePath)) ReloadTabAfterGitDiscard(tab, tab.FilePath!);
             }
@@ -1622,8 +1642,8 @@ namespace PS7ScriptDesk.UI.ViewModels
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(IsDocumentEditingAvailable));
                     OnPropertyChanged(nameof(ActiveDocumentText));
-                    _selectedTabFilePathToRestore = _selectedTab?.FilePath;
-                    SourceControl.SetCurrentFile(_selectedTab?.FilePath);
+                    _selectedTabFilePathToRestore = _selectedTab?.IsRemoteOwned == true ? null : _selectedTab?.FilePath;
+                    SourceControl.SetCurrentFile(_selectedTab?.IsRemoteOwned == true ? null : _selectedTab?.FilePath);
                     RefreshCommandStates();
                 }
             }
@@ -1772,9 +1792,9 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         public int InteractiveTerminalCoordinatorGeneration => _interactiveTerminalCoordinator.Snapshot.Generation;
 
-        public string WorkspaceFileCountText => $"Workspace Files: {_workspaceFileCount}";
+        public string WorkspaceFileCountText => $"Loaded files: {_workspaceFileCount}";
 
-        public string WorkspaceFolderCountText => $"Workspace Folders: {_workspaceFolderCount}";
+        public string WorkspaceFolderCountText => $"Loaded folders: {_workspaceFolderCount}";
 
         public string CurrentWorkspaceText =>
             string.IsNullOrWhiteSpace(_currentWorkspaceFolderPath)
@@ -1842,6 +1862,10 @@ namespace PS7ScriptDesk.UI.ViewModels
 
             _interactiveTerminalCoordinator.StateChanged -= OnInteractiveTerminalStateChanged;
             _liveConsoleService.InteractiveCommandCompleted -= OnInteractiveCommandCompleted;
+            if (_liveConsoleService is IWorkspaceFilesystem workspaceFilesystem)
+                workspaceFilesystem.AvailabilityChanged -= OnWorkspaceFilesystemAvailabilityChanged;
+            if (_psesExecutionTargetSource is not null)
+                _psesExecutionTargetSource.ExecutionTargetChanged -= OnPsesExecutionTargetChanged;
             if (_gitWorkspaceCoordinator is not null)
                 _gitWorkspaceCoordinator.RefreshRequested -= GitWorkspaceCoordinator_RefreshRequested;
             if (_executionCoordinator is not null)
@@ -2021,13 +2045,21 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return;
             }
 
+            if (sourceInfo is not null && (sourceInfo.DocumentId != SelectedTab.DiagnosticDocument.DocumentId ||
+                sourceInfo.DocumentRevision != SelectedTab.DocumentRevision))
+            {
+                StatusText = "The editor selection belongs to an older document revision.";
+                return;
+            }
+            var operation = CaptureEditorOperation(SelectedTab, requireClean: false);
+            if (operation is null) return;
             await ExecuteEditorThroughCoordinatorAsync(
                 $"{SelectedTab.Title} (selection)",
                 selectedScriptText,
                 EditorExecutionMode.RunSelection,
                 executeInCurrentScope: true,
                 sourceFilePath: null,
-                sourceInfo: sourceInfo).ConfigureAwait(false);
+                sourceInfo: sourceInfo, operation: operation).ConfigureAwait(false);
         }
 
         public Task InitializeTerminalHostAsync(IntPtr hostHandle, int width, int height)
@@ -2053,7 +2085,13 @@ namespace PS7ScriptDesk.UI.ViewModels
                 StatusText = "No workspace folder selected";
                 return;
             }
-
+            if (HasRemoteWorkspace)
+            {
+                _remoteWorkspaceEndpoint = null;
+                _remoteWorkspaceUser = null;
+                OnPropertyChanged(nameof(HasRemoteWorkspace));
+            }
+            _workspaceOwnershipGeneration++;
             _currentWorkspaceFolderPath = folderPath;
             _workspaceFilterText = string.Empty;
             OnPropertyChanged(nameof(WorkspaceFilterText));
@@ -2076,6 +2114,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return;
             }
 
+            if (HasRemoteWorkspace) { _ = OpenSelectedRemoteWorkspaceItemAsync(SelectedWorkspaceItem.FullPath); return; }
             OpenFileFromPath(SelectedWorkspaceItem.FullPath);
         }
 
@@ -2178,8 +2217,10 @@ namespace PS7ScriptDesk.UI.ViewModels
             Func<int, CancellationToken, Task<TerminalFocusRestoreResult>>? restoreTerminalFocus = null,
             Action? normalizeTerminalInteractiveState = null,
             Action? reconcileAuthoritativeClear = null,
-            Action<string>? requestTerminalWarmStart = null)
+            Action<string>? requestTerminalWarmStart = null,
+            Func<Guid, Func<CancellationToken, Task<bool>>, Task>? clearNativeRemote = null)
         {
+            _clearNativeRemoteSink = clearNativeRemote;
             _clearTerminalSink  = clearTerminal;
             _focusTerminalSink  = focusTerminal;
             _normalizeTerminalInteractiveStateSink = normalizeTerminalInteractiveState;
@@ -2507,6 +2548,11 @@ namespace PS7ScriptDesk.UI.ViewModels
                         if (restoredTab is not null)
                         {
                             handledCount++;
+                            if (restoredTab.IsRemoteOwned)
+                            {
+                                StatusText = "Remote recovery restored. Reconnect to save remotely or use Save Local Copy.";
+                                break;
+                            }
                             var saveAsPath = _userPromptService.ShowSaveFileDialog(GetSuggestedSaveFileName(restoredTab));
                             if (!string.IsNullOrWhiteSpace(saveAsPath))
                             {
@@ -2564,13 +2610,19 @@ namespace PS7ScriptDesk.UI.ViewModels
                     string.IsNullOrWhiteSpace(candidate.DisplayName) ? "Recovered Untitled.ps1" : candidate.DisplayName,
                     candidate.Content ?? string.Empty,
                     candidate.OriginalFilePath,
-                    candidate.RecoveryId);
+                    candidate.RecoveryId,
+                    candidate.RemoteDocument);
                 OpenTabs.Add(tab);
             }
             else
             {
                 tab.SetRecoveryId(candidate.RecoveryId);
                 tab.Content = candidate.Content ?? string.Empty;
+            }
+            if (candidate.RemoteDocument is not null)
+            {
+                tab.RemoteContentHash = candidate.RemoteContentHash;
+                tab.RemoteEncoding = RestoreRemoteEncoding(candidate.RemoteEncodingCodePage, candidate.RemoteEncodingPreamble);
             }
 
             if (!string.IsNullOrWhiteSpace(candidate.OriginalFilePath))
@@ -2600,14 +2652,19 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private EditorTabViewModel? FindTabForRecovery(DocumentRecoveryCandidate candidate)
         {
-            if (!string.IsNullOrWhiteSpace(candidate.OriginalFilePath))
+            if (candidate.RemoteDocument?.Path is not null)
+            {
+                return OpenTabs.FirstOrDefault(tab => candidate.RemoteDocument.Matches(tab.RemoteDocument));
+            }
+
+            if (candidate.RemoteDocument is null && !string.IsNullOrWhiteSpace(candidate.OriginalFilePath))
             {
                 var normalizedPath = NormalizeStoredPath(candidate.OriginalFilePath);
                 if (normalizedPath is not null)
                 {
                     foreach (var tab in OpenTabs)
                     {
-                        if (!string.IsNullOrWhiteSpace(tab.FilePath) &&
+                        if (!tab.IsRemoteOwned && !string.IsNullOrWhiteSpace(tab.FilePath) &&
                             string.Equals(NormalizeStoredPath(tab.FilePath), normalizedPath, StringComparison.OrdinalIgnoreCase))
                         {
                             return tab;
@@ -2806,14 +2863,16 @@ namespace PS7ScriptDesk.UI.ViewModels
 
             return new PendingRecoverySnapshot(
                 tab.RecoveryId,
-                NormalizeStoredPath(tab.FilePath),
+                tab.RemoteDocument is null ? NormalizeStoredPath(tab.FilePath) : tab.RemoteDocument.Path,
                 tab.Title,
                 tab.CaptureContentSnapshot(),
                 DateTime.UtcNow,
                 tab.LastKnownFileWriteTimeUtc,
                 tab.LastKnownFileLength,
                 tab.LastKnownFileContentSha256,
-                string.IsNullOrWhiteSpace(tab.FilePath));
+                string.IsNullOrWhiteSpace(tab.FilePath),
+                tab.RemoteDocument, tab.RemoteContentHash, tab.RemoteEncoding.CodePage,
+                tab.RemoteEncoding.GetPreamble().Length > 0);
         }
 
         private void ClearRecoveryStateForTab(EditorTabViewModel tab, string reason)
@@ -2952,7 +3011,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
             foreach (var tab in OpenTabs)
             {
-                if (!string.IsNullOrWhiteSpace(tab.FilePath) && File.Exists(tab.FilePath))
+                if (!tab.IsRemoteOwned && !string.IsNullOrWhiteSpace(tab.FilePath) && File.Exists(tab.FilePath))
                 {
                     reopenFilePaths.Add(tab.FilePath);
                     reopenDocuments.Add(CreateOpenDocumentState(tab));
@@ -2963,13 +3022,20 @@ namespace PS7ScriptDesk.UI.ViewModels
             {
                 IsExplorerVisible = IsExplorerVisible,
                 UiScalePercent = UiScalePercentage,
-                LastWorkspaceFolderPath = !string.IsNullOrWhiteSpace(_currentWorkspaceFolderPath) && Directory.Exists(_currentWorkspaceFolderPath)
-                    ? _currentWorkspaceFolderPath
+                LastWorkspaceFolderPath = !string.IsNullOrWhiteSpace(HasRemoteWorkspace ? _localWorkspaceBeforeRemote : _currentWorkspaceFolderPath) &&
+                    Directory.Exists(HasRemoteWorkspace ? _localWorkspaceBeforeRemote : _currentWorkspaceFolderPath)
+                    ? (HasRemoteWorkspace ? _localWorkspaceBeforeRemote : _currentWorkspaceFolderPath)
                     : null,
                 SelectedRuntimeExecutablePath = SelectedRuntimeItem?.RuntimeInfo.LaunchExecutablePath ?? _preferredRuntimeItem?.RuntimeInfo.LaunchExecutablePath,
-                SelectedTabFilePath = SelectedTab?.FilePath,
+                SelectedTabFilePath = SelectedTab?.IsRemoteOwned == true ? null : SelectedTab?.FilePath,
                 RecentFilePaths = new List<string>(_recentFilePaths),
+                RemoteRecentFiles = GetRemoteRecentFiles().ToList(),
+                RemoteOpenDocuments = _pendingRemoteOpen.Concat(OpenTabs.Where(t => t.RemoteDocument?.Path is not null)
+                    .Select(t => t.RemoteDocument!)).Distinct().ToList(),
+                RemoteWorkspace = _remoteWorkspaceEndpoint is { } endpoint && _currentWorkspaceFolderPath is { } remotePath
+                    ? new(endpoint, remotePath) : _pendingRemoteWorkspace,
                 ReopenFilePaths = reopenFilePaths,
+                RemoteComputers = RemoteComputers.ToList(),
                 ReopenDocuments = reopenDocuments
             };
 
@@ -2989,6 +3055,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return;
             }
 
+            RestoreRemoteComputers(settings.RemoteComputers);
             IsExplorerVisible = settings.IsExplorerVisible;
             _selectedRuntimeExecutablePathToRestore = NormalizeStoredRuntimePath(settings.SelectedRuntimeExecutablePath);
 
@@ -3008,6 +3075,11 @@ namespace PS7ScriptDesk.UI.ViewModels
             EditorCurrentLineBackgroundHex = TryGetOptionalStringProperty(settings, "EditorCurrentLineBackgroundHex");
             ForceHighContrastSelectedText = TryGetOptionalBoolProperty(settings, "ForceHighContrastSelectedText") ?? true;
             _selectedTabFilePathToRestore = NormalizeStoredPath(settings.SelectedTabFilePath);
+            _remoteRecent.Clear();
+            foreach (var document in (settings.RemoteRecentFiles ?? new()).AsEnumerable().Reverse()) AddRemoteRecent(document);
+            _pendingRemoteOpen.Clear();
+            _pendingRemoteOpen.AddRange(settings.RemoteOpenDocuments ?? new());
+            _pendingRemoteWorkspace = settings.RemoteWorkspace;
 
             _recentFilePaths.Clear();
             for (var index = settings.RecentFilePaths.Count - 1; index >= 0; index--)
@@ -3033,7 +3105,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             {
                 foreach (var openTab in OpenTabs)
                 {
-                    if (!string.IsNullOrWhiteSpace(openTab.FilePath) &&
+                    if (!openTab.IsRemoteOwned && !string.IsNullOrWhiteSpace(openTab.FilePath) &&
                         string.Equals(openTab.FilePath, _selectedTabFilePathToRestore, StringComparison.OrdinalIgnoreCase))
                     {
                         SelectedTab = openTab;
@@ -3559,7 +3631,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             {
                 foreach (var existingTab in OpenTabs)
                 {
-                    if (!string.IsNullOrWhiteSpace(existingTab.FilePath) &&
+                    if (!existingTab.IsRemoteOwned && !string.IsNullOrWhiteSpace(existingTab.FilePath) &&
                         string.Equals(existingTab.FilePath, normalizedFilePath, StringComparison.OrdinalIgnoreCase))
                     {
                         SelectedTab = existingTab;
@@ -3756,6 +3828,12 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private SaveOperationOutcome SaveTabCoreWithOutcome(EditorTabViewModel tab)
         {
+            if (tab.IsRemoteOwned)
+            {
+                StatusText = "Remote save is unavailable. The document remains modified.";
+                return SaveOperationOutcome.Failed;
+            }
+
             var normalizedFilePath = NormalizeStoredPath(tab.FilePath);
             if (normalizedFilePath is null)
             {
@@ -3839,6 +3917,12 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private SaveOperationOutcome SaveTabAsCoreWithOutcome(EditorTabViewModel tab, string filePath)
         {
+            if (tab.IsRemoteOwned)
+            {
+                StatusText = "Remote Save As is unavailable. The original document was preserved.";
+                return SaveOperationOutcome.Failed;
+            }
+
             var normalizedFilePath = NormalizeStoredPath(NormalizeScriptSavePath(filePath));
             if (normalizedFilePath is null)
             {
@@ -4764,6 +4848,16 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private void OnNewScript()
         {
+            if (_psesExecutionTarget.IsRemote)
+            {
+                _ = CreateRemoteScriptAsync();
+                return;
+            }
+            CreateLocalScript();
+        }
+
+        public void CreateLocalScript()
+        {
             var title = $"Untitled{_untitledCounter}.ps1";
             var tab = new EditorTabViewModel(
                 title,
@@ -4781,7 +4875,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             AppLogger.Info("MainWindow", $"{title} opened");
         }
 
-        private void OnCloseTab(object? parameter)
+        private async Task OnCloseTabAsync(object? parameter)
         {
             var tabToClose = parameter as EditorTabViewModel ?? SelectedTab;
 
@@ -4791,7 +4885,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return;
             }
 
-            if (!TryHandleUnsavedChanges(tabToClose))
+            if (!(tabToClose.IsRemoteOwned ? await TryHandleRemoteUnsavedChangesAsync(tabToClose) : TryHandleUnsavedChanges(tabToClose)))
             {
                 return;
             }
@@ -4804,7 +4898,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             return OpenTabs.Count > 0;
         }
 
-        private void OnCloseAllTabs()
+        private async Task OnCloseAllTabsAsync()
         {
             var operationId = $"CloseAllTabs-{Guid.NewGuid():N}";
             using var scope = DeveloperDiagnostics.BeginTimedOperation(
@@ -4835,7 +4929,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                         ["isDirty"] = tab.IsDirty
                     });
 
-                if (!TryHandleUnsavedChanges(tab))
+                if (!(tab.IsRemoteOwned ? await TryHandleRemoteUnsavedChangesAsync(tab) : TryHandleUnsavedChanges(tab)))
                 {
                     StatusText = "Close All canceled";
                     AppLogger.Warning("Editor", $"Close All canceled while processing document '{documentMarker}'.");
@@ -4950,6 +5044,35 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return;
             }
 
+            if (selectedTab.IsRemoteOwned)
+            {
+                if (selectedTab.IsDirty || selectedTab.RemoteDocument?.Path is not { } remotePath)
+                {
+                    SetImportantStatus("Save the remote document before running it.", "Warning");
+                    return;
+                }
+                try
+                {
+                    var operation = CaptureEditorOperation(selectedTab, requireClean: true);
+                    if (operation is null) return;
+                    var identity = selectedTab.RemoteDocument!;
+                    var context = await GetRemoteFilesystemAsync(CancellationToken.None);
+                    if (!identity.Endpoint.Matches(context.Endpoint)) throw new IOException("The original endpoint is unavailable.");
+                    var snapshot = await RemoteFilesystemAsync(identity.Endpoint, context.Capabilities.User,
+                        new("read", remotePath), CancellationToken.None, operation.Target);
+                    if (snapshot.Hash != selectedTab.RemoteContentHash) throw new IOException("The remote file changed.");
+                    await ExecuteEditorThroughCoordinatorAsync(selectedTab.Title, selectedTab.Content,
+                        EditorExecutionMode.ScriptCall, false, remotePath, true, operation: operation);
+                }
+                catch (Exception ex) { StatusText = "Remote Run File failed: " + ex.Message; }
+                return;
+            }
+            if (_psesExecutionTarget.IsRemote)
+            {
+                StatusText = "Run File requires a verified saved remote document on its originating endpoint.";
+                return;
+            }
+
             // A restored tab can look clean even when the file changed on disk after the
             // workspace was saved. Before Run, verify that a clean saved tab still
             // matches the current disk file. Run always uses the visible editor buffer;
@@ -4971,6 +5094,30 @@ namespace PS7ScriptDesk.UI.ViewModels
                 isSavedClean: sourceFilePath is not null && !selectedTab.IsDirty).ConfigureAwait(false);
         }
 
+        private sealed record EditorOperation(EditorTabViewModel Tab, long Revision, bool Dirty,
+            RemoteDocumentIdentity? Identity, EditorExecutionTarget? ExpectedTarget, PsesExecutionTargetInfo Target);
+
+        private EditorOperation? CaptureEditorOperation(EditorTabViewModel tab, bool requireClean)
+        {
+            var target = _psesExecutionTarget;
+            if ((requireClean && tab.IsDirty) || (tab.IsRemoteOwned &&
+                (!target.IsVerified || !target.IsRemote || _verifiedFilesystemTarget != target ||
+                 !tab.RemoteDocument!.Endpoint.Matches(_verifiedFilesystemEndpoint))) ||
+                (target.IsRemote && (!target.IsVerified || target.RunspaceInstanceId == Guid.Empty)) ||
+                _psesExecutionTargetSource?.CurrentExecutionTarget != target)
+            {
+                SetImportantStatus("The document's original execution target is unavailable.", "Warning");
+                return null;
+            }
+            var expected = target.RunspaceInstanceId == Guid.Empty ? null : new EditorExecutionTarget(target.RunspaceInstanceId, target.Generation);
+            return new(tab, tab.DocumentRevision, tab.IsDirty, tab.RemoteDocument, expected, target);
+        }
+
+        private bool IsEditorOperationCurrent(EditorOperation operation) =>
+            OpenTabs.Contains(operation.Tab) && operation.Tab.DocumentRevision == operation.Revision &&
+            operation.Tab.IsDirty == operation.Dirty && operation.Tab.RemoteDocument == operation.Identity &&
+            _psesExecutionTarget == operation.Target && _psesExecutionTargetSource?.CurrentExecutionTarget == operation.Target;
+
         private async Task ExecuteEditorThroughCoordinatorAsync(
             string displayName,
             string scriptText,
@@ -4978,7 +5125,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             bool executeInCurrentScope,
             string? sourceFilePath,
             bool isSavedClean = false,
-            EditorExecutionSourceInfo? sourceInfo = null)
+            EditorExecutionSourceInfo? sourceInfo = null, EditorOperation? operation = null)
         {
             if (_executionCoordinator is null)
             {
@@ -5000,7 +5147,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                         RequiresCurrentScope: true,
                         RequiresWorkingDirectoryContinuity: true)
                     : null,
-                SourceInfo: sourceInfo);
+                SourceInfo: sourceInfo) { ExpectedTarget = operation?.ExpectedTarget };
             if (ExecutionCorrelationTelemetry.Shared.IsEnabled)
                 ExecutionCorrelationTelemetry.Shared.Record(new ExecutionCorrelationEvent("RequestCreated",
                     RequestId: request.RequestId, RequestCorrelation: "authoritative",
@@ -5159,6 +5306,16 @@ namespace PS7ScriptDesk.UI.ViewModels
                     });
                 }
 
+                if (operation is not null)
+                {
+                    var current = false;
+                    await PostToUiAsync(() => current = IsEditorOperationCurrent(operation));
+                    if (!current)
+                    {
+                        PostToUi(() => StatusText = "The document or execution target changed before admission.");
+                        return;
+                    }
+                }
                 var result = await _executionCoordinator.ExecuteAsync(
                     request,
                     structured ? _structuredExecutionCancellation!.Token : CancellationToken.None).ConfigureAwait(false);
@@ -5372,6 +5529,15 @@ namespace PS7ScriptDesk.UI.ViewModels
                 return null;
             }
 
+            if (_psesExecutionTarget.IsRemote)
+            {
+                // Remote script paths belong to the native remote runspace. Never
+                // normalize or probe them with this Windows editor process.
+                return !tab.IsDirty && IsUnixAbsoluteRemoteScriptPath(tab.FilePath)
+                    ? tab.FilePath
+                    : null;
+            }
+
             string normalizedPath;
             try
             {
@@ -5425,6 +5591,27 @@ namespace PS7ScriptDesk.UI.ViewModels
                 MarkTabStaleForVisibleSnapshotRun(tab, $"the saved file could not be read before Run: {ex.Message}");
                 return normalizedPath;
             }
+        }
+
+        private static bool IsUnixAbsoluteRemoteScriptPath(string path) =>
+            path.Length > 0 && path[0] == '/' && !path.Contains('\\');
+
+        private void OnPsesExecutionTargetChanged(PsesExecutionTargetInfo target)
+        {
+            PostToUi(() =>
+            {
+                if (_psesExecutionTargetSource?.CurrentExecutionTarget != target) return;
+                if (HasRemoteWorkspace && target.IsVerified && (!target.IsRemote ||
+                    target.RunspaceInstanceId != _psesExecutionTarget.RunspaceInstanceId || target.Generation != _psesExecutionTarget.Generation))
+                    RestoreLocalWorkspaceAfterRemote();
+                if (!target.IsVerified && HasRemoteWorkspace) _workspaceOwnershipGeneration++;
+                _psesExecutionTarget = target;
+                OnPropertyChanged(nameof(IsRemoteWorkspaceReady));
+                ObserveRemoteTarget(target);
+                OnPropertyChanged(nameof(RemoteSessionIndicatorText));
+                OnPropertyChanged(nameof(IsRemoteSessionActive));
+                NotifyRemoteAvailability();
+            });
         }
 
         private void MarkTabStaleForVisibleSnapshotRun(EditorTabViewModel tab, string reason)
@@ -5558,6 +5745,7 @@ namespace PS7ScriptDesk.UI.ViewModels
         {
             PostToUi(() =>
             {
+                ObserveRemoteCommandCompletion(completion);
                 bool nativeRequestMatches;
                 bool completionAlreadyReleased;
                 lock (_deferredStructuredPromptSync)
@@ -6088,18 +6276,64 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private async Task OnClearConsoleAsync()
         {
-            // Match the user-verified behavior of typing "cls" in the live
-            // PowerShell console.  Earlier versions tried to combine an xterm.js
-            // display clear with Ctrl+L.  That could move the cursor without fully
-            // synchronizing PSReadLine/ConsoleHost state and was observed to leave a
-            // stray continuation prompt (">>").  Sending the same command the user
-            // can type manually keeps PowerShell, PSReadLine, ConPTY, and xterm.js
-            // in agreement: PowerShell performs the clear and redraws its own prompt.
+            // Local PowerShell owns its clear command.
             var clearRequestId = Guid.NewGuid();
             var clearTimer = System.Diagnostics.Stopwatch.StartNew();
+            var remoteTarget = _psesExecutionTarget.IsRemote;
             if (!_liveConsoleService.IsSessionRunning || !_liveConsoleService.IsInputWritable)
             {
                 PostToUi(() => StatusText = "PowerShell session unavailable. Use Reset Console to start a new session.");
+                return;
+            }
+
+            if (remoteTarget && (_clearNativeRemoteSink is null || _liveConsoleService is not INativeConsoleClear))
+            {
+                PostToUi(() => StatusText = "The native remote clear service is unavailable.");
+                return;
+            }
+
+            if (remoteTarget)
+            {
+                var facts = GetEditorExecutionAdmissionFacts();
+                if (facts.InteractiveState is not (InteractiveTerminalState.InteractiveIdleAtPrompt or InteractiveTerminalState.InteractiveInputEditing) ||
+                    !EditorExecutionAdmissionPolicy.CanStart(InteractiveTerminalState.InteractiveIdleAtPrompt, facts) ||
+                    Interlocked.CompareExchange(ref _remoteClearInProgress, 1, 0) != 0)
+                {
+                    PostToUi(() => StatusText = "Remote clear is unavailable while the session is busy.");
+                    return;
+                }
+
+                var remoteGeneration = _liveConsoleService.CurrentSessionGeneration;
+                var processId = _liveConsoleService.ProcessId;
+                var target = _psesExecutionTarget;
+                var success = false;
+                RefreshCommandStates();
+                try
+                {
+                    var native = (INativeConsoleClear)_liveConsoleService;
+                    await _clearNativeRemoteSink!(clearRequestId,
+                        token => native.RequestNativeClearAsync(clearRequestId, remoteGeneration, token)).ConfigureAwait(false);
+                    success = true;
+                }
+                catch (Exception ex)
+                {
+                    DeveloperDiagnostics.LogException("Terminal", ex, "Native remote clear failed.",
+                        new Dictionary<string, object?> { ["requestId"] = clearRequestId, ["contentOmitted"] = true });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _remoteClearInProgress, 0);
+                    await PostToUiAsync(() =>
+                    {
+                        RefreshCommandStates();
+                        if (remoteGeneration == _liveConsoleService.CurrentSessionGeneration &&
+                            processId == _liveConsoleService.ProcessId && Equals(target, _psesExecutionTarget))
+                        {
+                            _focusTerminalSink?.Invoke();
+                            StatusText = success ? "Remote console cleared." : "Remote clear could not be confirmed.";
+                        }
+                    }).ConfigureAwait(false);
+                }
                 return;
             }
 
@@ -6149,7 +6383,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             {
                 if (_liveConsoleService.IsInputWritable)
                     await PostToUiAsync(() => EndInternalTerminalCommand(clearRequestId, InteractiveTerminalState.InteractiveIdleAtPrompt, "Clear Console submission failed.", clearRunning: true)).ConfigureAwait(false);
-                DeveloperDiagnostics.LogException("Terminal", ex, "Coordinated Clear Console submission failed; terminal rendering was preserved.", new Dictionary<string, object?>
+                DeveloperDiagnostics.LogException("Terminal", ex, "Coordinated Clear Console failed; display state may be unknown.", new Dictionary<string, object?>
                 {
                     ["requestId"] = clearRequestId,
                     ["terminalGeneration"] = generation,
@@ -6157,7 +6391,8 @@ namespace PS7ScriptDesk.UI.ViewModels
                     ["elapsedMilliseconds"] = clearTimer.Elapsed.TotalMilliseconds,
                     ["contentOmitted"] = true
                 });
-                PostToUi(() => StatusText = "Terminal clear failed; existing output was preserved. Use Reset Console if the session is unavailable.");
+                if (!remoteTarget)
+                    PostToUi(() => StatusText = "Terminal clear failed during submission. Use Reset Console if the session is unavailable.");
             }
         }
 
@@ -6783,12 +7018,13 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private string GetConsoleStartupDirectory()
         {
-            if (!string.IsNullOrWhiteSpace(_currentWorkspaceFolderPath) && Directory.Exists(_currentWorkspaceFolderPath))
+            var localWorkspace = HasRemoteWorkspace ? _localWorkspaceBeforeRemote : _currentWorkspaceFolderPath;
+            if (!string.IsNullOrWhiteSpace(localWorkspace) && Directory.Exists(localWorkspace))
             {
-                return _currentWorkspaceFolderPath;
+                return localWorkspace;
             }
 
-            if (SelectedTab is not null && !string.IsNullOrWhiteSpace(SelectedTab.FilePath))
+            if (SelectedTab is { IsRemoteOwned: false } && !string.IsNullOrWhiteSpace(SelectedTab.FilePath))
             {
                 var directory = Path.GetDirectoryName(SelectedTab.FilePath);
                 if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
@@ -7313,7 +7549,7 @@ namespace PS7ScriptDesk.UI.ViewModels
         }
 
         private GitFileStatus? GetSelectedGitStatus()
-            => string.IsNullOrWhiteSpace(SelectedTab?.FilePath) || _gitRepositoryState?.Changes is null
+            => SelectedTab?.IsRemoteOwned == true || string.IsNullOrWhiteSpace(SelectedTab?.FilePath) || _gitRepositoryState?.Changes is null
                 ? null
                 : _gitRepositoryState.Changes.FirstOrDefault(change => string.Equals(
                     NormalizeStoredPath(change.FullPath), NormalizeStoredPath(SelectedTab!.FilePath), StringComparison.OrdinalIgnoreCase));
@@ -7358,7 +7594,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 dormantCancellation?.Dispose();
                 _gitRepositoryState = null;
                 _gitStatusText = "Git: dormant";
-                SourceControl.ApplyState(null, _currentWorkspaceFolderPath, SelectedTab?.FilePath);
+                SourceControl.ApplyState(null, HasRemoteWorkspace ? null : _currentWorkspaceFolderPath, SelectedTab?.IsRemoteOwned == true ? null : SelectedTab?.FilePath);
                 OnPropertyChanged(nameof(GitStatusText));
                 OnPropertyChanged(nameof(GitRepositoryRoot));
                 OnPropertyChanged(nameof(IsGitAvailable));
@@ -7410,7 +7646,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 {
                     _gitRepositoryState = state;
                     _gitWorkspaceCoordinator?.PublishState(state);
-                    SourceControl.ApplyState(state, _currentWorkspaceFolderPath, SelectedTab?.FilePath);
+                    SourceControl.ApplyState(state, HasRemoteWorkspace ? null : _currentWorkspaceFolderPath, SelectedTab?.IsRemoteOwned == true ? null : SelectedTab?.FilePath);
                     _gitStatusText = BuildGitStatusText(state);
                     StartupLifecycleTrace.Write("MainWindowViewModel.GitStatusText", "SOURCE_CHANGED", $"viewModelId={GetHashCode():X8}; value={_gitStatusText}");
                     OnPropertyChanged(nameof(GitStatusText));
@@ -7665,12 +7901,13 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private string? GetGitContextPath()
         {
+            if (HasRemoteWorkspace) return null;
             if (!string.IsNullOrWhiteSpace(_currentWorkspaceFolderPath))
             {
                 return _currentWorkspaceFolderPath;
             }
 
-            return SelectedTab?.FilePath is { Length: > 0 } filePath
+            return SelectedTab is { IsRemoteOwned: false, FilePath: { Length: > 0 } filePath }
                 ? Path.GetDirectoryName(filePath)
                 : null;
         }
@@ -7763,6 +8000,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private ProcessStartInfo? ResolveExplorerTarget()
         {
+            if (HasRemoteWorkspace) return null;
             if (SelectedWorkspaceItem is not null)
             {
                 if (SelectedWorkspaceItem.IsDirectory)
@@ -7796,6 +8034,12 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private async Task ReloadWorkspaceItemsAsync(bool logOperation)
         {
+            if (HasRemoteWorkspace)
+            {
+                try { await RefreshRemoteWorkspaceAsync(CancellationToken.None); }
+                catch (Exception ex) { StatusText = "Remote workspace refresh failed: " + ex.Message; }
+                return;
+            }
             using var performanceScope = PerformanceTrace.Begin("Workspace", "ReloadWorkspaceItems", properties: new Dictionary<string, object?> { ["logOperation"] = logOperation });
             var workspacePath = _currentWorkspaceFolderPath;
             if (string.IsNullOrWhiteSpace(workspacePath))
@@ -7902,6 +8146,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         public async Task LoadWorkspaceChildrenAsync(WorkspaceTreeItemViewModel parentItem)
         {
+            if (HasRemoteWorkspace) { await LoadRemoteChildrenAsync(parentItem, CancellationToken.None); return; }
             if (parentItem is null || !parentItem.TryBeginChildLoad())
             {
                 return;
@@ -9102,6 +9347,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             var runtimeToRestart = EffectiveRuntimeInfo;
             PostToUi(() =>
             {
+                ResetRemoteSessionState();
                 var hadExecutionState = IsExecutionRunning;
                 var hadStopState = IsStopInProgress;
                 var editorOwnerActive = _activeCoordinatorExecutionRequestId.HasValue ||
@@ -9880,7 +10126,8 @@ namespace PS7ScriptDesk.UI.ViewModels
                 RuntimeIdentityCurrent: runtimeIdentityCurrent,
                 RuntimeState: runtime?.State,
                 LifecyclePhase: runtime?.LifecyclePhase,
-                EditorExecutionRunning: _activeCoordinatorExecutionRequestId.HasValue ||
+                EditorExecutionRunning: Volatile.Read(ref _remoteClearInProgress) != 0 ||
+                                        _activeCoordinatorExecutionRequestId.HasValue ||
                                         _activeStructuredExecutionRequestId.HasValue ||
                                         _executionCoordinator?.ActiveExecution is not null ||
                                         runtime?.State is PowerShellRuntimeSessionState.Executing or PowerShellRuntimeSessionState.Debugging,
@@ -9999,6 +10246,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             PostToUi(() =>
             {
                 RefreshCommandStates();
+                NotifyRemoteAvailability();
                 OnPropertyChanged(nameof(RunDisabledReason));
                 OnPropertyChanged(nameof(RunSelectionDisabledReason));
                 OnPropertyChanged(nameof(IsConsoleInputActive));
@@ -10008,7 +10256,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private bool CanExportAsExe()
         {
-            return SelectedTab is not null &&
+            return SelectedTab is { IsRemoteOwned: false } &&
                    !IsExecutionRunning &&
                    !IsStopInProgress &&
                    !IsRuntimeDiscoveryInProgress &&
@@ -10017,7 +10265,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         private bool CanPublishRestApi()
         {
-            return SelectedTab is not null &&
+            return SelectedTab is { IsRemoteOwned: false } &&
                    !IsExecutionRunning &&
                    !IsStopInProgress &&
                    !IsRuntimeDiscoveryInProgress &&
@@ -10064,6 +10312,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
         public void RefreshCommandStates()
         {
+            NotifyRemoteAvailability();
             _closeAllTabsCommand.RaiseCanExecuteChanged();
             _runCommand.RaiseCanExecuteChanged();
             _stopCommand.RaiseCanExecuteChanged();
@@ -10322,7 +10571,11 @@ namespace PS7ScriptDesk.UI.ViewModels
             DateTime? LastKnownFileWriteTimeUtc,
             long? LastKnownFileLength,
             string? LastKnownFileContentSha256,
-            bool IsUntitled)
+            bool IsUntitled,
+            RemoteDocumentIdentity? RemoteDocument,
+            string? RemoteContentHash,
+            int RemoteEncodingCodePage,
+            bool RemoteEncodingPreamble)
         {
             public DocumentRecoverySnapshot ToRecoverySnapshot()
                 => new(
@@ -10334,7 +10587,8 @@ namespace PS7ScriptDesk.UI.ViewModels
                     LastKnownFileWriteTimeUtc,
                     LastKnownFileLength,
                     LastKnownFileContentSha256,
-                    IsUntitled);
+                    IsUntitled,
+                    RemoteDocument, RemoteContentHash, RemoteEncodingCodePage, RemoteEncodingPreamble);
         }
 
         private sealed class NoOpDocumentRecoveryService : IDocumentRecoveryService

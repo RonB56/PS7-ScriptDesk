@@ -1,0 +1,65 @@
+<Window x:Class="PS7ScriptDesk.Shell.RemoteComputerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Remote Computer" Width="500" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{DynamicResource Theme.App.Background}" Foreground="{DynamicResource Theme.Text.Primary}"
+        Style="{DynamicResource IdeToolWindowStyle}">
+    <StackPanel Margin="{DynamicResource Padding.Card}" KeyboardNavigation.TabNavigation="Cycle">
+    <TextBlock Text="Remote computer" Style="{DynamicResource IdeDialogTitleStyle}" Margin="0,0,0,12"/>
+    <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="165"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Text="Nickname" Style="{DynamicResource IdeDialogFieldLabelStyle}"/><TextBox x:Name="Nickname" Grid.Column="1" Margin="0,4"/>
+        <TextBlock Grid.Row="1" Text="Address" Style="{DynamicResource IdeDialogFieldLabelStyle}"/><TextBox x:Name="Address" Grid.Row="1" Grid.Column="1" Margin="0,4"/>
+        <TextBlock Grid.Row="2" Text="Connection method" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+        <ComboBox x:Name="Method" Grid.Row="2" Grid.Column="1" Margin="0,4" SelectionChanged="Method_Changed">
+            <ComboBoxItem Content="SSH"/><ComboBoxItem Content="WinRM (Windows PowerShell / PowerShell)"/>
+        </ComboBox>
+        <Grid Grid.Row="3" Grid.ColumnSpan="2">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="165"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <TextBlock Text="Port" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <TextBox x:Name="Port" Grid.Column="1" Margin="0,4"/>
+            <TextBlock x:Name="UsernameLabel" Grid.Row="1" Text="Username" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <TextBox x:Name="Username" Grid.Row="1" Grid.Column="1" Margin="0,4"/>
+            <TextBlock x:Name="KeyLabel" Grid.Row="2" Text="Private key (optional)" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <DockPanel x:Name="KeyPanel" Grid.Row="2" Grid.Column="1" Margin="0,4">
+                <Button DockPanel.Dock="Right" Content="Browse..." Click="Browse_Click" Margin="6,0,0,0" Style="{DynamicResource IdeSecondaryButtonStyle}"/>
+                <TextBox x:Name="KeyPath"/>
+            </DockPanel>
+            <TextBlock x:Name="TransportLabel" Grid.Row="1" Text="Transport" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <ComboBox x:Name="Transport" Grid.Row="1" Grid.Column="1" Margin="0,4" SelectionChanged="Transport_Changed">
+                <ComboBoxItem Content="HTTP"/><ComboBoxItem Content="HTTPS"/>
+            </ComboBox>
+            <TextBlock x:Name="EndpointLabel" Grid.Row="2" Text="Endpoint" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <ComboBox x:Name="Endpoint" Grid.Row="2" Grid.Column="1" Margin="0,4" SelectionChanged="Endpoint_Changed">
+                <ComboBoxItem Content="Windows PowerShell 5.1"/><ComboBoxItem Content="PowerShell 7"/><ComboBoxItem Content="Custom registered endpoint"/>
+            </ComboBox>
+            <TextBlock x:Name="CustomLabel" Grid.Row="3" Text="Endpoint name" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <TextBox x:Name="CustomEndpoint" Grid.Row="3" Grid.Column="1" Margin="0,4"/>
+            <TextBlock x:Name="AuthLabel" Grid.Row="4" Text="Credentials" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <ComboBox x:Name="Auth" Grid.Row="4" Grid.Column="1" Margin="0,4">
+                <ComboBoxItem Content="Current Windows credentials"/><ComboBoxItem Content="Prompt for credentials"/>
+            </ComboBox>
+            <TextBlock x:Name="MechanismLabel" Grid.Row="5" Text="Authentication method" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <ComboBox x:Name="Mechanism" Grid.Row="5" Grid.Column="1" Margin="0,4"/>
+            <TextBlock x:Name="WinRmNote" Grid.Row="6" Grid.ColumnSpan="2" TextWrapping="Wrap" Margin="0,4"
+                       Text="The endpoint must already be registered. Workgroup and IP connections require native WinRM trust configuration."/>
+        </Grid>
+        <TextBlock x:Name="ErrorText" Grid.Row="4" Grid.ColumnSpan="2" TextWrapping="Wrap" Foreground="{DynamicResource Theme.Status.Error.Foreground}" Margin="0,6"/>
+        <StackPanel Grid.Row="5" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+            <Button Content="Save" Click="Save_Click" Style="{DynamicResource IdeSecondaryButtonStyle}" Margin="0,0,8,0"/>
+            <Button x:Name="ConnectButton" Content="Connect" Click="Connect_Click" Style="{DynamicResource IdePrimaryButtonStyle}" Margin="0,0,8,0"/>
+            <Button Content="Cancel" IsCancel="True" Style="{DynamicResource IdeSecondaryButtonStyle}"/>
+        </StackPanel>
+    </Grid>
+    </StackPanel>
+</Window>

@@ -58,6 +58,21 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     internal void SetEditorOpenHandler(Func<int, string, bool, Task<bool>>? handler)
         => _openEditorFileAsync = handler;
 
+    internal async Task<bool> RequestNativeClearAsync(Guid requestId, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        if (!IsInitialized) throw new InvalidOperationException("PSES is not initialized.");
+        var response = await SendRequestAsync("scriptDesk/clearNativeScreen",
+            new { marker = requestId.ToString("N") }, cancellationToken, requestId).ConfigureAwait(false);
+        if (response.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+            throw new InvalidOperationException($"Native clear protocol failed: {SanitizeProtocolErrorMessage(error.ToString())}");
+        var status = response.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.String
+            ? result.GetString() : null;
+        if (status != "Cleared")
+            throw new InvalidOperationException($"Native clear rejected: {status ?? "InvalidResponse"}.");
+        return true;
+    }
+
     internal async Task<string> GetCurrentUserCurrentHostProfilePathAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
@@ -165,7 +180,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     public Task InitializeAsync(string languageServicePipePath, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken = default)
         => InitializeAsync(languageServicePipePath, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken, enableProfileLoading: false);
 
-    internal async Task InitializeAsync(string languageServicePipePath, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken, bool enableProfileLoading)
+    internal async Task InitializeAsync(string languageServicePipePath, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken, bool enableProfileLoading, string? initialWorkingDirectory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(languageServicePipePath);
         ArgumentNullException.ThrowIfNull(sendSyntheticTerminalInputAsync);
@@ -188,7 +203,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
         try
         {
             await pipe.ConnectAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
-            await InitializeConnectedAsync(pipe, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken, enableProfileLoading).ConfigureAwait(false);
+            await InitializeConnectedAsync(pipe, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken, enableProfileLoading, initialWorkingDirectory).ConfigureAwait(false);
             WritePipeForensics(new
             {
                 eventName = "client-connect-success",
@@ -291,7 +306,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
     internal Task InitializeConnectedAsync(Stream transport, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken = default)
         => InitializeConnectedAsync(transport, processId, sessionGeneration, sendSyntheticTerminalInputAsync, cancellationToken, enableProfileLoading: false);
 
-    internal async Task InitializeConnectedAsync(Stream transport, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken, bool enableProfileLoading)
+    internal async Task InitializeConnectedAsync(Stream transport, int processId, int sessionGeneration, Func<string, CancellationToken, Task> sendSyntheticTerminalInputAsync, CancellationToken cancellationToken, bool enableProfileLoading, string? initialWorkingDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(sendSyntheticTerminalInputAsync);
@@ -313,7 +328,7 @@ public sealed class PsesLanguageServiceClient : IPsesStructuredExecutionAdapter
                 clientInfo = new { name = "Visual Studio Code", version = "1.105.0" },
                 locale = "en", rootPath = (string?)null, rootUri = (string?)null,
                 capabilities = new { }, trace = "off", workspaceFolders = (object?)null,
-                initializationOptions = new { enableProfileLoading, initialWorkingDirectory = Environment.CurrentDirectory, shellIntegrationScript = (string?)null }
+                initializationOptions = new { enableProfileLoading, initialWorkingDirectory = Path.GetFullPath(initialWorkingDirectory ?? Environment.CurrentDirectory), shellIntegrationScript = (string?)null }
             }, cancellationToken, requestTimeout: StartupInitializationTimeout).ConfigureAwait(false);
             if (initialize.TryGetProperty("error", out var initializeError)) throw new InvalidOperationException($"PSES initialize failed: {initializeError.GetRawText()}");
             await SendNotificationAsync("initialized", new { }, cancellationToken).ConfigureAwait(false);

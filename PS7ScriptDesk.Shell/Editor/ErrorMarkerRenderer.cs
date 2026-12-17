@@ -130,7 +130,9 @@ namespace PS7ScriptDesk.Shell.Editor
                 if (existing.StartOffset != next.StartOffset ||
                     existing.EndOffset != next.EndOffset ||
                     !string.Equals(existing.Message, next.Message, StringComparison.Ordinal) ||
-                    !string.Equals(existing.Severity, next.Severity, StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(existing.Severity, next.Severity, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(existing.SourceId, next.SourceId, StringComparison.Ordinal) ||
+                    !string.Equals(existing.RuleId, next.RuleId, StringComparison.Ordinal))
                 {
                     return false;
                 }

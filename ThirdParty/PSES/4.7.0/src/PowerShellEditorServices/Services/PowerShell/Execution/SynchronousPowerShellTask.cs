@@ -17,6 +17,14 @@ using SMA = System.Management.Automation;
 
 namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
 {
+    internal sealed class StaleExecutionTargetException : InvalidOperationException
+    {
+        public StaleExecutionTargetException()
+            : base("The active runspace changed before the editor request began executing.")
+        {
+        }
+    }
+
     internal interface ISynchronousPowerShellTask
     {
         PowerShellExecutionOptions PowerShellExecutionOptions { get; }
@@ -34,6 +42,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
 
         private readonly PSCommand _psCommand;
 
+        private readonly Guid? _expectedRunspaceInstanceId;
+
+        private readonly long? _expectedRunspaceChangeGeneration;
+
         private SMA.PowerShell _pwsh;
 
         private PowerShellContextFrame _frame;
@@ -43,12 +55,16 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
             PsesInternalHost psesHost,
             PSCommand command,
             PowerShellExecutionOptions executionOptions,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Guid? expectedRunspaceInstanceId = null,
+            long? expectedRunspaceChangeGeneration = null)
             : base(logger, cancellationToken)
         {
             _logger = logger;
             _psesHost = psesHost;
             _psCommand = command;
+            _expectedRunspaceInstanceId = expectedRunspaceInstanceId;
+            _expectedRunspaceChangeGeneration = expectedRunspaceChangeGeneration;
             PowerShellExecutionOptions = executionOptions ?? s_defaultPowerShellExecutionOptions;
         }
 
@@ -63,6 +79,14 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Execution
             try
             {
                 _pwsh = _psesHost.CurrentPowerShell;
+
+                if (_expectedRunspaceInstanceId is Guid expectedRunspaceInstanceId &&
+                    (_pwsh.Runspace.InstanceId != expectedRunspaceInstanceId ||
+                        _psesHost.RunspaceChangeGeneration != _expectedRunspaceChangeGeneration ||
+                        _psesHost.IsRecoveringRunspace))
+                {
+                    throw new StaleExecutionTargetException();
+                }
 
                 if (PowerShellExecutionOptions.IsEditorBridgeRequest
                     && (_psesHost.DebugContext.IsActive || _pwsh.Runspace.Debugger.InBreakpoint))

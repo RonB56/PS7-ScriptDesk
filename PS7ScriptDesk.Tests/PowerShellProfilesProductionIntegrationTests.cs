@@ -354,6 +354,8 @@ public sealed class PowerShellProfilesProductionIntegrationTests
             finally
             {
                 try { File.Delete(currentHostProfile); } catch { }
+                try { File.Delete(previousAllUsersCurrentHostProfile); } catch { }
+                try { File.Delete(previousCurrentUserCurrentHostProfile); } catch { }
                 try { File.Delete(allHostsProfile); } catch { }
                 try { File.Delete(allUsersCurrentHostProfile); } catch { }
                 try { File.Delete(allUsersAllHostsProfile); } catch { }
@@ -1678,7 +1680,7 @@ public sealed class PowerShellProfilesProductionIntegrationTests
         var terminalText = Regex.Replace(string.Concat(output), "\\x1B\\[[0-?]*[ -/]*[@-~]", string.Empty);
         return terminalText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.TrimStart())
-            .FirstOrDefault(line => line.StartsWith(marker, StringComparison.Ordinal));
+            .LastOrDefault(line => line.StartsWith(marker, StringComparison.Ordinal));
     }
 
     private static async Task WaitForAsync(Func<bool> predicate, TimeSpan timeout)

@@ -83,7 +83,7 @@ namespace PS7ScriptDesk.Infrastructure.Services
                     var status = EvaluateOriginalFileStatus(model);
                     candidates.Add(new DocumentRecoveryCandidate(
                         model.RecoveryId,
-                        NormalizePathOrNull(model.OriginalFilePath),
+                        model.RemoteDocument is null ? NormalizePathOrNull(model.OriginalFilePath) : model.RemoteDocument.Path,
                         model.DisplayName,
                         model.Content,
                         model.SnapshotCreatedUtc,
@@ -93,7 +93,8 @@ namespace PS7ScriptDesk.Infrastructure.Services
                         model.OriginalContentSha256,
                         model.IsUntitled,
                         status.Status,
-                        status.Description));
+                        status.Description,
+                        model.RemoteDocument, model.RemoteContentHash, model.RemoteEncodingCodePage, model.RemoteEncodingPreamble));
                 }
                 catch (JsonException ex)
                 {
@@ -154,7 +155,12 @@ namespace PS7ScriptDesk.Infrastructure.Services
                 {
                     SchemaVersion = SchemaVersion,
                     RecoveryId = snapshot.RecoveryId,
-                    OriginalFilePath = NormalizePathOrNull(snapshot.OriginalFilePath),
+                    OriginalFilePath = snapshot.RemoteDocument is null
+                        ? NormalizePathOrNull(snapshot.OriginalFilePath) : snapshot.RemoteDocument.Path,
+                    RemoteDocument = snapshot.RemoteDocument,
+                    RemoteContentHash = snapshot.RemoteContentHash,
+                    RemoteEncodingCodePage = snapshot.RemoteEncodingCodePage,
+                    RemoteEncodingPreamble = snapshot.RemoteEncodingPreamble,
                     DisplayName = string.IsNullOrWhiteSpace(snapshot.DisplayName) ? "Untitled.ps1" : snapshot.DisplayName,
                     Content = snapshot.Content ?? string.Empty,
                     SnapshotCreatedUtc = snapshot.SnapshotCreatedUtc,
@@ -344,6 +350,12 @@ namespace PS7ScriptDesk.Infrastructure.Services
 
         private FileStatusEvaluation EvaluateOriginalFileStatus(RecoveryFileModel model)
         {
+            if (model.RemoteDocument is not null)
+            {
+                return new FileStatusEvaluation(DocumentRecoveryFileStatus.Unknown,
+                    "Remote file state is unavailable until the matching endpoint is connected.");
+            }
+
             var originalPath = NormalizePathOrNull(model.OriginalFilePath);
             if (string.IsNullOrWhiteSpace(originalPath))
             {
@@ -470,6 +482,10 @@ namespace PS7ScriptDesk.Infrastructure.Services
             public string RecoveryId { get; set; } = string.Empty;
 
             public string? OriginalFilePath { get; set; }
+            public RemoteDocumentIdentity? RemoteDocument { get; set; }
+            public string? RemoteContentHash { get; set; }
+            public int? RemoteEncodingCodePage { get; set; }
+            public bool RemoteEncodingPreamble { get; set; }
 
             public string DisplayName { get; set; } = string.Empty;
 

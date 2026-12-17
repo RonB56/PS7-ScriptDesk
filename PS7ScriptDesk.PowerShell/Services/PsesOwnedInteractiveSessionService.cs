@@ -24,7 +24,7 @@ public enum PsesShutdownDisposition
 /// Owns the PSES process lifecycle and exposes its console REPL through the
 /// native terminal transport.
 /// </summary>
-public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IPowerShellProfileSessionControl, IAwaitableTerminalOutputSource, IRuntimeSessionIdentityAware, IStructuredPromptReadinessSource, IAuthoritativeSessionStructuredExecution, IAuthoritativePsesDebugEndpoint, IAuthoritativePsesExecutionReadiness, IAuthoritativeLiveCompletionProvider
+public sealed partial class PsesOwnedInteractiveSessionService : INativeConsoleClear, ILiveConsoleService, IPowerShellProfileSessionControl, IAwaitableTerminalOutputSource, IRuntimeSessionIdentityAware, IStructuredPromptReadinessSource, IAuthoritativeSessionStructuredExecution, IAuthoritativePsesDebugEndpoint, IAuthoritativePsesExecutionReadiness, IAuthoritativeLiveCompletionProvider, IAuthoritativePsesExecutionTargetSource, IAuthoritativePsesExecutionTargetRefresh, IWorkspaceFilesystem
 {
     private const string FallbackPsesHostVersion = "2025.4.0";
     private const int StartupOutputCaptureLimit = 32 * 1024;
@@ -54,6 +54,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
     private long _suppressProfilesForStartRequestSequence;
     private CancellationTokenSource? _sessionStartupCancellation;
     private PsesEditorExecutionBridgeClient? _editorBridgeClient;
+    private PsesExecutionTargetInfo _currentExecutionTarget = PsesExecutionTargetInfo.Local;
+    private long _executionTargetPublication;
     private string? _editorBridgeGeneration;
     private string? _editorBridgeSecret;
     private ConPtyProcess? _conPty;
@@ -331,6 +333,18 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         }
         return true;
     }
+    public async Task<bool> RequestNativeClearAsync(Guid requestId, int generation, CancellationToken cancellationToken)
+    {
+        var client = _languageServiceClient;
+        if (requestId == Guid.Empty) throw new InvalidOperationException("Native clear requires a request identifier.");
+        if (generation != SessionGeneration) throw new InvalidOperationException("Native clear session changed.");
+        if (!IsInputWritable || client is null) throw new InvalidOperationException("Native clear transport unavailable.");
+        if (IsCommandInProgress) throw new InvalidOperationException("Native clear session is executing.");
+
+        bool cleared = await client.RequestNativeClearAsync(requestId, cancellationToken).ConfigureAwait(false);
+        return cleared && generation == SessionGeneration && ReferenceEquals(client, _languageServiceClient);
+    }
+
     public bool IsLiveCompletionAvailable => _languageServiceClient is { IsInitialized: true } && IsSessionRunning;
 
     public async Task<AuthoritativeCompletionResult?> GetLiveCompletionsAsync(
@@ -377,6 +391,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
     public event Action<int>? TerminalSessionStarted;
     public event Func<int, string, bool, Task<bool>>? EditorOpenRequested;
     public event Action<int, string>? ProfileStartupStatusChanged;
+    public event Action<PsesExecutionTargetInfo>? ExecutionTargetChanged;
+    public PsesExecutionTargetInfo CurrentExecutionTarget => Volatile.Read(ref _currentExecutionTarget);
 
     public bool LoadProfilesAtStartup
     {
@@ -606,7 +622,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         var logDirectory = Path.Combine(sessionRoot, "Logs");
         Directory.CreateDirectory(logDirectory);
         var hostVersion = ResolvePsesHostVersion();
-        var workingDirectory = startupWorkingDirectory ?? Environment.CurrentDirectory;
+        var workingDirectory = Path.GetFullPath(startupWorkingDirectory ?? Environment.CurrentDirectory);
         var arguments = BuildArguments(root, startScript, sessionDetailsPath, logDirectory, hostVersion);
         var startedAtUtc = DateTimeOffset.UtcNow;
         var launchId = Guid.NewGuid();
@@ -749,7 +765,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             languageServiceClient.SessionFaulted += languageServiceFaultHandler;
             if (loadProfiles) ProfileStartupStatusChanged?.Invoke(generation, "Loading PowerShell profiles…");
             await languageServiceClient.InitializeAsync(languageServicePipeName, process.Id, generation,
-                (data, token) => SendSyntheticTerminalInputAsync(generation, data, token), startupToken, loadProfiles).ConfigureAwait(false);
+                (data, token) => SendSyntheticTerminalInputAsync(generation, data, token), startupToken, loadProfiles, workingDirectory).ConfigureAwait(false);
             if (_editorBridgeFeatureGate.IsEnabled)
             {
                 if (string.IsNullOrWhiteSpace(bridgePipeName) || string.IsNullOrWhiteSpace(_editorBridgeGeneration) || string.IsNullOrWhiteSpace(_editorBridgeSecret))
@@ -870,6 +886,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                 ProcessStartUtcTicks: ProcessStartTimeUtc?.UtcTicks, EventSource: "ConPTY/PSES",
                 EventType: "TerminalGenerationCreated", CorrelationConfidence: "GenerationBound"));
         }
+        PublishExecutionTarget(PsesExecutionTargetInfo.Local, generation);
         TerminalSessionStarted?.Invoke(generation);
         // The ConPTY reader starts before the LSP handshake. The first prompt can
         // therefore be observed before the session-start lifecycle event reaches
@@ -1037,7 +1054,8 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         EditorExecutionMode mode = EditorExecutionMode.ScriptCall,
         bool directRunSelectionApproved = false,
         string? savedScriptPath = null,
-        bool directReadHostSelectionApproved = false)
+        bool directReadHostSelectionApproved = false,
+        EditorExecutionTarget? expectedTarget = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(documentDisplayName);
         ArgumentNullException.ThrowIfNull(scriptContent);
@@ -1066,7 +1084,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             if (!_editorBridgeFeatureGate.IsEnabled || _editorBridgeClient is null)
                 return new(EditorExecutionStatus.Rejected, CurrentWorkingDirectory,
                     "Run Selection requires the authenticated PSES execution bridge; no fallback launcher is permitted.", false);
-            return await ExecuteBridgeRunSelectionAsync(requestId, sessionGeneration, scriptContent, onOutput, cancellationToken)
+            return await ExecuteBridgeRunSelectionAsync(requestId, sessionGeneration, scriptContent, onOutput, cancellationToken, expectedTarget)
                 .ConfigureAwait(false);
         }
 
@@ -1076,7 +1094,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                 return new(EditorExecutionStatus.Rejected, CurrentWorkingDirectory,
                     "Run File requires the authenticated PSES execution bridge; no fallback launcher is permitted.", false);
             return await ExecuteBridgeRunFileAsync(requestId, sessionGeneration, documentDisplayName,
-                scriptContent, savedScriptPath, onOutput, cancellationToken).ConfigureAwait(false);
+                scriptContent, savedScriptPath, onOutput, cancellationToken, expectedTarget).ConfigureAwait(false);
         }
 
         var startedAt = DateTimeOffset.UtcNow;
@@ -1738,7 +1756,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
 
     private async Task<AuthoritativeStructuredExecutionResult> ExecuteBridgeRunSelectionAsync(
         Guid requestId, int sessionGeneration, string script, Action<ExecutionOutputRecord> onOutput,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, EditorExecutionTarget? expectedTarget)
     {
         var client = _editorBridgeClient;
         if (client is null || !IsSessionRunning || sessionGeneration != SessionGeneration || !IsInputWritable)
@@ -1782,13 +1800,21 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         try
         {
             var bridgeGeneration = _runtimeGeneration ?? sessionGeneration;
+            var readiness = await client.GetExecutionReadinessAsync(bridgeGeneration, cancellationToken).ConfigureAwait(false);
+            PublishExecutionTarget(client.CurrentExecutionTarget, sessionGeneration, client);
+            if (!readiness.IsReady || (expectedTarget is not null &&
+                (client.CurrentExecutionTarget.RunspaceInstanceId != expectedTarget.RunspaceInstanceId ||
+                 client.CurrentExecutionTarget.Generation != expectedTarget.Generation)))
+                return new(EditorExecutionStatus.Rejected, CurrentWorkingDirectory,
+                    "The original PSES execution target is not ready.", false);
             lock (_syncRoot)
             {
                 if (_activeStructuredRequestId == requestId)
                     _activeStructuredRequestDispatched = true;
             }
-            var result = await client.ExecuteAsync(requestId, bridgeGeneration, script, scriptScope: false, cancellationToken)
+            var result = await client.ExecuteAsync(requestId, bridgeGeneration, script, scriptScope: false, cancellationToken, expectedTarget)
                 .ConfigureAwait(false);
+            PublishExecutionTarget(client.CurrentExecutionTarget, sessionGeneration, client);
             policyDiagnosticResult = result;
             DeveloperDiagnostics.LogInfo("PSESBridge", "PSES cancellation acknowledgement was evaluated at authoritative execution completion.",
                 new Dictionary<string, object?>
@@ -1837,7 +1863,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
 
     private async Task<AuthoritativeStructuredExecutionResult> ExecuteBridgeRunFileAsync(
         Guid requestId, int sessionGeneration, string documentDisplayName, string scriptContent,
-        string? savedScriptPath, Action<ExecutionOutputRecord> onOutput, CancellationToken cancellationToken)
+        string? savedScriptPath, Action<ExecutionOutputRecord> onOutput, CancellationToken cancellationToken, EditorExecutionTarget? expectedTarget)
     {
         var client = _editorBridgeClient;
         if (client is null || !IsSessionRunning || sessionGeneration != SessionGeneration || !IsInputWritable)
@@ -1872,6 +1898,31 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                 bridgeClientIsCurrent = ReferenceEquals(client, _editorBridgeClient);
                 currentGeneration = _generation;
             }
+
+            var bridgeGeneration = _runtimeGeneration ?? sessionGeneration;
+            var readiness = await client.GetExecutionReadinessAsync(bridgeGeneration, cancellationToken).ConfigureAwait(false);
+            PublishExecutionTarget(client.CurrentExecutionTarget, sessionGeneration, client);
+            if (!readiness.IsReady || (expectedTarget is not null &&
+                (client.CurrentExecutionTarget.RunspaceInstanceId != expectedTarget.RunspaceInstanceId ||
+                 client.CurrentExecutionTarget.Generation != expectedTarget.Generation)) ||
+                (readiness.IsRemoteRunspace && expectedTarget is null))
+                return new(EditorExecutionStatus.Rejected, CurrentWorkingDirectory,
+                    "The original PSES run file target is not ready.", false);
+
+            if (readiness.IsRemoteRunspace && !IsPotentialRemoteAbsoluteScriptPath(savedScriptPath))
+            {
+                DeveloperDiagnostics.LogDecision("PSESBridge", "RemoteRunFilePathRejected",
+                    "Run File was rejected because the active target is remote and the document has no supported remote script path.",
+                    "UnsupportedRemoteSourcePath", new Dictionary<string, object?>
+                    {
+                        ["requestId"] = requestId,
+                        ["sessionGeneration"] = sessionGeneration,
+                        ["savedPathProvided"] = !string.IsNullOrWhiteSpace(savedScriptPath),
+                        ["contentOmitted"] = true
+                    });
+                return new(EditorExecutionStatus.Rejected, CurrentWorkingDirectory,
+                    "Run File requires a saved script path on the active remote machine. Save or open the script on that machine first.", false);
+            }
             if (commandInProgress || shutdownRequested || sessionFaulted ||
                 !bridgeClientIsCurrent || sessionGeneration != currentGeneration)
             {
@@ -1900,35 +1951,44 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                 _commandInProgress = true;
             }
 
-            snapshotPath = TryOpenMatchingSavedScript(savedScriptPath, scriptContent, out savedScriptReadLock);
-            if (snapshotPath is null)
+            var remoteScriptPath = readiness.IsRemoteRunspace ? savedScriptPath : null;
+            if (remoteScriptPath is null)
             {
-                // Keep dirty saved-file snapshots beside their document. PowerShell
-                // derives $PSScriptRoot from the physical invocation path, so placing
-                // the snapshot under %TEMP% breaks normal sibling-file/module lookup.
-                // Unsaved documents have no authoritative $PSScriptRoot; stage those
-                // under the application-owned private temp directory without changing $PWD.
-                var hasSavedScriptPath = !string.IsNullOrWhiteSpace(savedScriptPath);
-                var snapshotDirectory = GetRunFileSnapshotDirectory(savedScriptPath, CurrentWorkingDirectory);
-                snapshotPath = await CreateRunFileSnapshotAsync(snapshotDirectory, !hasSavedScriptPath,
-                    requestId, scriptContent, cancellationToken).ConfigureAwait(false);
-                snapshotCreated = true;
+                snapshotPath = TryOpenMatchingSavedScript(savedScriptPath, scriptContent, out savedScriptReadLock);
+                if (snapshotPath is null)
+                {
+                    // Keep dirty saved-file snapshots beside their document. PowerShell
+                    // derives $PSScriptRoot from the physical invocation path, so placing
+                    // the snapshot under %TEMP% breaks normal sibling-file/module lookup.
+                    // Unsaved documents have no authoritative $PSScriptRoot; stage those
+                    // under the application-owned private temp directory without changing $PWD.
+                    var hasSavedScriptPath = !string.IsNullOrWhiteSpace(savedScriptPath);
+                    var snapshotDirectory = GetRunFileSnapshotDirectory(savedScriptPath, CurrentWorkingDirectory);
+                    snapshotPath = await CreateRunFileSnapshotAsync(snapshotDirectory, !hasSavedScriptPath,
+                        requestId, scriptContent, cancellationToken).ConfigureAwait(false);
+                    snapshotCreated = true;
+                }
+            }
+            else
+            {
+                snapshotPath = remoteScriptPath;
             }
 
-            policyDiagnosticPathKind = savedScriptReadLock is not null ? "OriginalSavedFile" :
+            policyDiagnosticPathKind = remoteScriptPath is not null ? "RemoteScriptPath" :
+                savedScriptReadLock is not null ? "OriginalSavedFile" :
                 string.IsNullOrWhiteSpace(savedScriptPath) ? "PrivateTemp" : "AdjacentSavedDirectory";
             DeveloperDiagnostics.LogUserAction("PSESBridge", "RunFileSnapshotPrepared", "Run File snapshot was prepared for file-scope bridge execution.", new Dictionary<string, object?>
             {
                 ["requestId"] = requestId,
                 ["sessionGeneration"] = sessionGeneration,
-                ["pathClassification"] = policyDiagnosticPathKind,
+                ["pathClassification"] = remoteScriptPath is not null ? "VerifiedRemoteScriptPath" : policyDiagnosticPathKind,
                 ["savedSourcePathUsed"] = savedScriptReadLock is not null,
                 ["snapshotCreated"] = snapshotCreated,
                 ["scriptLength"] = scriptContent.Length,
                 ["contentOmitted"] = true
             });
 
-            if (DeveloperDiagnostics.IsEnabled)
+            if (DeveloperDiagnostics.IsEnabled && remoteScriptPath is null)
             {
                 policyDiagnosticZone = await PsesExecutionPolicyDiagnostics.ObserveZoneAsync(snapshotPath).ConfigureAwait(false);
                 DeveloperDiagnostics.LogCriticalForensic("PSESPolicy", "EditorExecutionBefore",
@@ -1945,7 +2005,6 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                     });
             }
 
-            var bridgeGeneration = _runtimeGeneration ?? sessionGeneration;
             bridgeInvocationStarted = true;
             lock (_syncRoot)
             {
@@ -1956,11 +2015,14 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             {
                 ["requestId"] = requestId,
                 ["sessionGeneration"] = sessionGeneration,
-                ["pathClassification"] = policyDiagnosticPathKind,
+                ["pathClassification"] = remoteScriptPath is not null ? "VerifiedRemoteScriptPath" : policyDiagnosticPathKind,
                 ["contentOmitted"] = true
             });
-            var result = await client.ExecuteFileAsync(requestId, bridgeGeneration, snapshotPath, cancellationToken)
+            var expectedRemoteContentHash = remoteScriptPath is null ? null :
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scriptContent)));
+            var result = await client.ExecuteFileAsync(requestId, bridgeGeneration, snapshotPath, cancellationToken, expectedRemoteContentHash, expectedTarget)
                 .ConfigureAwait(false);
+            PublishExecutionTarget(client.CurrentExecutionTarget, sessionGeneration, client);
             policyDiagnosticResult = result;
             DeveloperDiagnostics.LogInfo("PSESBridge", "PSES Run File cancellation acknowledgement was evaluated at authoritative execution completion.",
                 new Dictionary<string, object?>
@@ -4166,6 +4228,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                 TerminalGeneration: generation, ProcessId: owner.ProcessId, EventSource: "PSES/ConPTY",
                 EventType: "PowerShellProcessTerminated", EventOutcome: "Terminated",
                 CorrelationConfidence: "GlobalObservation"));
+        PublishExecutionTarget(CurrentExecutionTarget with { IsVerified = false }, generation);
         try { SessionTerminated?.Invoke(); } catch { }
     }
 
@@ -4215,6 +4278,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
                     TerminalGeneration: generation, ProcessId: ProcessId, EventSource: "PSES/LSP",
                     EventType: "LanguageServiceSessionTerminated", EventOutcome: "Faulted",
                     CorrelationConfidence: "GlobalObservation"));
+            PublishExecutionTarget(CurrentExecutionTarget with { IsVerified = false }, generation);
             try { SessionTerminated?.Invoke(); } catch { }
             _ = RecoverFromLanguageServiceFaultAsync();
         }
@@ -4476,7 +4540,104 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
             ? "PowerShell console ready after profile startup."
             : "PowerShell console ready; profile loading is disabled.");
         ObservePromptReady(generation, workingDirectory);
+        _ = RefreshExecutionTargetAsync(generation);
     }
+
+    public async Task<PsesExecutionTargetInfo> RefreshExecutionTargetAsync(CancellationToken cancellationToken)
+    {
+        PsesEditorExecutionBridgeClient client;
+        int generation;
+        long bridgeGeneration;
+        lock (_syncRoot)
+        {
+            generation = _generation;
+            client = _editorBridgeClient ?? throw new InvalidOperationException("The PSES bridge is unavailable.");
+            bridgeGeneration = _runtimeGeneration ?? generation;
+        }
+        var readiness = await client.GetExecutionReadinessAsync(bridgeGeneration, cancellationToken).ConfigureAwait(false);
+        var target = client.CurrentExecutionTarget;
+        if (target.Generation != readiness.ExecutionTargetGeneration ||
+            !PublishExecutionTarget(target, generation, client))
+            throw new InvalidOperationException("The PowerShell session changed.");
+        return CurrentExecutionTarget;
+    }
+    private async Task RefreshExecutionTargetAsync(int generation)
+    {
+        PsesEditorExecutionBridgeClient? client;
+        long bridgeGeneration;
+        long publication;
+        lock (_syncRoot)
+        {
+            if (generation != _generation || _shutdownRequested || _sessionFaulted)
+                return;
+            client = _editorBridgeClient;
+            bridgeGeneration = _runtimeGeneration ?? generation;
+            publication = _executionTargetPublication;
+        }
+        if (client is null)
+            return;
+
+        try
+        {
+            var readiness = await client.GetExecutionReadinessAsync(bridgeGeneration, CancellationToken.None).ConfigureAwait(false);
+            var target = client.CurrentExecutionTarget;
+            if (target.Generation != readiness.ExecutionTargetGeneration)
+                return;
+            PublishExecutionTarget(target, generation, client);
+        }
+        catch (Exception exception)
+        {
+            PublishExecutionTarget(CurrentExecutionTarget with { IsVerified = false }, generation, client, publication);
+            DeveloperDiagnostics.LogException("PSESBridge", exception,
+                "The active PowerShell runspace target could not be refreshed from the authenticated PSES bridge.",
+                new Dictionary<string, object?> { ["sessionGeneration"] = generation, ["contentOmitted"] = true });
+        }
+    }
+
+    private bool PublishExecutionTarget(PsesExecutionTargetInfo next, int generation,
+        PsesEditorExecutionBridgeClient? client = null, long? expectedPublication = null)
+    {
+        lock (_syncRoot)
+        {
+            if ((expectedPublication.HasValue && expectedPublication != _executionTargetPublication) ||
+                generation != _generation || (client is not null &&
+                (!ReferenceEquals(client, _editorBridgeClient) || _shutdownRequested || _sessionFaulted)))
+                return false;
+            var previous = _currentExecutionTarget;
+            if (next.RunspaceInstanceId != Guid.Empty && previous.RunspaceInstanceId != Guid.Empty && next.Generation < previous.Generation)
+                return false;
+            ++_executionTargetPublication;
+            if (previous == next) return true;
+            Volatile.Write(ref _currentExecutionTarget, next);
+        }
+        DeveloperDiagnostics.LogInfo("PSESBridge", "Native execution target changed.", new Dictionary<string, object?>
+        {
+            ["sessionGeneration"] = SessionGeneration,
+            ["executionTargetGeneration"] = next.Generation,
+            ["isRemoteRunspace"] = next.IsRemote,
+            ["runspaceInstanceId"] = next.RunspaceInstanceId,
+            ["contentOmitted"] = true
+        });
+        ExecutionTargetChanged?.Invoke(next);
+        return true;
+    }
+
+    private bool PublishExecutionTarget(BridgeExecutionTargetSnapshot target, int generation,
+        PsesEditorExecutionBridgeClient client) =>
+        PublishExecutionTarget(new PsesExecutionTargetInfo(
+            target.RunspaceInstanceId,
+            target.Generation,
+            target.IsRemote,
+            target.ComputerName, target.SshHost, target.SshUserName, target.SshPort, target.SshKeyFilePath,
+            ConnectionMethod: target.ConnectionMethod switch
+            {
+                "Ssh" => RemoteConnectionMethod.Ssh,
+                "WinRm" => RemoteConnectionMethod.WinRm,
+                _ => null
+            }, ConnectionHost: target.ConnectionHost, ConnectionPort: target.ConnectionPort,
+            UseSsl: target.UseSsl, ConfigurationName: target.ConfigurationName,
+            RemotePowerShellVersion: target.RemotePowerShellVersion,
+            WinRmAuthentication: target.WinRmAuthentication, HasExplicitCredential: target.HasExplicitCredential), generation, client);
 
     private void ObservePromptReady(int generation, string text)
     {
@@ -4592,6 +4753,7 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
         });
         if (publish)
         {
+            PublishExecutionTarget(PsesExecutionTargetInfo.Local, generation);
             try { SessionTerminated?.Invoke(); } catch { }
             _ = RecoverFromLanguageServiceFaultAsync();
         }
@@ -4674,6 +4836,11 @@ public sealed class PsesOwnedInteractiveSessionService : ILiveConsoleService, IP
 
         return Path.Combine(PsesPackageRuntimeStager.ResolveExternalProcessTempRoot(), "PS7ScriptDesk", "EditorExecution");
     }
+
+    private static bool IsPotentialRemoteAbsoluteScriptPath(string? scriptPath) =>
+        !string.IsNullOrWhiteSpace(scriptPath) && (scriptPath[0] == '/' ||
+            (scriptPath.Length >= 3 && char.IsLetter(scriptPath[0]) && scriptPath[1] == ':' &&
+             (scriptPath[2] == '\\' || scriptPath[2] == '/')) || scriptPath.StartsWith(@"\\", StringComparison.Ordinal));
 
     internal static async Task<string> CreateRunFileSnapshotAsync(
         string snapshotDirectory, bool applicationOwnedDirectory, Guid requestId, string scriptContent,

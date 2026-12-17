@@ -69,6 +69,10 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Console
             Type psConsoleReadLine)
         {
             _logger = loggerFactory.CreateLogger<PSReadLineProxy>();
+            ClearScreen = (Action<ConsoleKeyInfo?, object>)psConsoleReadLine.GetMethod(
+                "ClearScreen", BindingFlags.Public | BindingFlags.Static,
+                null, new[] { typeof(ConsoleKeyInfo?), typeof(object) }, null)
+                ?.CreateDelegate(typeof(Action<ConsoleKeyInfo?, object>));
 
             ReadLine = (Func<Runspace, EngineIntrinsics, CancellationToken, bool?, string>)psConsoleReadLine.GetMethod(
                 ReadLineMethodName,
@@ -131,6 +135,8 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Console
                     _logger);
             }
         }
+
+        internal Action<ConsoleKeyInfo?, object> ClearScreen { get; }
 
         internal Action<string> AddToHistory { get; }
 

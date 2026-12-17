@@ -25,18 +25,22 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Context
         /// Gets the PowerShell edition (generally Desktop or Core).
         /// </summary>
         public string Edition { get; }
+        public bool IsVerified { get; }
 
         /// <summary>
         /// Creates an instance of the PowerShellVersionDetails class.
         /// </summary>
         /// <param name="version">The version of the PowerShell runtime.</param>
         /// <param name="editionString">The string representation of the PowerShell edition.</param>
+        /// <param name="isVerified">Whether the version was read from the runspace.</param>
         public PowerShellVersionDetails(
             Version version,
-            string editionString)
+            string editionString,
+            bool isVerified = false)
         {
             Version = version;
             Edition = editionString;
+            IsVerified = isVerified;
         }
 
         /// <summary>
@@ -51,6 +55,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Context
         {
             Version powerShellVersion = new(5, 0);
             string powerShellEdition = "Desktop";
+            bool verified = false;
 
             try
             {
@@ -79,6 +84,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Context
                         // Expected version string format is 6.0.0-alpha so build a simpler version from that
                         powerShellVersion = new Version(version.ToString().Split('-')[0]);
                     }
+                    verified = version != null;
                 }
             }
             catch (Exception ex)
@@ -87,7 +93,7 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Context
                     "Failed to look up PowerShell version, defaulting to version 5.\r\n\r\n" + ex.ToString());
             }
 
-            return new PowerShellVersionDetails(powerShellVersion, powerShellEdition);
+            return new PowerShellVersionDetails(powerShellVersion, powerShellEdition, verified);
         }
     }
 }

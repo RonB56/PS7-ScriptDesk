@@ -1,0 +1,181 @@
+--- a/src/PowerShellEditorServices/Server/RemoteFilesystemBridge.cs
++++ b/src/PowerShellEditorServices/Server/RemoteFilesystemBridge.cs
+@@ -22,6 +22,9 @@
+             "Native ACL rule construction failed." => "NativeAclRule",
+             "Native ACL rule mutation failed." => "NativeAclMutation",
+             "Native ACL persistence failed." => "NativeAclPersist",
++            "The requested Linux principal does not exist on the remote system." => "NativePrincipalNotFound",
++            "Native principal name lookup is unsupported because getent is not installed." => "NativePrincipalLookupUnsupported",
++            "Native ACL read-back retrieval failed after mutation." => "NativeAclReadBackRetrieval",
+             "The access entry could not be confirmed by read-back." => "NativeAclReadBack",
+             _ => exception.GetType().Name
+         };
+@@ -52,7 +55,101 @@
+         length=$length; created=$i.CreationTimeUtc.ToString('o'); modified=$i.LastWriteTimeUtc.ToString('o');
+         attributes=$i.Attributes.ToString() }
+ }
+-function NativePropertyInfo([string] $p) {
++    function NativeAccountName([string] $kind, [string] $id) {
++        $database = if ($kind -eq 'user') { 'passwd' } else { 'group' }
++        if (!(Get-Command getent -ErrorAction SilentlyContinue)) { return $id }
++        try {
++            $records = @(& getent $database $id 2>$null)
++            if ($LASTEXITCODE -eq 0 -and $records.Count -eq 1) {
++                $fields = $records[0] -split ':', 4
++                if ($fields.Count -ge 3 -and $fields[2] -ceq $id) { return $fields[0] }
++            }
++        } catch { }
++        return $id
++    }
++    function ConvertFrom-NativeAclLines([string[]] $lines) {
++        $entries = [Collections.Generic.List[object]]::new()
++        foreach ($line in $lines) {
++            if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith('#')) { continue }
++            $effectiveMatch = [regex]::Match($line, '\s+#effective:(?<effective>[r-][w-][x-])\s*$')
++            $entryLine = if ($effectiveMatch.Success) { $line.Substring(0, $effectiveMatch.Index) } else { $line }
++            $match = [regex]::Match($entryLine, '^(?<default>default:)?(?<kind>user|group|mask|other):(?<id>[^:]*):(?<rights>[r-][w-][x-])$')
++            if (!$match.Success) { throw 'Native ACL output contained an unrecognized entry.' }
++            $isDefault = $match.Groups['default'].Success
++            $kind = $match.Groups['kind'].Value
++            $id = $match.Groups['id'].Value
++            $rights = $match.Groups['rights'].Value
++            $identityId = if ($id -match '^[0-9]+$') { $id } else { $null }
++            $identity = $kind
++            if ($id.Length -gt 0) {
++                $displayId = if ($identityId) { NativeAccountName $kind $identityId } else { $id }
++                $identity += ':' + $displayId
++                if ($identityId -and $displayId -cne $identityId) { $identity += ' (ID ' + $identityId + ')' }
++            }
++            $effectiveRights = if ($effectiveMatch.Success) { $effectiveMatch.Groups['effective'].Value } else { $rights }
++            $entries.Add(@{ identity=$identity; identityId=$identityId; type=if ($isDefault) { 'Default' } else { $kind.ToUpperInvariant() }; rights=$rights; effectiveRights=$effectiveRights; isInherited=$isDefault })
++        }
++        return $entries.ToArray()
++    }
++    function Resolve-NativeAclIdentity($edit) {
++        if ($edit.identityId -match '^[0-9]+$') { return $edit.identityId }
++        if ($edit.action -eq 'Remove') { throw 'A numeric native identity is required to remove an ACL entry.' }
++        $principal = [string]$edit.identity
++        if ([string]::IsNullOrWhiteSpace($principal) -or $principal -match '[\x00-\x1F:]') { throw 'The Linux principal name is invalid.' }
++        if (!(Get-Command getent -ErrorAction SilentlyContinue)) { throw 'Native principal name lookup is unsupported because getent is not installed.' }
++        $database = if ($edit.type -eq 'User') { 'passwd' } else { 'group' }
++        try { $records = @(& getent $database $principal 2>$null) } catch { throw 'Native principal name lookup failed.' }
++        if ($LASTEXITCODE -ne 0 -or $records.Count -ne 1) { throw 'The requested Linux principal does not exist on the remote system.' }
++        $fields = $records[0] -split ':', 4
++        if ($fields.Count -lt 3 -or $fields[0] -cne $principal -or $fields[2] -notmatch '^[0-9]+$') { throw 'The requested Linux principal could not be resolved on the remote system.' }
++        return $fields[2]
++    }
++    function Assert-NativeAclMutation($beforeEntries, $afterEntries, $changes, [bool] $isWindowsPlatform) {
++        if (!$isWindowsPlatform -and $changes.Count -gt 0 -and !$afterEntries) { throw 'Native ACL read-back retrieval failed after mutation.' }
++        foreach ($edit in $changes) {
++            if ($edit.action -eq 'Add') {
++                if ($isWindowsPlatform) {
++                    $expectedRights = [int64][Enum]::Parse([Security.AccessControl.FileSystemRights], $edit.rights)
++                    $matchingEntry = @($afterEntries | Where-Object {
++                        $_.IdentityId -eq $edit.identityId -and $_.Type -eq $edit.type -and
++                        (([int64][Enum]::Parse([Security.AccessControl.FileSystemRights], $_.rights) -band $expectedRights) -eq $expectedRights)
++                    })
++                } else {
++                    $matchingEntry = @($afterEntries | Where-Object {
++                        $_.IdentityId -ceq $edit.identityId -and $_.Type -ceq $edit.type -and
++                        $_.Rights -ceq $edit.rights -and !$_.IsInherited
++                    })
++                }
++                if ($matchingEntry.Count -ne 1) { throw 'The access entry could not be confirmed by read-back.' }
++            }
++            if ($edit.action -eq 'Remove' -and ($afterEntries | Where-Object {
++                $_.IdentityId -ceq $edit.identityId -and $_.Type -ceq $edit.type -and !$_.IsInherited
++            })) { throw 'The access entry removal could not be confirmed by read-back.' }
++        }
++        if (!$isWindowsPlatform -and $changes.Count -gt 0) {
++            foreach ($priorEntry in $beforeEntries | Where-Object { $_.type -ne 'MASK' -and !($_.type -eq 'Default' -and $_.identity -like 'mask*') }) {
++                $isTarget = @($changes | Where-Object {
++                    !$priorEntry.isInherited -and $_.type -eq $priorEntry.type -and $_.identityId -ceq $priorEntry.identityId
++                }).Count -gt 0
++                if ($isTarget) { continue }
++                $preserved = @($afterEntries | Where-Object {
++                    $_.type -ceq $priorEntry.type -and $_.IdentityId -ceq $priorEntry.identityId -and
++                    $_.Identity -ceq $priorEntry.identity -and $_.Rights -ceq $priorEntry.rights -and
++                    $_.IsInherited -eq $priorEntry.isInherited
++                })
++                if ($preserved.Count -ne 1) { throw 'An unrelated native ACL entry changed during the requested operation.' }
++            }
++            foreach ($scope in @('Access', 'Default')) {
++                $scopeEntries = if ($scope -eq 'Access') { @($afterEntries | Where-Object { !$_.IsInherited }) } else { @($afterEntries | Where-Object { $_.IsInherited }) }
++                $hasNamedEntries = @($scopeEntries | Where-Object {
++                    $null -ne $_.IdentityId -and ($_.Type -in @('USER','GROUP') -or $_.Identity -match '^(user|group):')
++                }).Count -gt 0
++                $hasMask = @($scopeEntries | Where-Object { if ($scope -eq 'Access') { $_.Type -eq 'MASK' } else { $_.Type -eq 'Default' -and $_.Identity -like 'mask*' } }).Count -eq 1
++                if ($hasNamedEntries -and !$hasMask) { throw 'The native ACL mask could not be confirmed after mutation.' }
++            }
++        }
++    }
++    function NativePropertyInfo([string] $p) {
+     $i = Get-Item -LiteralPath $p -Force
+     $link = $null
+     try { $link = $i.LinkTarget } catch { }
+@@ -137,15 +234,7 @@
+             try {
+                 $aclText = @(& getfacl --omit-header --numeric --absolute-names -- $p 2>$null)
+                 if ($LASTEXITCODE -eq 0) {
+-                    $aclEntries = @($aclText | ForEach-Object {
+-                        if ($_ -match '^(?<default>default:)?(?<kind>user|group|mask|other):(?<id>[^:]*):(?<rights>[r-][w-][x-])$') {
+-                            $identity = $matches.kind
+-                            if ($matches.id) { $identity += ':' + $matches.id }
+-                            @{ identity=$identity; identityId=if ($matches.id -match '^\d+$') { $matches.id } else { $null };
+-                                type=if ($matches.default) { 'Default' } else { $matches.kind.ToUpperInvariant() };
+-                                rights=$matches.rights; isInherited=[bool]$matches.default }
+-                        }
+-                    })
++                $aclEntries = @(ConvertFrom-NativeAclLines $aclText)
+                     $securityStatus = 'Available'
+                     $unixAclAvailable = $true
+                 } else { $securityStatus = 'RetrievalFailed' }
+@@ -346,17 +435,21 @@
+                 $mode = $special -bor $r.unixModeValue
+                 [IO.File]::SetUnixFileMode($p, [IO.UnixFileMode]$mode)
+             }
++            $resolvedAclChanges = @()
+             if ($aclChanges.Count -gt 0) {
+                 if (!$before.canEditAcl) { throw 'Native file identity could not be verified for safe ACL editing.' }
+                 if (!(Get-Command setfacl -ErrorAction SilentlyContinue)) { throw 'Native extended ACL editing is unsupported because setfacl is not installed.' }
+                 $arguments = @()
+                 foreach ($edit in $aclChanges) {
+-                    if ($edit.identityId -notmatch '^\d+$' -or $edit.type -notin @('User','Group') -or
++                    if ($edit.type -notin @('User','Group') -or
+                         $edit.rights -notmatch '^[r-][w-][x-]$') { throw 'Unsupported native Unix ACL change.' }
++                    $identityId = Resolve-NativeAclIdentity $edit
++                    if ($identityId -notmatch '^[0-9]+$') { throw 'Unsupported native Unix ACL identity.' }
+                     $principal = if ($edit.type -eq 'User') { 'u' } else { 'g' }
+-                    if ($edit.action -eq 'Add') { $arguments += @('-m', ($principal + ':' + $edit.identityId + ':' + $edit.rights)) }
+-                    elseif ($edit.action -eq 'Remove') { $arguments += @('-x', ($principal + ':' + $edit.identityId)) }
++                    if ($edit.action -eq 'Add') { $arguments += @('-m', ($principal + ':' + $identityId + ':' + $edit.rights)) }
++                    elseif ($edit.action -eq 'Remove') { $arguments += @('-x', ($principal + ':' + $identityId)) }
+                     else { throw 'Unsupported native Unix ACL operation.' }
++                    $resolvedAclChanges += @{ action=$edit.action; type=$principal.ToUpperInvariant(); identityId=$identityId; rights=$edit.rights }
+                 }
+                 & setfacl @arguments -- $p
+                 if ($LASTEXITCODE -ne 0) { throw 'The native Unix ACL update failed.' }
+@@ -376,21 +469,8 @@
+                 if (([IO.File]::GetAttributes($p) -band $attribute) -ne 0) { throw 'Native attributes could not be confirmed by read-back.' }
+             }
+         }
+-        foreach ($edit in $aclChanges) {
+-            if ($edit.action -eq 'Add') {
+-                $expectedRights = [int64][Enum]::Parse([Security.AccessControl.FileSystemRights], $edit.rights)
+-                $matchingEntry = @($result.item.acl | Where-Object {
+-                    $_.IdentityId -eq $edit.identityId -and $_.Type -eq $edit.type -and
+-                    (([int64][Enum]::Parse([Security.AccessControl.FileSystemRights], $_.rights) -band $expectedRights) -eq $expectedRights)
+-                })
+-                if ($matchingEntry.Count -eq 0) { throw 'The access entry could not be confirmed by read-back.' }
+-            }
+-            if ($edit.action -eq 'Remove' -and ($result.item.acl | Where-Object {
+-                $_.IdentityId -eq $edit.identityId -and $_.Rights -eq $edit.rights -and $_.Type -eq $edit.type
+-            })) {
+-                throw 'The access entry removal could not be confirmed by read-back.'
+-            }
+-        }
++        $verificationChanges = if ($windows) { $aclChanges } else { $resolvedAclChanges }
++        Assert-NativeAclMutation $before.acl $result.item.acl $verificationChanges $windows
+     }
+     'newFile' {
+         $p = FullPath $r.path

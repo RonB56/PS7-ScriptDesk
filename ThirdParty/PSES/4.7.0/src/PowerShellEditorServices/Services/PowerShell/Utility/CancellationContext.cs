@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 
 namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility
@@ -51,9 +52,24 @@ namespace Microsoft.PowerShell.EditorServices.Services.PowerShell.Utility
 
         public void CancelCurrentTaskStack()
         {
+            List<Exception> cancellationErrors = null;
             foreach (CancellationScope scope in _cancellationSourceStack)
             {
-                scope.Cancel();
+                try
+                {
+                    scope.Cancel();
+                }
+                catch (Exception exception)
+                {
+                    // A user registered cancellation callback must not prevent the
+                    // remaining native PSES execution scopes from being canceled.
+                    (cancellationErrors ??= new List<Exception>()).Add(exception);
+                }
+            }
+
+            if (cancellationErrors is not null)
+            {
+                throw new AggregateException("One or more PSES task cancellation callbacks failed.", cancellationErrors);
             }
         }
 

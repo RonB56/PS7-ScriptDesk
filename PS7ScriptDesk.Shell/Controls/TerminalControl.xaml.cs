@@ -172,6 +172,7 @@ namespace PS7ScriptDesk.Shell.Controls
               var pendingXtermWriteCount = 0;
               var pendingClearWrites = [];
               var pendingPromptBoundaryStates = [];
+              var promptSessionGeneration = 0;
               var initialResizeCommitCaptured = false;
               var awaitingPostResizeOutput = false;
               var clearSequenceScanner = {
@@ -1130,6 +1131,35 @@ namespace PS7ScriptDesk.Shell.Controls
                 });
 
                 term.onData(function (data) { post({ type: 'input', data: data }); });
+                // The host writes this marker after PSReadLine's native redraw.
+                // xterm parses it in the same ordered stream as the redraw.
+                var pendingNativeClearId = null;
+                window.__ps7ScriptDeskArmNativeClear = function (id) {
+                  if (id === null) { pendingNativeClearId = null; return true; }
+                  if (!/^[0-9a-f]{32}$/.test(id) || pendingNativeClearId !== null) return false;
+                  pendingNativeClearId = id;
+                  return true;
+                };
+                term.parser.registerOscHandler(633, function (data) {
+                  var match = /^ScriptDeskClear;([0-9a-f]{32})$/.exec(data);
+                  if (!match || match[1] !== pendingNativeClearId) return false;
+                  var requestId = match[1];
+                  pendingNativeClearId = null;
+                  if (term.buffer.active.type !== 'normal') {
+                    post({ type: 'native_clear_rendered', requestId: requestId, success: false });
+                    return true;
+                  }
+                  term.write('\x1b[3J', function () {
+                    try {
+                      term.scrollToBottom();
+                      term.refresh(0, Math.max(0, term.rows - 1));
+                      post({ type: 'native_clear_rendered', requestId: requestId, success: true });
+                    } catch (error) {
+                      post({ type: 'native_clear_rendered', requestId: requestId, success: false });
+                    }
+                  });
+                  return true;
+                });
                 window.ps7InteractionContext = { version: 0, debuggerState: 'Inactive', nativeInputOwned: false, token: '' };
                 window.ps7SetInteractionContext = function(version, debuggerState, nativeInputOwned, token) {
                   if (!Number.isSafeInteger(version) || version <= window.ps7InteractionContext.version) return false;
@@ -1387,6 +1417,9 @@ namespace PS7ScriptDesk.Shell.Controls
                   }
                   if      (msg.type === 'output_b64' && typeof msg.data === 'string') {
                     const generation = Number.isSafeInteger(msg.generation) ? msg.generation : null;
+                    if (generation !== null && generation > promptSessionGeneration) {
+                      promptSessionGeneration = generation;
+                    }
                     const sequence = Number.isSafeInteger(msg.sequence) ? msg.sequence : null;
                     const decodedOutput = decodeBase64Utf8(msg.data);
                     var clearMarkerSeenThisWrite = observeBug006CaptureArmMarker(decodedOutput) === true;
@@ -1608,7 +1641,9 @@ namespace PS7ScriptDesk.Shell.Controls
                   }
                   else if (msg.type === 'output') { termApi.write(msg.data || ''); }
                   else if (msg.type === 'prompt_boundary') {
-                    postScreenStateSnapshot('prompt-boundary', msg, true);
+                    // xterm writes are asynchronous. Queue the observation behind
+                    // preceding writes even when forensic tracing is disabled.
+                    term.write('', function () { termApi.observePromptBoundary(msg); });
                     if (resizeForensicsEnabled) {
                       diagnosticPromptObservationCounter++;
                       pendingPromptBoundaryStates.push({
@@ -1780,6 +1815,8 @@ namespace PS7ScriptDesk.Shell.Controls
         private readonly object _rendererSyncRoot = new();
         private readonly object _resizeOutputIntegrationSyncRoot = new();
         private readonly SemaphoreSlim _coordinatedOutputAvailabilityPulse = new(0, 1);
+        private Guid _nativeClearRequest;
+        private TaskCompletionSource<bool>? _nativeClearRendered;
         private WebView2? _webView;
         private TerminalWebView2LifecyclePolicy _webViewLifecycle = new();
         private CoreWebView2?          _subscribedCoreWebView2;
@@ -3490,6 +3527,43 @@ namespace PS7ScriptDesk.Shell.Controls
             PostToWebView("reconcile_authoritative_clear", string.Empty);
         }
 
+        public async Task ClearNativeRemoteAsync(Guid requestId, Func<CancellationToken, Task<bool>> requestNative)
+        {
+            if (!_webView2Available || _nativeClearRendered is not null)
+                throw new InvalidOperationException("The terminal renderer is unavailable or busy.");
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var rendered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _nativeClearRequest = requestId;
+            _nativeClearRendered = rendered;
+            try
+            {
+                if (!TryGetCoreWebView2("NativeClear", out var coreWebView2) ||
+                    await coreWebView2.ExecuteScriptAsync(
+                        $"window.__ps7ScriptDeskArmNativeClear && window.__ps7ScriptDeskArmNativeClear('{requestId:N}')").ConfigureAwait(true) != "true")
+                    throw new InvalidOperationException("The terminal renderer could not arm native clear.");
+                if (!await requestNative(timeout.Token).ConfigureAwait(true))
+                    throw new InvalidOperationException("Native ClearScreen was not admitted.");
+                if (!await rendered.Task.WaitAsync(timeout.Token).ConfigureAwait(true))
+                    throw new InvalidOperationException("The terminal could not remove scrollback.");
+            }
+            finally
+            {
+                _nativeClearRequest = Guid.Empty;
+                _nativeClearRendered = null;
+                if (TryGetCoreWebView2("NativeClearDisarm", out var currentCore))
+                {
+                    try { await currentCore.ExecuteScriptAsync("window.__ps7ScriptDeskArmNativeClear && window.__ps7ScriptDeskArmNativeClear(null)").ConfigureAwait(true); }
+                    catch (Exception ex) when (IsWebView2LifecycleException(ex)) { RetireWebView2Renderer("NativeClearDisarm", ex); }
+                    catch (Exception ex)
+                    {
+                        DeveloperDiagnostics.LogException("Terminal", ex, "Native clear disarm failed.",
+                            new Dictionary<string, object?> { ["contentOmitted"] = true });
+                    }
+                }
+            }
+        }
+
         /// <summary>Focuses the xterm.js terminal so keystrokes are captured immediately.</summary>
         public void FocusTerminal()
         {
@@ -4998,6 +5072,16 @@ namespace PS7ScriptDesk.Shell.Controls
 
                 switch (type)
                 {
+                    case "native_clear_rendered":
+                        if (root.TryGetProperty("requestId", out var nativeClearId) &&
+                            Guid.TryParseExact(nativeClearId.GetString(), "N", out var parsedNativeClearId) &&
+                            parsedNativeClearId == _nativeClearRequest)
+                        {
+                            _nativeClearRendered?.TrySetResult(root.TryGetProperty("success", out var nativeClearSuccess) &&
+                                nativeClearSuccess.ValueKind == JsonValueKind.True);
+                        }
+                        break;
+
                     case "ready":
                         StartupLifecycleTrace.Write("TerminalControl.Xterm", "READY");
                         var readySource = root.TryGetProperty("source", out var readySourceProp)
