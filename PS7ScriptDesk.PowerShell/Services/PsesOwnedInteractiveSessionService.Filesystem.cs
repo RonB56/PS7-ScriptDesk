@@ -65,6 +65,12 @@ public sealed partial class PsesOwnedInteractiveSessionService
                     });
                 var detail = errorKind switch
                 {
+                    "StaleContent" => "The destination changed since it was loaded. Reopen or reload it before saving.",
+                    "PostReplaceVerification" => "The remote Save replaced the destination, but verification failed. Reopen the file and verify its content and security metadata before editing again.",
+                    "UnsafeDestination" => "The destination is the source directory or one of its descendants.",
+                    "UnsupportedMacDirectoryCopy" => "Directory Copy on macOS remains unavailable until native metadata preservation is qualified; no destination was created.",
+                    var kind when kind.StartsWith("PartialCopy", StringComparison.Ordinal) && (kind.EndsWith("VP", StringComparison.Ordinal) || kind.EndsWith("RP", StringComparison.Ordinal)) => "The copy failed after creating the destination. A partial copy remains owner-only and its destination identity and security were revalidated; inspect it before retrying.",
+                    var kind when kind.StartsWith("PartialCopy", StringComparison.Ordinal) => "The copy failed after creating the destination, and its privacy could not be confirmed. A partial copy may remain; do not share it until inspected.",
                     "NativePrincipalNotFound" => "The selected Linux user or group does not exist on the remote system.",
                     "NativePrincipalLookupUnsupported" => "Name lookup is unavailable on the remote system. Enter a numeric UID or GID.",
                     "NativeAclRead" => "The native ACL could not be retrieved from the remote file.",
@@ -72,7 +78,9 @@ public sealed partial class PsesOwnedInteractiveSessionService
                     "NativeAclReadBack" => "Native read-back did not confirm the requested ACL entry.",
                     _ => $"The filesystem operation failed or could not be confirmed ({result.Status}, {errorKind})."
                 };
-                throw new IOException(detail);
+                var failure = new IOException(detail);
+                failure.Data["FilesystemErrorKind"] = errorKind;
+                throw failure;
             }
             return JsonSerializer.Deserialize<FilesystemResult>(result.FilesystemResult, FilesystemJson)
                 ?? throw new InvalidDataException("Invalid filesystem response.");

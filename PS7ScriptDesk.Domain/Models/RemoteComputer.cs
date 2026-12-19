@@ -11,6 +11,8 @@ public sealed record RemoteComputer
     public string Username { get; init; } = "";
     public int Port { get; init; } = 22;
     public string? KeyFilePath { get; init; }
+    /// <summary>SSH subsystem name. Null preserves PowerShell's native "powershell" default.</summary>
+    public string? SshSubsystem { get; init; }
     // Missing fields in existing settings deserialize to the SSH defaults.
     public RemoteConnectionMethod Method { get; init; } = RemoteConnectionMethod.Ssh;
     public bool UseSsl { get; init; }

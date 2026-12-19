@@ -810,7 +810,7 @@ public sealed class PsesStructuredExecutionInterruptTests
         public Task WriteNativeCtrlCAsync(CancellationToken cancellationToken = default)
         {
             var write = typeof(PsesOwnedInteractiveSessionService).GetMethod("WriteInputCoreAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            return (Task)write.Invoke(Service, ["\u0003", cancellationToken, _conPty, TerminalGeneration, null, null, null])!;
+            return (Task)write.Invoke(Service, ["\u0003", cancellationToken, _conPty, TerminalGeneration, null, null, null, false, false])!;
         }
 
         public void Dispose()

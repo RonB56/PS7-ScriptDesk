@@ -40,6 +40,24 @@ public sealed class RemoteComputerPolicyTests
     }
 
     [Fact]
+    public void SshSubsystemDefaultsNativelyAndParticipatesInEndpointIdentity()
+    {
+        var standard = Computer(1);
+        Assert.DoesNotContain("-Subsystem", RemoteComputerPolicy.ConnectCommand(standard));
+        var custom = standard with { SshSubsystem = "powershell-preview" };
+        Assert.Contains("-Subsystem 'powershell-preview'", RemoteComputerPolicy.ConnectCommand(custom));
+        Assert.True(RemoteComputerPolicy.SameEndpoint(standard, standard with { SshSubsystem = "powershell" }));
+        Assert.False(RemoteComputerPolicy.SameEndpoint(standard, custom));
+        Assert.Throws<ArgumentException>(() => RemoteComputerPolicy.Validate(custom with { SshSubsystem = "bad';exit" }));
+
+        var separate = RemoteComputerPolicy.Merge(Array.Empty<RemoteComputer>(),
+            new[] { standard, custom with { Id = Guid.NewGuid(), Nickname = "Computer 1 alternate subsystem" } }, Array.Empty<RemoteComputer>());
+        Assert.Equal(2, separate.Count);
+        Assert.Throws<InvalidOperationException>(() => RemoteComputerPolicy.Merge(Array.Empty<RemoteComputer>(),
+            new[] { standard, standard with { Id = Guid.NewGuid() } }, Array.Empty<RemoteComputer>()));
+    }
+
+    [Fact]
     public void RecentIsBoundedButCollectionIsNot()
     {
         var all = Enumerable.Range(1, 10000).Select(Computer).ToArray();

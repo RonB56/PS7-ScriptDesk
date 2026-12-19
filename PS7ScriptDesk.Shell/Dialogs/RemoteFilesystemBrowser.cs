@@ -30,6 +30,7 @@ public sealed class RemoteFilesystemBrowser : Window
     private FilesystemItem[] _listing = [];
     private int _index = -1;
     private bool _busy;
+    private bool _listingCurrent;
     private string? _parent;
     private string? _currentPath;
     private readonly Button _back = new(), _forward = new(), _up = new(), _refresh = new();
@@ -130,6 +131,7 @@ public sealed class RemoteFilesystemBrowser : Window
         view.Columns.Add(new GridViewColumn { Header = "Size", Width = 75, DisplayMemberBinding = new Binding(nameof(FilesystemItem.Length)) { Converter = new ItemSizeConverter() } });
         view.Columns.Add(new GridViewColumn { Header = "Modified", Width = 150, DisplayMemberBinding = new Binding(nameof(FilesystemItem.Modified)) { Converter = new ItemDateConverter() } });
         _items.View = view; Grid.SetColumn(_items, 2); grid.Children.Add(_items);
+        _items.SelectionMode = SelectionMode.Extended;
         _items.MouseDoubleClick += (_, _) => {
             if (_items.SelectedItem is FilesystemItem item)
             { if (item.Directory) _ = Navigate(item.Path); else if (!folder && !save) Select(); }
@@ -194,22 +196,41 @@ public sealed class RemoteFilesystemBrowser : Window
     private async Task Navigate(string path, int direction = 0, bool refresh = false)
     {
         if (_busy || string.IsNullOrWhiteSpace(path)) return;
-        _busy = true; UpdateButtons(); _status.Text = "Loading…";
+        _busy = true; _listingCurrent = false; UpdateButtons(); _status.Text = "Loading…";
         try
         {
             var result = await List(path, refresh);
             if (result.Path is null) throw new IOException("The directory could not be resolved.");
             _currentPath = result.Path; _path.Text = result.Path; _parent = result.Parent;
             _listing = result.Items ?? []; ApplyFilter();
+            _listingCurrent = true;
             if (direction != 0) _index += direction;
             else if (_index < 0 || _history[_index] != result.Path)
             { if (_index + 1 < _history.Count) _history.RemoveRange(_index + 1, _history.Count - _index - 1); _history.Add(result.Path); _index++; }
             UpdateCountStatus();
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { _status.Text = ex.Message; }
+        catch (Exception ex)
+        {
+            _cache.Remove(path);
+            if (IsConfirmedMissing(ex))
+            {
+                _listing = [];
+                _items.ItemsSource = _listing;
+                _items.SelectedItems.Clear();
+                _status.Text = "This folder no longer exists. Navigate to a verified parent or choose another folder.";
+            }
+            else _status.Text = ex is InvalidOperationException
+                ? "The remote session is unavailable. Reconnect before using these stale rows."
+                : "The listing could not be refreshed. Existing rows are stale and file actions are disabled.";
+        }
         finally { _busy = false; UpdateButtons(); }
     }
+
+    private static bool IsConfirmedMissing(Exception exception) =>
+        exception is FileNotFoundException or DirectoryNotFoundException ||
+        exception is IOException && exception.Data["FilesystemErrorKind"] is string kind &&
+        kind is "FileNotFoundException" or "DirectoryNotFoundException" or "MissingItem";
 
     private void EnsureTarget()
     {
@@ -234,6 +255,7 @@ public sealed class RemoteFilesystemBrowser : Window
         var context = CaptureOperation(path);
         var createParent = item is { Directory: true } ? item.Path : _currentPath ?? path;
         var menu = new ContextMenu();
+        var selectedItems = _items.SelectedItems.OfType<FilesystemItem>().ToArray();
         if (item is not null)
             AddMenuItem(menu, item.Directory ? "Open folder" : _save ? "Use file name" : "Open", async () =>
             {
@@ -251,8 +273,10 @@ public sealed class RemoteFilesystemBrowser : Window
         AddMenuItem(menu, "New folder", () => CreateItemAsync("newFolder", createParent, context with { Path = createParent }));
         if (item is not null)
         {
-            AddMenuItem(menu, "Cut", () => SetClipboardAsync(context with { Path = item.Path }, true));
-            AddMenuItem(menu, "Copy", () => SetClipboardAsync(context with { Path = item.Path }, false));
+            AddMenuItem(menu, "Cut", () => SetClipboardAsync(selectedItems.Length > 1 && selectedItems.Contains(item)
+                ? selectedItems : [item], true), _listingCurrent);
+            AddMenuItem(menu, "Copy", () => SetClipboardAsync(selectedItems.Length > 1 && selectedItems.Contains(item)
+                ? selectedItems : [item], false), _listingCurrent);
             AddMenuItem(menu, "Rename", () => RenameItemAsync(item, context with { Path = item.Path }));
             AddMenuItem(menu, "Delete", () => DeleteItemAsync(item, context with { Path = item.Path }));
         }
@@ -261,6 +285,9 @@ public sealed class RemoteFilesystemBrowser : Window
         AddMenuItem(menu, "Refresh", () => Navigate(_currentPath ?? path, 0, true));
         AddMenuItem(menu, "Properties", () => ShowPropertiesAsync(path, context));
         menu.PlacementTarget = placement;
+        foreach (var entry in menu.Items.OfType<MenuItem>())
+            if (!string.Equals(entry.Header?.ToString(), "Refresh", StringComparison.Ordinal))
+                entry.IsEnabled &= _listingCurrent;
         menu.IsOpen = true;
     }
 
@@ -286,6 +313,7 @@ public sealed class RemoteFilesystemBrowser : Window
         AddMenuItem(menu, "Properties", () => ShowPropertiesAsync(path, context));
         AddMenuItem(menu, "Refresh", () => Navigate(path, 0, true));
         menu.PlacementTarget = placement;
+        foreach (var entry in menu.Items.OfType<MenuItem>()) entry.IsEnabled &= _listingCurrent;
         menu.IsOpen = true;
     }
 
@@ -328,6 +356,13 @@ public sealed class RemoteFilesystemBrowser : Window
     {
         EnsureTarget();
         await _model.SetWorkspaceClipboardAsync(context, cut, _lifetime.Token);
+    }
+
+    private async Task SetClipboardAsync(IReadOnlyList<FilesystemItem> items, bool cut)
+    {
+        EnsureTarget();
+        var contexts = items.Select(item => CaptureOperation(item.Path)).ToArray();
+        await _model.SetWorkspaceClipboardAsync(contexts, cut, _lifetime.Token);
     }
 
     private async Task PasteAsync(string parentPath, WorkspaceOperation context)
@@ -437,6 +472,7 @@ public sealed class RemoteFilesystemBrowser : Window
     private void Select()
     {
         if (_busy || string.IsNullOrWhiteSpace(_currentPath)) return;
+        if (!_listingCurrent) { _status.Text = "Refresh this folder successfully before selecting a result."; return; }
         if (!_model.IsRemoteFilesystemTargetCurrent(_target, _endpoint, _user))
         { _status.Text = "The original remote connection changed. Reopen the browser before continuing."; return; }
         if (!string.Equals(_path.Text, _currentPath, StringComparison.Ordinal)) { _status.Text = "Press Enter to navigate to the entered path first."; return; }

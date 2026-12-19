@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 
 namespace PS7ScriptDesk.Shell;
 
@@ -18,21 +19,10 @@ public sealed class ExplorerPaneWindow : DockableToolWindow
         SetResourceReference(ForegroundProperty, "Theme.Text.Primary");
         System.Windows.Automation.AutomationProperties.SetName(this, "Floating Explorer");
         Content = _host;
-        var header = new Border();
-        header.SetResourceReference(StyleProperty, "IdeToolWindowHeaderStyle");
-        var bar = new DockPanel();
-        header.Child = bar;
-        var title = new TextBlock { Text = "Explorer", VerticalAlignment = VerticalAlignment.Center };
-        title.SetResourceReference(StyleProperty, "IdeToolWindowHeaderTextStyle");
-        var dock = new Button { Content = "Dock Back" };
-        dock.SetResourceReference(StyleProperty, "IdeDialogSecondaryButtonStyle");
-        System.Windows.Automation.AutomationProperties.SetName(dock, "Dock Explorer back");
-        dock.Click += (_, _) => RequestDockBackFromControl();
-        DockPanel.SetDock(dock, Dock.Right);
-        bar.Children.Add(dock); bar.Children.Add(title);
-        DockPanel.SetDock(header, Dock.Top); _host.Children.Add(header);
         _pane = pane; _host.Children.Add(pane);
     }
+
+    public void RequestDockBack() => RequestDockBackFromControl();
 
     public Border ReleasePane()
     {

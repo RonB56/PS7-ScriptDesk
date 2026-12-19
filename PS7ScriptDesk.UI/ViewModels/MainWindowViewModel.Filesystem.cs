@@ -1,4 +1,5 @@
 using System.Text;
+using System.Collections.ObjectModel;
 using PS7ScriptDesk.Application.Interfaces;
 using PS7ScriptDesk.Domain.Models;
 using PS7ScriptDesk.Application.Services;
@@ -11,6 +12,7 @@ public partial class MainWindowViewModel
     private readonly SemaphoreSlim _remoteFilesystemGate = new(1, 1);
     private RemoteDocumentEndpoint? _remoteWorkspaceEndpoint;
     private string? _remoteWorkspaceUser;
+    private PsesExecutionTargetInfo? _remoteWorkspaceOwnerTarget;
     private string? _localWorkspaceBeforeRemote;
     private PsesExecutionTargetInfo? _verifiedFilesystemTarget;
     private RemoteDocumentEndpoint? _verifiedFilesystemEndpoint;
@@ -18,6 +20,31 @@ public partial class MainWindowViewModel
     private FilesystemResult? _verifiedFilesystemCapabilities;
     private long _remoteWorkspaceRefreshGeneration;
     private long _workspaceOwnershipGeneration;
+    private string? _workspaceListingStatus;
+    public bool IsWorkspaceListingCurrent { get; private set; } = true;
+    public string WorkspaceListingStatusText => _workspaceListingStatus ?? WorkspaceLoadingText;
+
+    private void SetWorkspaceListingState(bool current, string? status = null, bool clearRows = false)
+    {
+        IsWorkspaceListingCurrent = current;
+        _workspaceListingStatus = status;
+        if (clearRows)
+        {
+            _workspaceAllItems = [];
+            WorkspaceItems = [];
+            SelectedWorkspaceItem = null;
+            UpdateWorkspaceCounts();
+        }
+        OnPropertyChanged(nameof(IsWorkspaceListingCurrent));
+        OnPropertyChanged(nameof(WorkspaceListingStatusText));
+        OnPropertyChanged(nameof(IsWorkspaceCommandsEnabled));
+        OnPropertyChanged(nameof(IsWorkspaceMutationEnabled));
+    }
+
+    private static bool IsConfirmedMissingWorkspace(Exception exception) =>
+        exception is FileNotFoundException or DirectoryNotFoundException ||
+        exception is IOException && exception.Data["FilesystemErrorKind"] is string kind &&
+        kind is "FileNotFoundException" or "DirectoryNotFoundException" or "MissingItem";
     public bool HasRemoteWorkspace => _remoteWorkspaceEndpoint is not null;
     public string? RemoteWorkspaceHost => _remoteWorkspaceEndpoint?.Host;
     public string? WorkspaceFilesystemRoot => _currentWorkspaceFolderPath;
@@ -38,10 +65,6 @@ public partial class MainWindowViewModel
     public sealed record WorkspaceOperation(long Generation, string Root, RemoteDocumentEndpoint? Endpoint,
         string? User, PsesExecutionTargetInfo? Target, string Path, string? Destination = null,
         bool IsRemoteBrowserOperation = false, string[]? ProtectedRoots = null);
-    public sealed record WorkspaceClipboard(WorkspaceOperation Context, bool Cut, string? Hash, string? Modified);
-    private WorkspaceClipboard? _workspaceClipboard;
-    public bool CanPasteWorkspaceItem => _workspaceClipboard is { } source &&
-        IsWorkspaceOperationCurrent(source.Context);
     public bool IsRemoteWorkspaceReady => !HasRemoteWorkspace ||
         (_verifiedFilesystemTarget == _psesExecutionTarget && _psesExecutionTarget.IsVerified && _psesExecutionTarget.IsRemote &&
          _remoteWorkspaceEndpoint!.Matches(_verifiedFilesystemEndpoint));
@@ -108,6 +131,21 @@ public partial class MainWindowViewModel
         return context;
     }
 
+    public bool CanMutateExplorerContext(string path) => IsWorkspaceMutationEnabled && IsRemoteWorkspaceReady &&
+        _currentWorkspaceFolderPath is { } root && (_remoteWorkspaceEndpoint is { } endpoint
+            ? WithinRoot(root, path, endpoint.FileSystem)
+            : IsExplorerPathWithinRoot(root, path));
+
+    public bool IsProtectedExplorerOperationRoot(string path)
+    {
+        try
+        {
+            var context = CaptureWorkspaceOperation(path);
+            return IsProtectedOperationRoot(context, path);
+        }
+        catch (Exception exception) when (exception is IOException or InvalidOperationException) { return true; }
+    }
+
     public WorkspaceOperation CaptureRemoteBrowserOperation(PsesExecutionTargetInfo target, RemoteDocumentEndpoint endpoint,
         string user, IReadOnlyList<string> protectedRoots, string path, string? destination = null)
     {
@@ -130,6 +168,17 @@ public partial class MainWindowViewModel
         (context.Endpoint is null || (context.Target is { IsVerified: true, IsRemote: true } target &&
             target == _psesExecutionTarget && target == _psesExecutionTargetSource?.CurrentExecutionTarget &&
             target == _verifiedFilesystemTarget && context.Endpoint.Matches(_verifiedFilesystemEndpoint)));
+
+    private bool IsWorkspaceClipboardOwnerCurrent(WorkspaceClipboard clipboard)
+    {
+        if (clipboard.OwnerGeneration != _filesystemClipboardOwnerGeneration) return false;
+        if (!clipboard.IsRemoteBrowserOwner &&
+            (clipboard.Endpoint != _remoteWorkspaceEndpoint || clipboard.User != _remoteWorkspaceUser)) return false;
+        if (clipboard.Endpoint is null) return !HasRemoteWorkspace;
+        return clipboard.Target is { IsVerified: true, IsRemote: true } target && target == _psesExecutionTarget &&
+            target == _psesExecutionTargetSource?.CurrentExecutionTarget && target == _verifiedFilesystemTarget &&
+            clipboard.Endpoint.Matches(_verifiedFilesystemEndpoint) && clipboard.User == _verifiedFilesystemUser;
+    }
 
     private void EnsureWorkspaceOperation(WorkspaceOperation context)
     {
@@ -250,44 +299,17 @@ public partial class MainWindowViewModel
             throw;
         }
     }
-    public async Task SetWorkspaceClipboardAsync(string path, bool cut, CancellationToken token) =>
-        await SetWorkspaceClipboardAsync(CaptureWorkspaceOperation(path), cut, token);
-
-    public async Task SetWorkspaceClipboardAsync(WorkspaceOperation context, bool cut, CancellationToken token)
-    {
-        if (cut && IsProtectedOperationRoot(context, context.Path)) throw new IOException("The filesystem root is protected.");
-        var stat = await WorkspaceFilesystemAsync(context, new("stat", context.Path), token);
-        EnsureWorkspaceOperation(context);
-        var item = stat.Item ?? throw new IOException("Item no longer exists.");
-        _workspaceClipboard = new(context, cut, stat.Hash, item.Modified);
-    }
-
-    public async Task PasteWorkspaceItemAsync(string parent, CancellationToken token) =>
-        await PasteWorkspaceItemAsync(CaptureWorkspaceOperation(parent), token);
-
-    public async Task PasteWorkspaceItemAsync(WorkspaceOperation destinationContext, CancellationToken token)
-    {
-        var source = _workspaceClipboard ?? throw new IOException("The workspace clipboard is empty.");
-        EnsureWorkspaceOperation(destinationContext);
-        EnsureWorkspaceOperation(source.Context);
-        var stat = await WorkspaceFilesystemAsync(source.Context, new("stat", source.Context.Path), token);
-        EnsureWorkspaceOperation(source.Context);
-        if (stat.Item is null || stat.Hash != source.Hash || stat.Item.Modified != source.Modified)
-            throw new IOException("The clipboard source changed.");
-        var destination = WorkspaceChildPath(destinationContext, destinationContext.Path, stat.Item.Name);
-        await MutateWorkspaceItemAsync(source.Cut ? "move" : "copy",
-            source.Context with { Destination = destination }, token);
-        if (source.Cut && ReferenceEquals(_workspaceClipboard, source)) _workspaceClipboard = null;
-    }
-
     public Task MutateWorkspaceItemAsync(string operation, string path, string? destination, CancellationToken token) =>
         MutateWorkspaceItemAsync(operation, CaptureWorkspaceOperation(path, destination), token);
 
-    public async Task MutateWorkspaceItemAsync(string operation, WorkspaceOperation context, CancellationToken token)
+    public async Task MutateWorkspaceItemAsync(string operation, WorkspaceOperation context, CancellationToken token,
+        string? expectedSourceHash = null, string? expectedSourceModified = null, string? expectedSourceIdentityToken = null,
+        string? expectedSourceNativeIdentity = null, bool verifySourceSnapshot = false)
     {
         EnsureWorkspaceOperation(context);
         var path = context.Path;
         var destination = context.Destination;
+        var isRemote = context.Endpoint is not null;
         var unix = context.Endpoint?.FileSystem == RemoteFileSystemKind.Unix;
         var comparer = unix ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         var separator = unix ? '/' : '\\';
@@ -295,56 +317,185 @@ public partial class MainWindowViewModel
             candidate.StartsWith(root.TrimEnd(separator) + separator, comparer);
         bool Owned(EditorTabViewModel tab) => context.Endpoint is { } endpoint
             ? tab.RemoteDocument?.Endpoint.Matches(endpoint) == true : !tab.IsRemoteOwned;
+        var nativeAffected = new RemoteMutationAffectedState();
         void ValidateMutation()
         {
             EnsureWorkspaceOperation(context);
-            if (operation is "move" or "delete" && IsProtectedOperationRoot(context, path))
+            if (operation is "move" or "delete" && !isRemote && IsProtectedOperationRoot(context, path))
                 throw new IOException("The filesystem or workspace root is protected.");
-            if (operation == "delete" && OpenTabs.Any(t => t.IsDirty && Owned(t) &&
+            if (!isRemote && operation == "delete" && OpenTabs.Any(t => t.IsDirty && Owned(t) &&
                 t.FilePath is { } f && Within(f, path)))
                 throw new IOException("Save or close affected modified documents before deleting.");
-            if (operation == "move" && destination is not null && OpenTabs.Any(t => Owned(t) &&
+            if (!isRemote && operation == "move" && destination is not null && OpenTabs.Any(t => Owned(t) &&
                 t.FilePath is { } f && Within(f, destination) && !Within(f, path)))
                 throw new IOException("The destination conflicts with an open document.");
+            if (isRemote && operation == "delete" && nativeAffected.Tabs.Keys.Any(tab => tab.IsDirty))
+                throw new IOException("Save or close affected modified documents before deleting.");
+            foreach (var (tab, state) in nativeAffected.Tabs)
+            {
+                if (!OpenTabs.Contains(tab) || tab.RemoteDocument != state.Identity || tab.DocumentRevision != state.Revision)
+                    throw new IOException("An affected document changed while the filesystem operation was being prepared.");
+                if (operation == "delete" && tab.IsDirty)
+                    throw new IOException("Save or close affected modified documents before deleting.");
+            }
         }
         ValidateMutation();
-        var stat = operation is "move" or "copy" or "delete"
-            ? await WorkspaceFilesystemAsync(context, new("stat", path), token) : null;
-        if (stat is not null && stat.Item is null) throw new IOException("Source no longer exists.");
-        await WorkspaceFilesystemAsync(context, new(operation, path, destination, ExpectedHash: stat?.Hash),
-            token, ValidateMutation);
-        if (!IsWorkspaceOperationCurrent(context))
-            throw new InvalidOperationException("The workspace changed. Verify the operation outcome before retrying.");
-        if (operation == "move" && destination is not null)
+        if (isRemote && operation is "move" or "delete")
         {
-            foreach (var tab in OpenTabs.Where(t => Owned(t) && t.FilePath is { } f && Within(f, path)).ToArray())
+            if (context.IsRemoteBrowserOperation)
             {
-                var updated = destination + tab.FilePath![path.Length..];
-                if (tab.RemoteDocument is { } remote) tab.CommitRemoteIdentity(remote with { Path = updated }, RemoteName(updated, remote.Endpoint.FileSystem));
-                else tab.SetFilePath(updated);
-            }
-            if (context.Endpoint is null)
-            {
-                for (var i = 0; i < _recentFilePaths.Count; i++)
-                    if (Within(_recentFilePaths[i], path)) _recentFilePaths[i] = destination + _recentFilePaths[i][path.Length..];
+                foreach (var protectedRoot in context.ProtectedRoots ?? [])
+                {
+                    var protectedRelation = await GetRemotePathRelationAsync(context, path, protectedRoot, token);
+                    if (protectedRelation.IsWithinRoot && protectedRelation.RelativePath!.Length == 0)
+                        throw new IOException("The filesystem or workspace root is protected.");
+                }
             }
             else
             {
-                for (var i = 0; i < _remoteRecent.Count; i++)
-                    if (_remoteRecent[i] is { Path: { } f } recent && recent.Endpoint.Matches(context.Endpoint) && Within(f, path))
-                        _remoteRecent[i] = recent with { Path = destination + f[path.Length..] };
+                var workspaceRelation = await GetRemotePathRelationAsync(context, context.Root, path, token);
+                if (workspaceRelation.IsWithinRoot)
+                    throw new IOException("The filesystem or workspace root is protected.");
             }
         }
-        if (operation == "delete")
+        var stat = operation is "move" or "copy" or "delete"
+            ? await WorkspaceFilesystemAsync(context, new("stat", path), token) : null;
+        if (stat is not null && stat.Item is null) throw new IOException("Source no longer exists.");
+        if (stat is not null && verifySourceSnapshot &&
+            (stat.Hash != expectedSourceHash || stat.Item!.Modified != expectedSourceModified ||
+             stat.Item!.IdentityToken != expectedSourceIdentityToken || stat.Item!.NativeIdentity != expectedSourceNativeIdentity))
+            throw new IOException("The source changed after validation. Refresh the selection and try again.");
+        if (isRemote && operation is "move" or "delete")
         {
-            foreach (var tab in OpenTabs.Where(t => Owned(t) && t.FilePath is { } f && Within(f, path)).ToArray())
-                if (!tab.IsDirty) CloseTabCore(tab);
-            if (context.Endpoint is { } endpoint) _remoteRecent.RemoveAll(d => d.Endpoint.Matches(endpoint) && d.Path is { } f && Within(f, path));
-            else _recentFilePaths.RemoveAll(f => Within(f, path));
+            nativeAffected = await CaptureRemoteMutationAffectedStateAsync(context, path, token);
+            ValidateMutation();
         }
+        await WorkspaceFilesystemAsync(context, new(operation, path, destination, ExpectedHash: stat?.Hash,
+                ExpectedIdentity: stat?.Item?.IdentityToken, ExpectedNativeIdentity: verifySourceSnapshot ? expectedSourceNativeIdentity : null),
+            token, ValidateMutation);
+        if (!IsWorkspaceOperationCurrent(context))
+            throw new InvalidOperationException("The workspace changed. Verify the operation outcome before retrying.");
+        ApplySuccessfulWorkspaceMutation(operation, context, path, destination, isRemote, Within, nativeAffected);
         if (!context.IsRemoteBrowserOperation ||
             (_remoteWorkspaceEndpoint is { } workspaceEndpoint && context.Endpoint is { } operationEndpoint && workspaceEndpoint.Matches(operationEndpoint)))
             await ReloadWorkspaceItemsAsync(false);
+    }
+
+    private async Task<RemoteMutationAffectedState> CaptureRemoteMutationAffectedStateAsync(
+        WorkspaceOperation context, string path, CancellationToken token)
+    {
+        var affected = new RemoteMutationAffectedState();
+        foreach (var tab in OpenTabs.Where(t => t.RemoteDocument?.Endpoint.Matches(context.Endpoint!) == true &&
+                     t.RemoteDocument.Path is not null && t.FilePath is not null).ToArray())
+        {
+            var identity = tab.RemoteDocument!;
+            var relation = await GetRemotePathRelationAsync(context, identity.Path!, path, token);
+            if (relation.IsWithinRoot)
+                affected.Tabs.Add(tab, (relation.RelativePath!, identity, tab.DocumentRevision));
+        }
+        foreach (var recent in _remoteRecent.Where(d => d.Endpoint.Matches(context.Endpoint!) && d.Path is not null).ToArray())
+        {
+            try
+            {
+                var relation = await GetRemotePathRelationAsync(context, recent.Path!, path, token);
+                if (relation.IsWithinRoot) affected.Recents[recent] = relation.RelativePath!;
+            }
+            catch (IOException)
+            {
+                // A stale recent entry cannot authorize editor-state rewriting.
+                // It will be pruned after a successful destructive operation.
+                affected.Recents[recent] = "<unverified>";
+            }
+        }
+        return affected;
+    }
+
+    private void ApplySuccessfulWorkspaceMutation(
+        string operation,
+        WorkspaceOperation context,
+        string path,
+        string? destination,
+        bool isRemote,
+        Func<string, string, bool> within,
+        RemoteMutationAffectedState affected)
+    {
+        if (operation == "move" && destination is not null)
+            ApplyWorkspaceMoveState(context, path, destination, isRemote, within, affected);
+        if (operation != "delete") return;
+
+        var deletedTabs = isRemote
+            ? affected.Tabs.Keys.ToArray()
+            : OpenTabs.Where(t => (context.Endpoint is { } endpoint
+                    ? t.RemoteDocument?.Endpoint.Matches(endpoint) == true : !t.IsRemoteOwned) &&
+                t.FilePath is { } file && within(file, path)).ToArray();
+        foreach (var tab in deletedTabs)
+            if (!tab.IsDirty) CloseTabCore(tab);
+        if (context.Endpoint is { } remoteEndpoint)
+            _remoteRecent.RemoveAll(item => item.Endpoint.Matches(remoteEndpoint) && affected.Recents.ContainsKey(item));
+        else
+            _recentFilePaths.RemoveAll(file => within(file, path));
+    }
+
+    private void ApplyWorkspaceMoveState(
+        WorkspaceOperation context,
+        string path,
+        string destination,
+        bool isRemote,
+        Func<string, string, bool> within,
+        RemoteMutationAffectedState affected)
+    {
+        var movedTabs = isRemote
+            ? affected.Tabs.Keys.ToArray()
+            : OpenTabs.Where(t => (context.Endpoint is { } endpoint
+                    ? t.RemoteDocument?.Endpoint.Matches(endpoint) == true : !t.IsRemoteOwned) &&
+                t.FilePath is { } file && within(file, path)).ToArray();
+        foreach (var tab in movedTabs)
+        {
+            var updated = isRemote
+                ? CombineRemotePath(destination, affected.Tabs[tab].RelativePath, context.Endpoint!.FileSystem)
+                : destination + tab.FilePath![path.Length..];
+            if (tab.RemoteDocument is { } remote)
+                tab.CommitRemoteIdentity(remote with { Path = updated }, RemoteName(updated, remote.Endpoint.FileSystem));
+            else
+                tab.SetFilePath(updated);
+        }
+        if (context.Endpoint is null)
+        {
+            for (var i = 0; i < _recentFilePaths.Count; i++)
+                if (within(_recentFilePaths[i], path)) _recentFilePaths[i] = destination + _recentFilePaths[i][path.Length..];
+            return;
+        }
+        for (var i = _remoteRecent.Count - 1; i >= 0; i--)
+        {
+            var recent = _remoteRecent[i];
+            if (!recent.Endpoint.Matches(context.Endpoint) || !affected.Recents.TryGetValue(recent, out var relative)) continue;
+            if (relative == "<unverified>") _remoteRecent.RemoveAt(i);
+            else _remoteRecent[i] = recent with { Path = CombineRemotePath(destination, relative, context.Endpoint.FileSystem) };
+        }
+    }
+
+    private sealed class RemoteMutationAffectedState
+    {
+        public Dictionary<EditorTabViewModel, (string RelativePath, RemoteDocumentIdentity Identity, long Revision)> Tabs { get; } = [];
+        public Dictionary<RemoteDocumentIdentity, string> Recents { get; } = [];
+    }
+
+    private async Task<(bool IsWithinRoot, string? RelativePath)> GetRemotePathRelationAsync(
+        WorkspaceOperation context, string candidate, string root, CancellationToken token)
+    {
+        var result = await WorkspaceFilesystemAsync(context, new("pathRelation", candidate, root), token);
+        if (result.IsWithinRoot is not bool isWithin)
+            throw new IOException("Native document ancestry could not be verified. Refresh or close the affected document before continuing.");
+        if (isWithin && result.RelativePath is null)
+            throw new IOException("Native document ancestry returned no relative path. Refresh or close the affected document before continuing.");
+        return (isWithin, result.RelativePath);
+    }
+
+    private static string CombineRemotePath(string destination, string relativePath, RemoteFileSystemKind fileSystem)
+    {
+        if (relativePath.Length == 0) return destination;
+        var separator = fileSystem == RemoteFileSystemKind.Unix ? '/' : '\\';
+        return destination.TrimEnd(separator) + separator + relativePath;
     }
 
     private bool IsProtectedOperationRoot(WorkspaceOperation context, string path)
@@ -370,24 +521,41 @@ public partial class MainWindowViewModel
         if (target != _psesExecutionTarget || target != _psesExecutionTargetSource?.CurrentExecutionTarget)
             throw new InvalidOperationException("The original remote target is unavailable.");
         var listing = await RemoteFilesystemAsync(endpoint, user, new("list", path), token, target);
+        if (listing.Path is null) throw new IOException("The remote folder could not be verified.");
         await PostToUiAsync(() =>
         {
             if (generation != _workspaceOwnershipGeneration || target != _psesExecutionTarget ||
                 _verifiedFilesystemTarget != _psesExecutionTarget || !endpoint.Matches(_verifiedFilesystemEndpoint))
                 throw new InvalidOperationException("The remote target changed.");
             if (_remoteWorkspaceEndpoint is null) _localWorkspaceBeforeRemote = _currentWorkspaceFolderPath;
+            var sameOwner = _remoteWorkspaceEndpoint?.Matches(endpoint) == true && _remoteWorkspaceUser == user &&
+                _remoteWorkspaceOwnerTarget == target;
             _workspaceOwnershipGeneration++;
+            if (!sameOwner)
+            {
+                _filesystemClipboardOwnerGeneration++;
+                _workspaceClipboard = null;
+                OnPropertyChanged(nameof(CanPasteWorkspaceItem));
+                OnPropertyChanged(nameof(CanExplorerPaste));
+            }
             _remoteWorkspaceEndpoint = endpoint;
             _remoteWorkspaceUser = user;
+            _remoteWorkspaceOwnerTarget = target;
             _currentWorkspaceFolderPath = listing.Path;
+            ResetExplorerNavigation();
             _workspaceAllItems = (listing.Items ?? []).Select(ToWorkspaceItem).ToArray();
             WorkspaceItems = new(_workspaceAllItems.Select(i => new WorkspaceTreeItemViewModel(i)));
             UpdateWorkspaceCounts();
+            SetWorkspaceListingState(true);
             WorkspaceText = $"Workspace: {endpoint.Host} — {listing.Path}";
             IsExplorerVisible = true;
             OnPropertyChanged(nameof(HasRemoteWorkspace));
+            OnPropertyChanged(nameof(ExplorerWindowTitle));
+            OnPropertyChanged(nameof(ExplorerEndpointIdentityText));
             OnPropertyChanged(nameof(CurrentWorkspaceText));
         });
+        await NavigateExplorerDirectoryAsync(listing.Path, token, persistLocation: false);
+        await InitializeExplorerNavigationRootsAsync(token);
     }
 
     private static WorkspaceItem ToWorkspaceItem(FilesystemItem item) =>
@@ -417,7 +585,7 @@ public partial class MainWindowViewModel
         if (_remoteWorkspaceEndpoint is not { } endpoint || _remoteWorkspaceUser is not { } user || _currentWorkspaceFolderPath is not { } path) return;
         var generation = Interlocked.Increment(ref _remoteWorkspaceRefreshGeneration);
         var filter = _workspaceFilterText.Trim();
-        await PostToUiAsync(() => IsWorkspaceLoading = true);
+        await PostToUiAsync(() => { IsWorkspaceLoading = true; SetWorkspaceListingState(false, "Refreshing remote workspace…"); });
         try
         {
             var items = new List<WorkspaceItem>();
@@ -445,7 +613,22 @@ public partial class MainWindowViewModel
                 UpdateWorkspaceCounts();
                 SelectedWorkspaceItem = null;
                 WorkspaceText = $"Workspace: {endpoint.Host} — {path}";
+                SetWorkspaceListingState(true);
             });
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            var missing = IsConfirmedMissingWorkspace(ex);
+            await PostToUiAsync(() =>
+            {
+                SetWorkspaceListingState(false,
+                    missing ? "The current folder no longer exists. Navigate to a verified parent or reopen a folder."
+                        : "The listing could not be refreshed. Existing rows are stale and file actions are disabled.",
+                    clearRows: missing);
+                StatusText = missing ? "Remote workspace folder is missing." : "Remote workspace is unavailable; displayed rows are stale.";
+            });
+            throw;
         }
         finally { await PostToUiAsync(() => { if (generation == _remoteWorkspaceRefreshGeneration) IsWorkspaceLoading = false; }); }
     }
@@ -480,10 +663,19 @@ public partial class MainWindowViewModel
         if (_remoteWorkspaceEndpoint is null) return;
         if (_currentWorkspaceFolderPath is { } path) _pendingRemoteWorkspace = new(_remoteWorkspaceEndpoint, path);
         _workspaceOwnershipGeneration++;
+        _filesystemClipboardOwnerGeneration++;
+        _workspaceClipboard = null;
+        OnPropertyChanged(nameof(CanPasteWorkspaceItem));
+        OnPropertyChanged(nameof(CanExplorerPaste));
         _remoteWorkspaceEndpoint = null;
         _remoteWorkspaceUser = null;
+        _remoteWorkspaceOwnerTarget = null;
         _currentWorkspaceFolderPath = _localWorkspaceBeforeRemote;
+        ResetExplorerNavigation();
         OnPropertyChanged(nameof(HasRemoteWorkspace));
+        OnPropertyChanged(nameof(ExplorerWindowTitle));
+        OnPropertyChanged(nameof(ExplorerEndpointIdentityText));
+        _ = InitializeExplorerNavigationRootsAsync();
         _ = ReloadWorkspaceItemsAsync(false);
     }
 
@@ -499,11 +691,12 @@ public partial class MainWindowViewModel
         var endpoint = new RemoteDocumentEndpoint(target.ConnectionMethod.Value, target.ConnectionHost,
             target.ConnectionPort.Value, target.ConfigurationName, target.UseSsl == true,
             $"{target.SshUserName ?? ""}|{capabilities.User}", capabilities.Windows ? RemoteFileSystemKind.Windows : RemoteFileSystemKind.Unix,
-            target.WinRmAuthentication, target.SshKeyFilePath);
+            target.WinRmAuthentication, target.SshKeyFilePath, target.SshSubsystem);
         _verifiedFilesystemTarget = target;
         _verifiedFilesystemEndpoint = endpoint;
         _verifiedFilesystemUser = capabilities.User;
         _verifiedFilesystemCapabilities = capabilities;
+        OnPropertyChanged(nameof(ExplorerEndpointIdentityText));
         foreach (var tab in OpenTabs.Where(t => t.RemoteDocument?.Endpoint.Matches(endpoint) == true))
             tab.IsRemoteEndpointAvailable = true;
         return (target, endpoint, capabilities);
@@ -558,7 +751,8 @@ public partial class MainWindowViewModel
         if (target != _psesExecutionTarget || _psesExecutionTargetSource?.CurrentExecutionTarget != target)
             throw new InvalidOperationException("The remote target changed before opening the document.");
         if (workspaceOperation is not null) EnsureWorkspaceOperation(workspaceOperation);
-        identity = identity with { Path = result.Item?.Path ?? path };
+        identity = identity with { Path = result.Item?.Path ?? path, NativeIdentity = result.Item?.NativeIdentity,
+            PathCaseSensitive = result.Item?.PathCaseSensitive };
         var canonical = OpenTabs.FirstOrDefault(t => identity.Matches(t.RemoteDocument));
         if (canonical is not null) { SelectedTab = canonical; return; }
         var tab = new EditorTabViewModel(result.Item?.Name ?? RemoteName(identity.Path!, endpoint.FileSystem), content,
@@ -605,10 +799,16 @@ public partial class MainWindowViewModel
             throw new IOException("The destination is already open in another tab.");
         var stat = await RemoteFilesystemAsync(identity.Endpoint, context.Capabilities.User, new("stat", path), token, context.Target);
         path = stat.Item?.Path ?? path;
-        destinationIdentity = new(identity.Endpoint, path);
+        var currentDestination = new RemoteDocumentIdentity(identity.Endpoint, path, stat.Item?.NativeIdentity,
+            stat.Item?.PathCaseSensitive);
+        var samePath = identity.HasSameLogicalPath(currentDestination);
+        if (samePath && identity.NativeIdentity is not null && stat.Item?.NativeIdentity is not null &&
+            !string.Equals(identity.NativeIdentity, stat.Item.NativeIdentity, StringComparison.Ordinal))
+            throw new IOException("The remote file identity changed externally. Refresh the document before saving.");
+        destinationIdentity = currentDestination;
         if (OpenTabs.Any(t => t != tab && destinationIdentity.Matches(t.RemoteDocument)))
             throw new IOException("The destination is already open in another tab.");
-        var same = identity.Matches(destinationIdentity);
+        var same = samePath || identity.Matches(destinationIdentity);
         if (same && tab.RemoteContentHash != stat.Hash)
             throw new IOException("The remote file changed externally. Save As to a different path.");
         if (!same && stat.Item is not null && !_userPromptService.ShowConfirmation("Replace remote file",
@@ -616,7 +816,8 @@ public partial class MainWindowViewModel
         if (!OpenTabs.Contains(tab) || tab.RemoteDocument != identity)
             throw new IOException("The document identity changed before saving.");
         var saved = await RemoteFilesystemAsync(identity.Endpoint, context.Capabilities.User,
-            new("save", path, Data: Convert.ToBase64String(bytes), ExpectedHash: stat.Hash), token, context.Target,
+            new("save", path, Data: Convert.ToBase64String(bytes), ExpectedHash: stat.Hash,
+                ExpectedNativeIdentity: stat.Item?.NativeIdentity), token, context.Target,
             () =>
             {
                 if (!OpenTabs.Contains(tab) || tab.RemoteDocument != identity)
@@ -625,7 +826,12 @@ public partial class MainWindowViewModel
         if (saved.Hash is null) throw new IOException("The remote write could not be confirmed.");
         if (!OpenTabs.Contains(tab) || tab.RemoteDocument != identity)
             throw new IOException("The write completed but the document identity changed.");
-        if (changeIdentity) tab.CommitRemoteIdentity(new(identity.Endpoint, path), RemoteName(path, identity.Endpoint.FileSystem));
+        var refreshedIdentity = changeIdentity || samePath
+            ? new RemoteDocumentIdentity(identity.Endpoint,
+                changeIdentity ? path : identity.Path, saved.Item?.NativeIdentity, saved.Item?.PathCaseSensitive)
+            : identity;
+        tab.CommitRemoteIdentity(refreshedIdentity,
+            changeIdentity ? RemoteName(path, identity.Endpoint.FileSystem) : RemoteName(identity.Path!, identity.Endpoint.FileSystem));
         tab.RemoteContentHash = saved.Hash;
         AddRemoteRecent(tab.RemoteDocument!);
         if (tab.DocumentRevision == revision) { tab.MarkSaved(); ClearRecoveryStateForTab(tab, "RemoteSaveConfirmed"); }
@@ -668,13 +874,46 @@ public partial class MainWindowViewModel
             foreach (var document in _pendingRemoteOpen.Where(d => d.Endpoint.Matches(context.Endpoint)).ToArray())
             {
                 if (document.Path is null) continue;
-                await OpenRemoteFileAsync(document.Endpoint, context.Capabilities.User, document.Path, CancellationToken.None);
-                _pendingRemoteOpen.Remove(document);
+                try
+                {
+                    var state = await RemoteFilesystemAsync(document.Endpoint, context.Capabilities.User,
+                        new("stat", document.Path), CancellationToken.None, context.Target);
+                    if (state.Item is null || state.Item.Length is > 1_048_576)
+                    {
+                        StatusText = state.Item is null
+                            ? "A previously open remote document is no longer available; reconnect completed."
+                            : "A previously open remote document exceeds the automatic restore limit; reconnect completed.";
+                        continue;
+                    }
+                    await OpenRemoteFileAsync(document.Endpoint, context.Capabilities.User, document.Path, CancellationToken.None);
+                    _pendingRemoteOpen.Remove(document);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    StatusText = "A previously open remote document could not be restored; reconnect completed.";
+                }
             }
             if (_pendingRemoteWorkspace is { } workspace && workspace.Endpoint.Matches(context.Endpoint) && workspace.Path is not null)
             {
                 await SetRemoteWorkspaceAsync(workspace.Endpoint, context.Capabilities.User, workspace.Path, CancellationToken.None, context.Target);
                 _pendingRemoteWorkspace = null;
+            }
+            var explorerLocation = FindRemoteExplorerLocation(context.Endpoint, context.Capabilities.User);
+            if (explorerLocation?.Path is { } savedExplorerPath && HasRemoteWorkspace &&
+                _remoteWorkspaceEndpoint?.Matches(context.Endpoint) == true &&
+                !string.Equals(savedExplorerPath, ExplorerCurrentPath, RemotePathComparison()))
+            {
+                try { await NavigateExplorerBrowserDirectoryAsync(savedExplorerPath, CancellationToken.None, persistLocation: false); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    StatusText = "The saved remote Explorer location is unavailable; the verified workspace location was restored.";
+                    if (_currentWorkspaceFolderPath is { } fallback &&
+                        (!string.Equals(fallback, ExplorerCurrentPath, RemotePathComparison()) || !IsExplorerListingCurrent))
+                    {
+                        try { await NavigateExplorerBrowserDirectoryAsync(fallback, CancellationToken.None, persistLocation: false); }
+                        catch (Exception fallbackError) when (fallbackError is IOException or UnauthorizedAccessException) { }
+                    }
+                }
             }
         }
         catch (Exception ex) { StatusText = "Remote restoration deferred: " + ex.Message; }

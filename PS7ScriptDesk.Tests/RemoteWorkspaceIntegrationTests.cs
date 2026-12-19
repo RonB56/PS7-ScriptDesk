@@ -167,4 +167,144 @@ public sealed class RemoteWorkspaceIntegrationTests
         Assert.True(tab.IsDirty);
         Assert.Equal(context.Endpoint, tab.RemoteDocument?.Endpoint);
     });
+
+    [Fact]
+    public Task OrdinarySaveRejectsSamePathNativeReplacementButSaveAsRemainsAvailable() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        const string path = "/home/test/identity.ps1";
+        const string saveAsPath = "/home/test/identity-copy.ps1";
+        var bytes = Encoding.UTF8.GetBytes("same original content");
+        var files = new Dictionary<string, (byte[] Bytes, string Identity)>(StringComparer.Ordinal)
+        {
+            [path] = (bytes, "object-1")
+        };
+        string Hash(byte[] value) => Convert.ToHexString(SHA256.HashData(value));
+        FilesystemItem Item(string key, (byte[] Bytes, string Identity) value) =>
+            new(Path.GetFileName(key), key, false, value.Bytes.Length, null, null, "Normal",
+                NativeIdentity: value.Identity, PathCaseSensitive: true);
+        var target = new PsesExecutionTargetInfo(Guid.NewGuid(), 1, true, "host", "host", "user", 22,
+            ConnectionMethod: RemoteConnectionMethod.Ssh, ConnectionHost: "host", ConnectionPort: 22);
+        var console = new RecordingLiveConsoleService();
+        console.PrimeSession(1);
+        console.SetExecutionTarget(target);
+        var saves = 0;
+        console.FilesystemHandler = (_, request, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (request.Operation == "capabilities")
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], null, null, null, null, null, null));
+            files.TryGetValue(request.Path!, out var value);
+            if (request.Operation == "read")
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], request.Path, null, null,
+                    Item(request.Path!, value), Convert.ToBase64String(value.Bytes), Hash(value.Bytes)));
+            if (request.Operation == "stat")
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], request.Path, null, null,
+                    files.ContainsKey(request.Path!) ? Item(request.Path!, value) : null, null,
+                    files.ContainsKey(request.Path!) ? Hash(value.Bytes) : null));
+            if (request.Operation == "save")
+            {
+                saves++;
+                if (files.ContainsKey(request.Path!))
+                {
+                    Assert.Equal(Hash(value.Bytes), request.ExpectedHash);
+                    Assert.Equal(value.Identity, request.ExpectedNativeIdentity);
+                }
+                else
+                {
+                    Assert.Null(request.ExpectedNativeIdentity);
+                }
+                var replacement = Convert.FromBase64String(request.Data!);
+                value = (replacement, $"object-{saves + 1}");
+                files[request.Path!] = value;
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], request.Path, null, null,
+                    Item(request.Path!, value), null, Hash(value.Bytes)));
+            }
+            throw new InvalidOperationException($"Unexpected filesystem operation: {request.Operation}");
+        };
+
+        using var model = new MainWindowViewModel(new FakeWorkspaceService(), new FakeRuntimeService(),
+            new FileDocumentService(), new WorkspaceFolderService(), new FakeUserPromptService(), console, new FakeExeExportService());
+        var endpoint = (await model.GetRemoteFilesystemAsync(CancellationToken.None)).Endpoint;
+        await model.OpenRemoteFileAsync(endpoint, "uid", path, CancellationToken.None);
+        var tab = Assert.IsType<EditorTabViewModel>(model.SelectedTab);
+        tab.Content = "unsaved editor changes";
+
+        // The bytes are deliberately unchanged: only the native file object was replaced.
+        files[path] = (bytes.ToArray(), "object-external-replacement");
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            model.SaveRemoteDocumentAsync(tab, path, true, CancellationToken.None));
+        Assert.Contains("identity changed externally", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(tab.IsDirty);
+        Assert.Equal("unsaved editor changes", tab.Content);
+        Assert.Equal("object-external-replacement", files[path].Identity);
+        Assert.Equal(0, saves);
+
+        Assert.True(await model.SaveRemoteDocumentAsync(tab, saveAsPath, true, CancellationToken.None));
+        Assert.Equal(saveAsPath, tab.RemoteDocument?.Path);
+        Assert.Equal(Encoding.UTF8.GetBytes(tab.Content), files[saveAsPath].Bytes);
+        Assert.Equal(1, saves);
+    });
+
+    [Fact]
+    public Task ConsecutiveOrdinarySavesRefreshNativeIdentityAndContentHash() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        const string path = "/home/test/repeated-save.ps1";
+        var files = new Dictionary<string, (byte[] Bytes, string Identity)>(StringComparer.Ordinal)
+        {
+            [path] = (Encoding.UTF8.GetBytes("original"), "object-1")
+        };
+        string Hash(byte[] value) => Convert.ToHexString(SHA256.HashData(value));
+        FilesystemItem Item(string key, (byte[] Bytes, string Identity) value) =>
+            new(Path.GetFileName(key), key, false, value.Bytes.Length, null, null, "Normal",
+                NativeIdentity: value.Identity, PathCaseSensitive: true);
+        var target = new PsesExecutionTargetInfo(Guid.NewGuid(), 1, true, "host", "host", "user", 22,
+            ConnectionMethod: RemoteConnectionMethod.Ssh, ConnectionHost: "host", ConnectionPort: 22);
+        var console = new RecordingLiveConsoleService();
+        console.PrimeSession(1);
+        console.SetExecutionTarget(target);
+        var saves = 0;
+        console.FilesystemHandler = (_, request, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (request.Operation == "capabilities")
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], null, null, null, null, null, null));
+            var value = files[request.Path!];
+            if (request.Operation == "read")
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], request.Path, null, null,
+                    Item(request.Path!, value), Convert.ToBase64String(value.Bytes), Hash(value.Bytes)));
+            if (request.Operation == "stat")
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], request.Path, null, null,
+                    Item(request.Path!, value), null, Hash(value.Bytes)));
+            if (request.Operation == "save")
+            {
+                Assert.Equal(Hash(value.Bytes), request.ExpectedHash);
+                Assert.Equal(value.Identity, request.ExpectedNativeIdentity);
+                var replacement = Convert.FromBase64String(request.Data!);
+                value = (replacement, $"object-{++saves + 1}");
+                files[request.Path!] = value;
+                return Task.FromResult(new FilesystemResult("uid", false, "/home/test", ["/"], request.Path, null, null,
+                    Item(request.Path!, value), null, Hash(value.Bytes)));
+            }
+            throw new InvalidOperationException($"Unexpected filesystem operation: {request.Operation}");
+        };
+
+        using var model = new MainWindowViewModel(new FakeWorkspaceService(), new FakeRuntimeService(),
+            new FileDocumentService(), new WorkspaceFolderService(), new FakeUserPromptService(), console, new FakeExeExportService());
+        var endpoint = (await model.GetRemoteFilesystemAsync(CancellationToken.None)).Endpoint;
+        await model.OpenRemoteFileAsync(endpoint, "uid", path, CancellationToken.None);
+        var tab = Assert.IsType<EditorTabViewModel>(model.SelectedTab);
+        tab.Content = "first edit";
+        Assert.True(await model.SaveRemoteDocumentAsync(tab, path, true, CancellationToken.None));
+        Assert.Equal("object-2", tab.RemoteDocument?.NativeIdentity);
+        Assert.Equal(Hash(files[path].Bytes), tab.RemoteContentHash);
+        Assert.False(tab.IsDirty);
+
+        tab.Content = "second edit";
+        Assert.True(await model.SaveRemoteDocumentAsync(tab, path, true, CancellationToken.None));
+        Assert.Equal("object-3", tab.RemoteDocument?.NativeIdentity);
+        Assert.Equal(Hash(files[path].Bytes), tab.RemoteContentHash);
+        Assert.Equal(path, tab.RemoteDocument?.Path);
+        Assert.Equal(2, saves);
+        Assert.False(tab.IsDirty);
+    });
 }

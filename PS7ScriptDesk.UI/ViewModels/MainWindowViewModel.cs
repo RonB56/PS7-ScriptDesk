@@ -1601,6 +1601,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             DetectedRuntimes.Count > 0;
 
         public bool IsWorkspaceCommandsEnabled => !IsWorkspaceLoading;
+        public bool IsWorkspaceMutationEnabled => !IsWorkspaceLoading && IsWorkspaceListingCurrent;
 
         public string WorkspaceFilterText
         {
@@ -2089,15 +2090,24 @@ namespace PS7ScriptDesk.UI.ViewModels
             {
                 _remoteWorkspaceEndpoint = null;
                 _remoteWorkspaceUser = null;
+                _remoteWorkspaceOwnerTarget = null;
+                _filesystemClipboardOwnerGeneration++;
+                _workspaceClipboard = null;
+                OnPropertyChanged(nameof(CanPasteWorkspaceItem));
+                OnPropertyChanged(nameof(CanExplorerPaste));
                 OnPropertyChanged(nameof(HasRemoteWorkspace));
+                OnPropertyChanged(nameof(ExplorerWindowTitle));
+                OnPropertyChanged(nameof(ExplorerEndpointIdentityText));
             }
             _workspaceOwnershipGeneration++;
             _currentWorkspaceFolderPath = folderPath;
+            ResetExplorerNavigation();
             _workspaceFilterText = string.Empty;
             OnPropertyChanged(nameof(WorkspaceFilterText));
             IsExplorerVisible = true;
             await ReloadWorkspaceItemsAsync(logOperation: true);
             await RefreshGitRepositoryAsync(logOperation: true);
+            await NavigateExplorerDirectoryAsync(folderPath, CancellationToken.None, persistLocation: false);
         }
 
         public void OpenSelectedWorkspaceItem()
@@ -3026,6 +3036,8 @@ namespace PS7ScriptDesk.UI.ViewModels
                     Directory.Exists(HasRemoteWorkspace ? _localWorkspaceBeforeRemote : _currentWorkspaceFolderPath)
                     ? (HasRemoteWorkspace ? _localWorkspaceBeforeRemote : _currentWorkspaceFolderPath)
                     : null,
+                LastLocalExplorerPath = _lastLocalExplorerPath,
+                RemoteExplorerLocations = _remoteExplorerLocations.ToList(),
                 SelectedRuntimeExecutablePath = SelectedRuntimeItem?.RuntimeInfo.LaunchExecutablePath ?? _preferredRuntimeItem?.RuntimeInfo.LaunchExecutablePath,
                 SelectedTabFilePath = SelectedTab?.IsRemoteOwned == true ? null : SelectedTab?.FilePath,
                 RecentFilePaths = new List<string>(_recentFilePaths),
@@ -3080,6 +3092,10 @@ namespace PS7ScriptDesk.UI.ViewModels
             _pendingRemoteOpen.Clear();
             _pendingRemoteOpen.AddRange(settings.RemoteOpenDocuments ?? new());
             _pendingRemoteWorkspace = settings.RemoteWorkspace;
+            _lastLocalExplorerPath = NormalizeStoredPath(settings.LastLocalExplorerPath);
+            _remoteExplorerLocations.Clear();
+            _remoteExplorerLocations.AddRange((settings.RemoteExplorerLocations ?? new()).Where(location =>
+                location.Path is not null && location.Endpoint is not null));
 
             _recentFilePaths.Clear();
             for (var index = settings.RecentFilePaths.Count - 1; index >= 0; index--)
@@ -5604,7 +5620,15 @@ namespace PS7ScriptDesk.UI.ViewModels
                 if (HasRemoteWorkspace && target.IsVerified && (!target.IsRemote ||
                     target.RunspaceInstanceId != _psesExecutionTarget.RunspaceInstanceId || target.Generation != _psesExecutionTarget.Generation))
                     RestoreLocalWorkspaceAfterRemote();
-                if (!target.IsVerified && HasRemoteWorkspace) _workspaceOwnershipGeneration++;
+                if (!target.IsVerified && HasRemoteWorkspace)
+                {
+                    _workspaceOwnershipGeneration++;
+                    _filesystemClipboardOwnerGeneration++;
+                    _workspaceClipboard = null;
+                    _remoteWorkspaceOwnerTarget = null;
+                    OnPropertyChanged(nameof(CanPasteWorkspaceItem));
+                    OnPropertyChanged(nameof(CanExplorerPaste));
+                }
                 _psesExecutionTarget = target;
                 OnPropertyChanged(nameof(IsRemoteWorkspaceReady));
                 ObserveRemoteTarget(target);
@@ -8052,6 +8076,7 @@ namespace PS7ScriptDesk.UI.ViewModels
                 _workspaceWarnings = Array.Empty<string>();
                 _workspaceFileCount = 0;
                 _workspaceFolderCount = 0;
+                SetWorkspaceListingState(true, "No workspace is open.", clearRows: true);
                 RaiseWorkspaceCountsChanged();
                 WorkspaceText = "Workspace: none";
                 OnPropertyChanged(nameof(CurrentWorkspaceText));
@@ -8074,6 +8099,7 @@ namespace PS7ScriptDesk.UI.ViewModels
             var recursive = !string.IsNullOrWhiteSpace(filterText);
 
             IsWorkspaceLoading = true;
+            SetWorkspaceListingState(false, "Refreshing workspace…");
 
             PostToUi(() =>
             {
@@ -8121,6 +8147,11 @@ namespace PS7ScriptDesk.UI.ViewModels
                 PostToUi(() =>
                 {
                     StatusText = "Workspace load failed";
+                    SetWorkspaceListingState(false,
+                        IsConfirmedMissingWorkspace(ex)
+                            ? "The current folder no longer exists. Reopen a verified folder."
+                            : "The listing could not be refreshed. Existing rows are stale and file actions are disabled.",
+                        clearRows: IsConfirmedMissingWorkspace(ex));
                     AppendOutputLine($"Workspace load failed: {ex.Message}");
                 });
             }
@@ -8292,6 +8323,7 @@ namespace PS7ScriptDesk.UI.ViewModels
 
                 SelectedWorkspaceItem = null;
                 UpdateWorkspaceCounts();
+                SetWorkspaceListingState(true);
 
                 WorkspaceText = $"Workspace: {workspacePath}";
 

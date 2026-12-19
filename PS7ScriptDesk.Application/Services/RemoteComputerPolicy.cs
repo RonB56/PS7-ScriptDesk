@@ -66,9 +66,15 @@ public static class RemoteComputerPolicy
             ? null : computer.KeyFilePath.Trim();
         if (key is not null && (key.Any(c => char.IsControl(c) || (c >= (char)0x2018 && c <= (char)0x201B)) || !Path.IsPathFullyQualified(key)))
             throw new ArgumentException("Choose an existing absolute private key path.");
+        var subsystem = computer.Method != RemoteConnectionMethod.Ssh || string.IsNullOrWhiteSpace(computer.SshSubsystem)
+            ? null : computer.SshSubsystem.Trim();
+        if (subsystem is { } sshSubsystem && (sshSubsystem.Length > 128 ||
+            !Regex.IsMatch(sshSubsystem, @"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", RegexOptions.CultureInvariant)))
+            throw new ArgumentException("Enter a valid SSH PowerShell subsystem name.");
+        if (string.Equals(subsystem, "powershell", StringComparison.Ordinal)) subsystem = null;
         return computer with { Id = computer.Id == Guid.Empty ? Guid.NewGuid() : computer.Id,
             Address = address, NormalizedAddress = normalized, Username = name, Nickname = nickname,
-            KeyFilePath = key, ConfigurationName = configuration };
+            KeyFilePath = key, SshSubsystem = subsystem, ConfigurationName = configuration };
     }
 
     public static string ConnectCommand(RemoteComputer computer)
@@ -92,13 +98,15 @@ public static class RemoteComputerPolicy
         }
         return "Enter-PSSession -HostName " + Literal(c.NormalizedAddress) + " -UserName " + Literal(c.Username)
             + " -Port " + c.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            + (c.KeyFilePath is null ? "" : " -KeyFilePath " + Literal(c.KeyFilePath));
+            + (c.KeyFilePath is null ? "" : " -KeyFilePath " + Literal(c.KeyFilePath))
+            + (c.SshSubsystem is null ? "" : " -Subsystem " + Literal(c.SshSubsystem));
     }
 
     public static bool SameEndpoint(RemoteComputer a, RemoteComputer b) =>
         a.NormalizedAddress == b.NormalizedAddress && a.Method == b.Method && a.Port == b.Port &&
         (a.Method == RemoteConnectionMethod.Ssh
-            ? a.Username == b.Username && a.KeyFilePath == b.KeyFilePath
+            ? a.Username == b.Username && a.KeyFilePath == b.KeyFilePath &&
+                string.Equals(a.SshSubsystem ?? "powershell", b.SshSubsystem ?? "powershell", StringComparison.Ordinal)
             : a.UseSsl == b.UseSsl && a.ConfigurationName == b.ConfigurationName &&
                 a.WinRmAuthentication == b.WinRmAuthentication && a.UseExplicitCredential == b.UseExplicitCredential);
 
@@ -134,6 +142,7 @@ public static class RemoteComputerPolicy
                     Username = item.Username != original.Username ? item.Username : current.Username,
                     Port = item.Port != original.Port ? item.Port : current.Port,
                     KeyFilePath = item.KeyFilePath != original.KeyFilePath ? item.KeyFilePath : current.KeyFilePath,
+                    SshSubsystem = item.SshSubsystem != original.SshSubsystem ? item.SshSubsystem : current.SshSubsystem,
                     Method = item.Method != original.Method ? item.Method : current.Method,
                     UseSsl = item.UseSsl != original.UseSsl ? item.UseSsl : current.UseSsl,
                     ConfigurationName = item.ConfigurationName != original.ConfigurationName ? item.ConfigurationName : current.ConfigurationName,
@@ -141,13 +150,13 @@ public static class RemoteComputerPolicy
                     WinRmAuthentication = item.WinRmAuthentication != original.WinRmAuthentication ? item.WinRmAuthentication : current.WinRmAuthentication
                 };
                 updated = updated with { LastConnectedUtc = MergeHistory(original, item, current, updated) };
-                if (result.Values.Any(c => c.Id != item.Id && c.NormalizedAddress == updated.NormalizedAddress))
+                if (result.Values.Any(c => c.Id != item.Id && SameEndpoint(c, updated)))
                     throw new InvalidOperationException("A connection with this address already exists.");
                 result[item.Id] = updated;
             }
             else
             {
-                if (result.Values.Any(c => c.Id != item.Id && c.NormalizedAddress == item.NormalizedAddress))
+                if (result.Values.Any(c => c.Id != item.Id && SameEndpoint(c, item)))
                     throw new InvalidOperationException("A connection with this address already exists.");
                 result[item.Id] = item;
             }

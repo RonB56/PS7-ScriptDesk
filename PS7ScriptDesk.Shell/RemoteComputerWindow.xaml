@@ -24,7 +24,7 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <TextBlock Text="Port" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
             <TextBox x:Name="Port" Grid.Column="1" Margin="0,4"/>
@@ -35,6 +35,8 @@
                 <Button DockPanel.Dock="Right" Content="Browse..." Click="Browse_Click" Margin="6,0,0,0" Style="{DynamicResource IdeSecondaryButtonStyle}"/>
                 <TextBox x:Name="KeyPath"/>
             </DockPanel>
+            <TextBlock x:Name="SubsystemLabel" Grid.Row="3" Text="SSH subsystem" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
+            <TextBox x:Name="SshSubsystem" Grid.Row="3" Grid.Column="1" Margin="0,4" ToolTip="Defaults to powershell"/>
             <TextBlock x:Name="TransportLabel" Grid.Row="1" Text="Transport" Style="{DynamicResource IdeDialogFieldLabelStyle}"/>
             <ComboBox x:Name="Transport" Grid.Row="1" Grid.Column="1" Margin="0,4" SelectionChanged="Transport_Changed">
                 <ComboBoxItem Content="HTTP"/><ComboBoxItem Content="HTTPS"/>

@@ -4637,7 +4637,8 @@ public sealed partial class PsesOwnedInteractiveSessionService : INativeConsoleC
             }, ConnectionHost: target.ConnectionHost, ConnectionPort: target.ConnectionPort,
             UseSsl: target.UseSsl, ConfigurationName: target.ConfigurationName,
             RemotePowerShellVersion: target.RemotePowerShellVersion,
-            WinRmAuthentication: target.WinRmAuthentication, HasExplicitCredential: target.HasExplicitCredential), generation, client);
+             WinRmAuthentication: target.WinRmAuthentication, HasExplicitCredential: target.HasExplicitCredential,
+             SshSubsystem: target.SshSubsystem), generation, client);
 
     private void ObservePromptReady(int generation, string text)
     {

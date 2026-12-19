@@ -2914,23 +2914,18 @@ namespace PS7ScriptDesk.Shell
             }
         }
 
-        private void WorkspaceTree_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        private async void WorkspaceTree_MouseDoubleClick(object sender, MouseButtonEventArgs e)
         {
-            if (ViewModel is null)
+            if (ViewModel is not { IsExplorerListingCurrent: true } model ||
+                FindAncestor<ListViewItem>(e.OriginalSource as DependencyObject)?.DataContext is not FilesystemItem item) return;
+            try
             {
-                return;
+                if (item.Directory) await model.NavigateExplorerDirectoryAsync(item.Path, CancellationToken.None);
+                else await model.OpenExplorerBrowserFileAsync(item.Path, CancellationToken.None);
             }
-
-            if (FindAncestor<TreeViewItem>(e.OriginalSource as DependencyObject) is not TreeViewItem treeViewItem)
-            {
-                return;
-            }
-
-            if (treeViewItem.DataContext is WorkspaceTreeItemViewModel item && !item.IsPlaceholder)
-            {
-                ViewModel.SelectedWorkspaceItem = item;
-                ViewModel.OpenSelectedWorkspaceItem();
-            }
+            catch (OperationCanceledException) { }
+            catch (Exception exception)
+            { new Dialogs.IdeMessageDialog(this, "Explorer", exception.Message, intent: Dialogs.IdeMessageIntent.Warning).ShowDialog(); }
         }
 
         private void EditorTextEditor_Loaded(object sender, RoutedEventArgs e)
@@ -10693,15 +10688,8 @@ namespace PS7ScriptDesk.Shell
                 _lastKnownBottomToolWindowHeight = _loadedSettings.DockedBottomToolWindowHeight!.Value;
             }
 
-            if (IsUsableLength(_loadedSettings.WorkspaceSectionHeight, MinimumExplorerSectionHeight))
-            {
-                WorkspaceTreeRowDefinition.Height = new GridLength(_loadedSettings.WorkspaceSectionHeight!.Value, GridUnitType.Pixel);
-            }
-
-            if (IsUsableLength(_loadedSettings.OpenTabsSectionHeight, MinimumExplorerSectionHeight))
-            {
-                OpenTabsRowDefinition.Height = new GridLength(_loadedSettings.OpenTabsSectionHeight!.Value, GridUnitType.Pixel);
-            }
+            WorkspaceTreeRowDefinition.Height = new GridLength(1, GridUnitType.Star);
+            OpenTabsRowDefinition.Height = GridLength.Auto;
 
             if (IsFiniteCoordinate(_loadedSettings.DebugPaneWindowLeft) &&
                 IsFiniteCoordinate(_loadedSettings.DebugPaneWindowTop) &&
@@ -12290,15 +12278,6 @@ namespace PS7ScriptDesk.Shell
 
             WorkspaceLayoutSettingsAdapter.ApplyToSettings(_layoutCoordinator.State, settings);
 
-            if (WorkspaceTreeRowDefinition.ActualHeight >= MinimumExplorerSectionHeight)
-            {
-                settings.WorkspaceSectionHeight = WorkspaceTreeRowDefinition.ActualHeight;
-            }
-
-            if (OpenTabsRowDefinition.ActualHeight >= MinimumExplorerSectionHeight)
-            {
-                settings.OpenTabsSectionHeight = OpenTabsRowDefinition.ActualHeight;
-            }
 
             if (_lastDebugPaneWindowBounds is Rect debugPaneBounds)
             {

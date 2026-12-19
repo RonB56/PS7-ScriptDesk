@@ -87,7 +87,8 @@ public sealed class MainWindowStructuralPolishTests
         Assert.Contains("Content=\"Reset Console\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Content=\"Pop Out\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Content=\"Open Folder\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Content=\"Show in Explorer\"", mainXaml, StringComparison.Ordinal);
+        var explorerCode = ReadRepositoryFile("PS7ScriptDesk.Shell", "MainWindow.WorkspaceFilesystem.cs");
+        Assert.Contains("\"Show in Windows Explorer\"", explorerCode, StringComparison.Ordinal);
         Assert.True(CountOccurrences(mainXaml, "Style=\"{StaticResource IdeSecondaryButtonStyle}\"") >= 6);
     }
 
@@ -108,9 +109,9 @@ public sealed class MainWindowStructuralPolishTests
         Assert.Equal(7, CountOccurrences(mainXaml, "GridSplitter"));
         Assert.Contains("<Setter Property=\"ResizeDirection\" Value=\"Columns\" />", appXaml, StringComparison.Ordinal);
         Assert.Contains("<Setter Property=\"ResizeDirection\" Value=\"Rows\" />", appXaml, StringComparison.Ordinal);
-        Assert.Equal(4, CountOccurrences(mainXaml, "Style=\"{StaticResource IdeColumnSplitterStyle}\""));
+        Assert.Equal(5, CountOccurrences(mainXaml, "Style=\"{StaticResource IdeColumnSplitterStyle}\""));
         Assert.Contains("x:Name=\"SideBySideDebugSplitter\"", mainXaml, StringComparison.Ordinal);
-        Assert.Equal(3, CountOccurrences(mainXaml, "Style=\"{StaticResource IdeRowSplitterStyle}\""));
+        Assert.Equal(2, CountOccurrences(mainXaml, "Style=\"{StaticResource IdeRowSplitterStyle}\""));
         Assert.Contains("ExplorerColumnDefinition.Width = new GridLength(Math.Max(_lastKnownExplorerWidth, MinimumExplorerWidth), GridUnitType.Pixel)", mainCode, StringComparison.Ordinal);
         Assert.Contains("if (IsUsableLength(_loadedSettings.ExplorerWidth, MinimumExplorerWidth))", mainCode, StringComparison.Ordinal);
     }
@@ -174,9 +175,9 @@ public sealed class MainWindowStructuralPolishTests
         var mainCode = ReadRepositoryFile("PS7ScriptDesk.Shell", "MainWindow.xaml.cs");
 
         Assert.Contains("Command=\"{Binding RefreshRuntimesCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding RefreshWorkspaceCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding OpenWorkspaceFolderCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding ShowWorkspaceFolderInExplorerCommand}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"ExplorerRefresh_Click\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"BrowseWorkspace_Click\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("\"Show in Windows Explorer\"", ReadRepositoryFile("PS7ScriptDesk.Shell", "MainWindow.WorkspaceFilesystem.cs"), StringComparison.Ordinal);
         Assert.Contains("Command=\"{Binding RestartConsoleCommand}\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Click=\"ConsoleBottomPaneTab_Click\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Click=\"BottomProblemsToolTab_Click\"", mainXaml, StringComparison.Ordinal);
@@ -410,21 +411,20 @@ public sealed class MainWindowStructuralPolishTests
         Assert.Contains("<Setter Property=\"RowHeight\" Value=\"24\" />", appXaml, StringComparison.Ordinal);
         Assert.Contains("<Setter Property=\"ColumnHeaderHeight\" Value=\"{StaticResource Theme.ControlHeight.Compact}\" />", appXaml, StringComparison.Ordinal);
 
-        Assert.Contains("Text=\"Explorer\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Header=\"PowerShell Runtime\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"Workspace Filter\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Header=\"{Binding WorkspaceGroupHeaderText}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Header=\"Open Tabs\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Text=\"{Binding ExplorerComputerIdentityText}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Header=\"Local PowerShell Runtime\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Text=\"Filter this folder\"", mainXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Header=\"{Binding WorkspaceGroupHeaderText}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Header=\"{Binding OpenTabCountText}\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Style=\"{StaticResource IdeToolWindowPrimaryTextStyle}\"", mainXaml, StringComparison.Ordinal);
-        Assert.True(CountOccurrences(mainXaml, "Style=\"{StaticResource IdeToolWindowMetaTextStyle}\"") >= 7);
+        Assert.True(CountOccurrences(mainXaml, "Style=\"{StaticResource IdeToolWindowMetaTextStyle}\"") >= 1);
         Assert.Equal(2, CountOccurrences(mainXaml, "ItemContainerStyle=\"{StaticResource IdeToolWindowListBoxItemStyle}\""));
         Assert.Contains("help:ContextHelp.Key=\"Runtime.List\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("help:ContextHelp.Key=\"Explorer.OpenTabs\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Command=\"{Binding RefreshRuntimesCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding RefreshWorkspaceCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding OpenWorkspaceFolderCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding ShowWorkspaceFolderInExplorerCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("SelectedItemChanged=\"WorkspaceTree_SelectedItemChanged\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"ExplorerRefresh_Click\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"BrowseWorkspace_Click\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("SelectedItemChanged=\"ExplorerFolderTree_SelectedItemChanged\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("MouseDoubleClick=\"WorkspaceTree_MouseDoubleClick\"", mainXaml, StringComparison.Ordinal);
 
         Assert.Contains("Visibility=\"{Binding IsExplorerVisible, Converter={StaticResource BooleanToVisibilityConverter}}\"", mainXaml, StringComparison.Ordinal);
@@ -457,8 +457,11 @@ public sealed class MainWindowStructuralPolishTests
     {
         var mainXaml = ReadRepositoryFile("PS7ScriptDesk.Shell", "MainWindow.xaml");
         var mainCode = ReadRepositoryFile("PS7ScriptDesk.Shell", "MainWindow.xaml.cs");
+        var explorerVm = ReadRepositoryFile("PS7ScriptDesk.UI", "ViewModels", "MainWindowViewModel.Explorer.cs");
 
-        Assert.Contains("Header=\"PowerShell Runtime\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("<Expander Grid.Row=\"5\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Header=\"Local PowerShell Runtime\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("IsExpanded=\"False\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Text=\"{Binding SelectedRuntimeCompactText}\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("ToolTip=\"{Binding SelectedRuntimeCompactText}\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("Text=\"{Binding RunningRuntimeCompactText}\"", mainXaml, StringComparison.Ordinal);
@@ -482,21 +485,31 @@ public sealed class MainWindowStructuralPolishTests
         Assert.Contains("ItemsSource=\"{Binding DetectedRuntimes}\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("SelectedItem=\"{Binding SelectedRuntimeItem}\"", mainXaml, StringComparison.Ordinal);
 
-        Assert.Contains("<WrapPanel Grid.Row=\"0\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"{Binding OpenTabCountText}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"{Binding WorkspaceFileCountText}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"{Binding WorkspaceFolderCountText}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"{Binding CurrentWorkspaceText}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("ToolTip=\"{Binding CurrentWorkspaceText}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"{Binding SelectedWorkspacePathText}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("ToolTip=\"{Binding SelectedWorkspacePathText}\"", mainXaml, StringComparison.Ordinal);
-
+        Assert.Contains("<Expander Grid.Row=\"6\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Header=\"{Binding OpenTabCountText}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("MaxHeight=\"170\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ExplorerComputerIdentityText", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ExplorerEndpointIdentityText", mainXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Text=\"{Binding WorkspaceFileCountText}\"", mainXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Text=\"{Binding WorkspaceFolderCountText}\"", mainXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Text=\"{Binding SelectedWorkspacePathText}\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"WorkspaceFilterBox\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding RefreshWorkspaceCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding OpenWorkspaceFolderCommand}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("Command=\"{Binding ShowWorkspaceFolderInExplorerCommand}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"ExplorerPathBox\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ItemsSource=\"{Binding ExplorerBreadcrumbs}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"ExplorerBreadcrumb_Click\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Text=\"{Binding ExplorerSelectionStatusText}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("WorkspaceDirectoryItems.Count", explorerVm, StringComparison.Ordinal);
+        Assert.Contains("Selected", explorerVm, StringComparison.Ordinal);
+        Assert.Contains("ExplorerFoldersOnlyConverter", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ExplorerIconConverter", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ExplorerDateConverter", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ExplorerSizeConverter", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ExplorerTypeConverter", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ExplorerListViewItemStyle", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("WorkspaceTreeRowDefinition.Height = new GridLength(1, GridUnitType.Star)", mainCode, StringComparison.Ordinal);
+        Assert.Contains("OpenTabsRowDefinition.Height = GridLength.Auto", mainCode, StringComparison.Ordinal);
+        Assert.DoesNotContain("WorkspaceSectionHeight = WorkspaceTreeRowDefinition.ActualHeight", mainCode, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"WorkspaceTree\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("SelectedItemChanged=\"WorkspaceTree_SelectedItemChanged\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("MouseDoubleClick=\"WorkspaceTree_MouseDoubleClick\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("ItemsSource=\"{Binding OpenTabs}\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("SelectedItem=\"{Binding SelectedTab}\"", mainXaml, StringComparison.Ordinal);

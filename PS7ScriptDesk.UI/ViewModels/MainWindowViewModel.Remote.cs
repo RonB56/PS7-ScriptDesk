@@ -130,6 +130,11 @@ public partial class MainWindowViewModel
             tab.IsRemoteEndpointAvailable = IsVerifiedRemoteConnection && _verifiedFilesystemTarget == _psesExecutionTarget &&
                 tab.RemoteDocument!.Endpoint.Matches(_verifiedFilesystemEndpoint);
         OnPropertyChanged(nameof(IsRemoteWorkspaceReady));
+        OnPropertyChanged(nameof(IsExplorerListingCurrent));
+        OnPropertyChanged(nameof(ExplorerEndpointIdentityText));
+        OnPropertyChanged(nameof(CanPasteWorkspaceItem));
+        OnPropertyChanged(nameof(CanExplorerPaste));
+        NotifyExplorerCommandStates();
         OnPropertyChanged(nameof(CanConnectRemote));
         OnPropertyChanged(nameof(CanDisconnectRemote));
         OnPropertyChanged(nameof(IsVerifiedRemoteConnection));
@@ -139,7 +144,11 @@ public partial class MainWindowViewModel
         OnPropertyChanged(nameof(RemoteConnectionStateText));
     }
 
-    private void OnWorkspaceFilesystemAvailabilityChanged() => PostToUi(RefreshCommandStates);
+    private void OnWorkspaceFilesystemAvailabilityChanged() => PostToUi(() =>
+    {
+        RefreshCommandStates();
+        OnPropertyChanged(nameof(IsExplorerListingCurrent));
+    });
 
     private void ObserveRemoteTarget(PsesExecutionTargetInfo target)
     {

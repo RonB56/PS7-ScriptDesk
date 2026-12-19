@@ -81,6 +81,12 @@ namespace PS7ScriptDesk.Domain.Models
 
         public string? LastWorkspaceFolderPath { get; set; }
 
+        /// <summary>Last successfully browsed local Explorer directory, independent of workspace admission.</summary>
+        public string? LastLocalExplorerPath { get; set; }
+
+        /// <summary>Last successfully browsed Explorer directory for each authenticated remote endpoint/principal.</summary>
+        public List<RemoteDocumentIdentity> RemoteExplorerLocations { get; set; } = new();
+
         public string? SelectedRuntimeExecutablePath { get; set; }
 
         /// <summary>Whether the manual PSScriptAnalyzer command is enabled.</summary>

@@ -292,7 +292,8 @@ internal sealed class PsesEditorExecutionBridgeClient : IAsyncDisposable
         TryGetProperty(root, "RemotePowerShellVersion", out var version) ? version.GetString() : null,
         TryGetProperty(root, "WinRmAuthentication", out var auth) ? auth.GetString() : null,
         TryGetProperty(root, "HasExplicitCredential", out var credential) && credential.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? credential.GetBoolean() : null);
+            ? credential.GetBoolean() : null,
+        TryGetProperty(root, "SshSubsystem", out var subsystem) ? subsystem.GetString() : null);
 
     private void ValidateIdentity(JsonElement root, long sessionGeneration, BridgeExecutionTargetSnapshot? expectedTarget = null)
     {
@@ -465,7 +466,7 @@ internal sealed record BridgeExecutionResult(BridgeExecutionStatus Status, bool 
 internal sealed record BridgeExecutionTargetSnapshot(Guid RunspaceInstanceId, long Generation, bool IsRemote, string ComputerName, string? SshHost = null, string? SshUserName = null, int? SshPort = null, string? SshKeyFilePath = null,
     string? ConnectionMethod = null, string? ConnectionHost = null, int? ConnectionPort = null,
     bool? UseSsl = null, string? ConfigurationName = null, string? RemotePowerShellVersion = null,
-    string? WinRmAuthentication = null, bool? HasExplicitCredential = null);
+    string? WinRmAuthentication = null, bool? HasExplicitCredential = null, string? SshSubsystem = null);
 internal sealed record BridgeExecutionReadinessSnapshot(bool IsReady, long DebugServerGeneration,
     bool DebuggerContextActive, bool DebugExecutionActive, bool DebuggerStopped,
     bool DebugServerActive, bool ForegroundExecutionActive, bool IsRemoteRunspace,

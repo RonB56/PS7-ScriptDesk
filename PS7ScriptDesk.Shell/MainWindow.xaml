@@ -7,6 +7,7 @@
         xmlns:controls="clr-namespace:PS7ScriptDesk.Shell.Controls"
         xmlns:local="clr-namespace:PS7ScriptDesk.Shell"
         xmlns:debugger="clr-namespace:PS7ScriptDesk.Shell.Debug"
+        xmlns:explorer="clr-namespace:PS7ScriptDesk.Shell.Features.Explorer"
                 Title="{Binding Title}"
         Height="700"
         Width="1360"
@@ -38,6 +39,45 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
         <debugger:DebugOutputCategoryBrushConverter x:Key="DebugOutputCategoryBrushConverter" />
+        <explorer:ExplorerIconConverter x:Key="ExplorerIconConverter" />
+        <explorer:ExplorerDateConverter x:Key="ExplorerDateConverter" />
+        <explorer:ExplorerTypeConverter x:Key="ExplorerTypeConverter" />
+        <explorer:ExplorerSizeConverter x:Key="ExplorerSizeConverter" />
+        <explorer:ExplorerFoldersOnlyConverter x:Key="ExplorerFoldersOnlyConverter" />
+
+        <Style x:Key="ExplorerListViewItemStyle" TargetType="ListViewItem">
+            <Setter Property="Foreground" Value="{DynamicResource Theme.Text.Primary}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Padding" Value="4,1" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource Theme.Surface.Hover}" />
+                </Trigger>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource Theme.Selection.Background}" />
+                    <Setter Property="Foreground" Value="{DynamicResource Theme.Text.Primary}" />
+                </Trigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsSelected, RelativeSource={RelativeSource Self}}" Value="True" />
+                        <Condition Binding="{Binding IsKeyboardFocusWithin, RelativeSource={RelativeSource AncestorType={x:Type ListView}}}" Value="False" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource Theme.Surface.Tertiary}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource Theme.Accent.Primary}" />
+                </MultiDataTrigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource Theme.Border.Focus}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="ExplorerTreeViewStyle" TargetType="TreeView">
+            <Setter Property="Background" Value="{DynamicResource Theme.Surface.Secondary}" />
+            <Setter Property="Foreground" Value="{DynamicResource Theme.Text.Primary}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource Theme.Border.Subtle}" />
+            <Setter Property="BorderThickness" Value="0,0,1,0" />
+            <Setter Property="Padding" Value="3" />
+        </Style>
 
         <Style x:Key="ExplorerTreeItemTextStyle" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource Theme.Text.Primary}" />
@@ -110,6 +150,7 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
@@ -156,6 +197,14 @@
                                 <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource Theme.Accent.Primary}" />
                                 <Setter Property="Foreground" Value="{DynamicResource Theme.Text.Primary}" />
                             </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsSelected" Value="True" />
+                                    <Condition Property="IsKeyboardFocusWithin" Value="False" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource Theme.Surface.Tertiary}" />
+                                <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource Theme.Accent.Primary}" />
+                            </MultiTrigger>
                             <Trigger Property="IsKeyboardFocusWithin" Value="True">
                                 <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource Theme.Border.Focus}" />
                             </Trigger>
@@ -1174,24 +1223,33 @@
                     Style="{StaticResource IdePaneBorderStyle}"
                     BorderThickness="0,0,1,0"
                     Margin="0"
+                    SizeChanged="ExplorerPaneBorder_SizeChanged"
                     Visibility="{Binding IsExplorerVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
                 <Grid MinHeight="0">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="0" />
                         <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="0" />
                         <RowDefinition x:Name="WorkspaceTreeRowDefinition" Height="*" />
-                        <RowDefinition Height="6" />
-                        <RowDefinition x:Name="OpenTabsRowDefinition" Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition x:Name="OpenTabsRowDefinition" Height="Auto" />
                     </Grid.RowDefinitions>
 
                     <DockPanel Grid.Row="0"
                                LastChildFill="False"
                                Margin="0,0,0,6">
-                        <TextBlock DockPanel.Dock="Left"
-                                   Text="Explorer"
+                        <TextBlock x:Name="ExplorerComputerIdentityLabel" DockPanel.Dock="Left" MaxWidth="200"
+                                   Text="{Binding ExplorerComputerIdentityText}"
+                                   TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding ExplorerEndpointIdentityText}"
                                    Style="{StaticResource IdeSectionHeaderTextStyle}" />
+                        <Button x:Name="DockBackExplorerButton" DockPanel.Dock="Right"
+                                Content="Dock Back" Visibility="Collapsed" Padding="6,2"
+                                Style="{StaticResource IdeSecondaryButtonStyle}"
+                                ToolTip="Dock Explorer back into the main window"
+                                AutomationProperties.Name="Dock Explorer back"
+                                Click="DockBackExplorerButton_Click" />
                         <Button x:Name="PopOutExplorerButton" DockPanel.Dock="Right"
                                 Content="Pop Out" Style="{StaticResource IdeSecondaryButtonStyle}"
                                 ToolTip="Pop out Explorer" AutomationProperties.Name="Pop out Explorer"
@@ -1204,11 +1262,11 @@
                                 Click="CloseExplorerPanelButton_Click" />
                     </DockPanel>
 
-                    <GroupBox Grid.Row="1"
-                              Header="PowerShell Runtime"
+                    <Expander Grid.Row="5"
+                              Header="Local PowerShell Runtime"
+                              IsExpanded="False"
                               help:ContextHelp.Key="Runtime.Area"
-                              Margin="0,0,0,6"
-                              Padding="0">
+                              Margin="0,0,0,6">
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
@@ -1308,92 +1366,81 @@
                                 </ListBox.ItemTemplate>
                             </ListBox>
                         </Grid>
-                    </GroupBox>
+                    </Expander>
 
-                    <Grid Grid.Row="2"
-                          Margin="0,0,0,6"
-                          help:ContextHelp.Key="Explorer.WorkspaceSummary">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-
-                        <WrapPanel Grid.Row="0"
-                                   Margin="0,0,0,2">
-                            <TextBlock Text="{Binding OpenTabCountText}"
-                                       Style="{StaticResource IdeToolWindowMetaTextStyle}"
-                                       TextWrapping="NoWrap"
-                                       Margin="0,0,8,0" />
-                            <TextBlock Text="{Binding WorkspaceFileCountText}"
-                                       Style="{StaticResource IdeToolWindowMetaTextStyle}"
-                                       TextWrapping="NoWrap"
-                                       Margin="0,0,8,0" />
-                            <TextBlock Text="{Binding WorkspaceFolderCountText}"
-                                       Style="{StaticResource IdeToolWindowMetaTextStyle}"
-                                       TextWrapping="NoWrap" />
-                        </WrapPanel>
-
-                        <TextBlock Grid.Row="1"
-                                   Text="{Binding CurrentWorkspaceText}"
-                                   Style="{StaticResource IdeToolWindowMetaTextStyle}"
-                                   TextWrapping="NoWrap"
-                                   Margin="0,0,0,1"
-                                   ToolTip="{Binding CurrentWorkspaceText}" />
-                        <TextBlock Grid.Row="2"
-                                   Text="{Binding SelectedWorkspacePathText}"
-                                   Style="{StaticResource IdeToolWindowMetaTextStyle}"
-                                   TextWrapping="NoWrap"
-                                   ToolTip="{Binding SelectedWorkspacePathText}" />
-                    </Grid>
-
-                    <StackPanel Grid.Row="3" Margin="0,0,0,6" help:ContextHelp.Key="Explorer.WorkspaceFilter">
-                        <TextBlock Text="Workspace Filter"
-                                   Style="{StaticResource IdeToolWindowLabelTextStyle}"
-                                   Margin="0,0,0,2" />
-
+                    <StackPanel Grid.Row="2" Margin="0,0,0,4" help:ContextHelp.Key="Explorer.WorkspaceFilter">
+                        <DockPanel Margin="0,0,0,5">
+                            <Button Content="←" ToolTip="Back" AutomationProperties.Name="Explorer Back"
+                                    IsEnabled="{Binding CanNavigateExplorerBack}" Click="ExplorerBack_Click"
+                                    Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,3,0" />
+                            <Button Content="→" ToolTip="Forward" AutomationProperties.Name="Explorer Forward"
+                                    IsEnabled="{Binding CanNavigateExplorerForward}" Click="ExplorerForward_Click"
+                                    Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,3,0" />
+                            <Button Content="↑" ToolTip="Up" AutomationProperties.Name="Explorer Up"
+                                    IsEnabled="{Binding CanNavigateExplorerUp}" Click="ExplorerUp_Click"
+                                    Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,3,0" />
+                            <Button Content="↻" ToolTip="Refresh" AutomationProperties.Name="Explorer Refresh"
+                                    Click="ExplorerRefresh_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,0" />
+                            <TextBox x:Name="ExplorerPathBox" Text="{Binding ExplorerCurrentPath, Mode=OneWay}"
+                                     VerticalContentAlignment="Center" Padding="6,1" MinHeight="24"
+                                     KeyDown="ExplorerPathBox_KeyDown" ToolTip="Current folder; press Enter to navigate within the selected workspace." />
+                        </DockPanel>
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
-                            <Grid Grid.Row="0">
-                                <TextBox x:Name="WorkspaceFilterBox"
-                                         help:ContextHelp.Key="Explorer.WorkspaceFilter"
-                                         Text="{Binding WorkspaceFilterText, UpdateSourceTrigger=PropertyChanged}"
-                                         VerticalContentAlignment="Center"
-                                         Padding="6,1,6,1"
-                                         MinHeight="24"
-                                         ToolTip="Type to filter the already-loaded workspace. Filtering now uses the cached workspace instead of rescanning the drive each time." />
-                                <TextBlock Text="Type to filter loaded workspace"
-                                           Margin="8,0,0,0"
-                                           VerticalAlignment="Center"
-                                           Foreground="{DynamicResource Theme.Text.Secondary}"
-                                           FontSize="{StaticResource Theme.FontSize.Caption}"
-                                           IsHitTestVisible="False">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock">
-                                            <Setter Property="Visibility" Value="Collapsed" />
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding Text, ElementName=WorkspaceFilterBox}" Value="">
-                                                    <Setter Property="Visibility" Value="Visible" />
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
+                            <Grid Grid.Row="0" Margin="0,0,0,3">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="0" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <ScrollViewer Grid.Column="0" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                    <ItemsControl ItemsSource="{Binding ExplorerBreadcrumbs}" Margin="0,1">
+                                        <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <Button Content="{Binding Label}" Tag="{Binding Path}" Click="ExplorerBreadcrumb_Click"
+                                                            Style="{StaticResource IdeSecondaryButtonStyle}" Padding="3,0" MinHeight="20"
+                                                            ToolTip="Navigate to this folder" />
+                                                    <TextBlock Text="›" Foreground="{DynamicResource Theme.Text.Secondary}"
+                                                               VerticalAlignment="Center" Margin="1,0" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                                <Grid x:Name="ExplorerFolderFilterContainer" Grid.Column="1" Margin="5,0,0,0">
+                                    <TextBox x:Name="WorkspaceFilterBox"
+                                             help:ContextHelp.Key="Explorer.WorkspaceFilter"
+                                             Text="{Binding WorkspaceFilterText, UpdateSourceTrigger=PropertyChanged}"
+                                             VerticalContentAlignment="Center" Padding="6,1" MinHeight="24" Width="150"
+                                             TextChanged="WorkspaceFilterBox_TextChanged"
+                                             ToolTip="Filter items in the current folder." />
+                                    <TextBlock Text="Filter this folder" Margin="8,0,0,0" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource Theme.Text.Secondary}"
+                                               FontSize="{StaticResource Theme.FontSize.Caption}" IsHitTestVisible="False">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Text, ElementName=WorkspaceFilterBox}" Value="">
+                                                        <Setter Property="Visibility" Value="Visible" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
                             </Grid>
 
-                            <WrapPanel Grid.Row="1" Margin="0,4,0,0">
-                                <Button help:ContextHelp.Key="Explorer.WorkspaceRefresh"
-                                        Content="{Binding RefreshWorkspaceButtonText}"
-                                        Command="{Binding RefreshWorkspaceCommand}"
-                                        IsEnabled="{Binding IsWorkspaceCommandsEnabled}"
-                                        Style="{StaticResource IdeSecondaryButtonStyle}"
-                                        Margin="0,0,4,4"
-                                        MinWidth="62" />
-
+                            <WrapPanel Grid.Row="1" Margin="0,2,0,0">
+                                <Button Click="ExplorerNew_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,4" MinWidth="54" IsEnabled="{Binding IsExplorerListingCurrent}" ToolTip="Create a new file or folder"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0"/><TextBlock Text="New"/></StackPanel></Button>
+                                <Button Click="ExplorerCut_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,4" MinWidth="50" IsEnabled="{Binding CanExplorerCopyCut}" ToolTip="Cut selected items (Ctrl+X)"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE8C6;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0"/><TextBlock Text="Cut"/></StackPanel></Button>
+                                <Button Click="ExplorerCopy_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,4" MinWidth="58" IsEnabled="{Binding CanExplorerCopyCut}" ToolTip="Copy selected items (Ctrl+C)"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE8C8;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0"/><TextBlock Text="Copy"/></StackPanel></Button>
+                                <Button Click="ExplorerPaste_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,4" MinWidth="58" IsEnabled="{Binding CanExplorerPaste}" ToolTip="Paste items into this folder (Ctrl+V)"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE77F;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0"/><TextBlock Text="Paste"/></StackPanel></Button>
+                                <Button Click="ExplorerRename_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,4" MinWidth="68" IsEnabled="{Binding CanExplorerRenameProperties}" ToolTip="Rename selected item (F2)"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE8AC;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0"/><TextBlock Text="Rename"/></StackPanel></Button>
+                                <Button Click="ExplorerDelete_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,4" MinWidth="62" IsEnabled="{Binding CanExplorerDelete}" ToolTip="Delete selected items"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE74D;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0"/><TextBlock Text="Delete"/></StackPanel></Button>
+                                <Button Click="ExplorerProperties_Click" Style="{StaticResource IdeSecondaryButtonStyle}" Margin="0,0,4,4" MinWidth="80" IsEnabled="{Binding CanExplorerRenameProperties}" ToolTip="View selected item properties"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE946;" FontFamily="Segoe MDL2 Assets" Margin="0,0,5,0"/><TextBlock Text="Properties"/></StackPanel></Button>
                                 <Button help:ContextHelp.Key="Command.OpenFolder"
                                         Content="Open Folder"
                                         Click="BrowseWorkspace_Click"
@@ -1403,87 +1450,126 @@
                                         MinWidth="80"
                                         ToolTip="Choose a workspace folder and load it into the explorer pane." />
 
-                                <Button help:ContextHelp.Key="Explorer.ShowInExplorer"
-                                        Content="Show in Explorer"
-                                        Command="{Binding ShowWorkspaceFolderInExplorerCommand}"
-                                        IsEnabled="{Binding IsWorkspaceCommandsEnabled}"
-
-                                        Margin="0,0,0,4"
-                                        MinWidth="96"
-                                        ToolTip="Open the current workspace folder in Windows Explorer. If a file is selected, Windows Explorer will highlight it there.">
-                                    <Button.Style>
-                                        <Style TargetType="Button" BasedOn="{StaticResource IdeSecondaryButtonStyle}">
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding HasRemoteWorkspace}" Value="True">
-                                                    <Setter Property="Visibility" Value="Collapsed" />
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Button.Style>
-                                </Button>
                             </WrapPanel>
                         </Grid>
                     </StackPanel>
 
                     <GroupBox Grid.Row="4"
                               help:ContextHelp.Key="Explorer.WorkspaceTree"
-                              Header="{Binding WorkspaceGroupHeaderText}"
                               MinHeight="0"
                               Padding="0">
                         <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition x:Name="ExplorerFolderColumn" Width="0" MinWidth="0" />
+                                <ColumnDefinition x:Name="ExplorerFolderSplitterColumn" Width="0" />
+                                <ColumnDefinition Width="*" MinWidth="0" />
+                            </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
-                            <TextBlock Grid.Row="0"
-                                       Text="{Binding WorkspaceLoadingText}"
-                                       Style="{StaticResource IdeToolWindowMetaTextStyle}"
-                                       Margin="0,0,0,4" />
-
-                            <TreeView x:Name="WorkspaceTree"
-                                      PreviewMouseRightButtonDown="WorkspaceTree_RightClick"
-                                      PreviewKeyDown="WorkspaceTree_KeyDown"
-                                      help:ContextHelp.Key="Explorer.WorkspaceTree"
-                                      Grid.Row="1"
-                                      MinHeight="0"
-                                      Background="{DynamicResource Theme.Surface.Primary}"
-                                      BorderBrush="{DynamicResource Theme.Border.Subtle}"
-                                      BorderThickness="0"
-                                      Foreground="{DynamicResource Theme.Text.Primary}"
-                                      ItemsSource="{Binding WorkspaceItems}"
-                                      SelectedItemChanged="WorkspaceTree_SelectedItemChanged"
-                                      MouseDoubleClick="WorkspaceTree_MouseDoubleClick"
+                            <TreeView x:Name="ExplorerFolderTree" Grid.Row="0" Grid.Column="0"
+                                      Visibility="Collapsed" ItemsSource="{Binding ExplorerNavigationRoots}"
+                                      Loaded="ExplorerNavigationTree_Loaded"
+                                      PreviewMouseRightButtonDown="ExplorerFolderTree_RightClick"
+                                      Style="{StaticResource ExplorerTreeViewStyle}"
+                                      SelectedItemChanged="ExplorerFolderTree_SelectedItemChanged"
                                       ScrollViewer.CanContentScroll="True"
                                       VirtualizingPanel.IsVirtualizing="True"
                                       VirtualizingPanel.VirtualizationMode="Recycling">
                                 <TreeView.ItemContainerStyle>
                                     <Style TargetType="TreeViewItem" BasedOn="{StaticResource ExplorerTreeItemStyle}">
-                                        <EventSetter Event="Expanded" Handler="WorkspaceTreeItem_Expanded" />
+                                        <EventSetter Event="Expanded" Handler="ExplorerNavigationTree_Expanded" />
+                                        <EventSetter Event="Collapsed" Handler="ExplorerNavigationTree_Collapsed" />
+                                        <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                                        <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
                                     </Style>
                                 </TreeView.ItemContainerStyle>
                                 <TreeView.ItemTemplate>
-                                    <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+                                <HierarchicalDataTemplate ItemsSource="{Binding Children}">
                                         <StackPanel Orientation="Horizontal">
-                                            <Path Width="15" Height="15" Margin="0,0,6,0" VerticalAlignment="Center"
-                                                  Fill="{DynamicResource Theme.Text.Secondary}"
-                                                  Data="{Binding IconKey, Converter={StaticResource FilesystemIconResourceConverter}}" />
+                                            <TextBlock Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="14"
+                                                       Margin="0,0,6,0" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource Theme.Text.Secondary}" />
                                             <TextBlock Text="{Binding DisplayName}" Style="{StaticResource ExplorerTreeItemTextStyle}" />
                                         </StackPanel>
                                     </HierarchicalDataTemplate>
                                 </TreeView.ItemTemplate>
                             </TreeView>
+                            <GridSplitter x:Name="ExplorerFolderSplitter" Grid.Row="0" Grid.Column="1" Width="5"
+                                          Visibility="Collapsed" HorizontalAlignment="Stretch" ResizeDirection="Columns"
+                                          ResizeBehavior="PreviousAndNext" DragCompleted="ExplorerFolderSplitter_DragCompleted"
+                                          Style="{StaticResource IdeColumnSplitterStyle}" />
+
+                            <ListView x:Name="WorkspaceTree"
+                                      Grid.Row="0" Grid.Column="2" MinHeight="0" SelectionMode="Extended"
+                                      Background="{DynamicResource Theme.Surface.Secondary}"
+                                      BorderBrush="{DynamicResource Theme.Border.Subtle}" BorderThickness="0"
+                                      Foreground="{DynamicResource Theme.Text.Primary}"
+                                      ItemContainerStyle="{StaticResource ExplorerListViewItemStyle}"
+                                      ItemsSource="{Binding WorkspaceDirectoryItems}"
+                                      Loaded="WorkspaceDirectoryList_Loaded"
+                                      SelectionChanged="WorkspaceDirectoryList_SelectionChanged"
+                                      GridViewColumnHeader.Click="WorkspaceDetailsHeader_Click"
+                                      PreviewMouseRightButtonDown="WorkspaceTree_RightClick"
+                                      PreviewMouseLeftButtonDown="WorkspaceTree_PreviewMouseLeftButtonDown"
+                                      PreviewMouseMove="WorkspaceTree_PreviewMouseMove"
+                                      AllowDrop="True" Drop="WorkspaceTree_Drop"
+                                      PreviewKeyDown="WorkspaceTree_KeyDown"
+                                      MouseDoubleClick="WorkspaceTree_MouseDoubleClick"
+                                      ScrollViewer.CanContentScroll="True"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                      VirtualizingPanel.IsVirtualizing="True"
+                                      VirtualizingPanel.VirtualizationMode="Recycling">
+                                <ListView.View>
+                                    <GridView>
+                                        <GridView.ColumnHeaderContainerStyle>
+                                            <Style TargetType="GridViewColumnHeader">
+                                                <Setter Property="Background" Value="{DynamicResource Theme.Surface.Secondary}" />
+                                                <Setter Property="Foreground" Value="{DynamicResource Theme.Text.Primary}" />
+                                                <Setter Property="BorderBrush" Value="{DynamicResource Theme.Border.Subtle}" />
+                                                <Setter Property="Padding" Value="6,3" />
+                                            </Style>
+                                        </GridView.ColumnHeaderContainerStyle>
+                                        <GridViewColumn x:Name="ExplorerNameColumn" Header="Name" Width="210">
+                                            <GridViewColumn.CellTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Image Width="16" Height="16" Margin="0,0,7,0" Source="{Binding Converter={StaticResource ExplorerIconConverter}}" />
+                                                        <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </GridViewColumn.CellTemplate>
+                                        </GridViewColumn>
+                                        <GridViewColumn x:Name="ExplorerModifiedColumn" Header="Date modified" Width="0">
+                                            <GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Modified, Converter={StaticResource ExplorerDateConverter}}" /></DataTemplate></GridViewColumn.CellTemplate>
+                                        </GridViewColumn>
+                                        <GridViewColumn x:Name="ExplorerTypeColumn" Header="Type" Width="0">
+                                            <GridViewColumn.CellTemplate>
+                                                <DataTemplate>
+                                                    <TextBlock Text="{Binding Converter={StaticResource ExplorerTypeConverter}}"
+                                                               TextTrimming="CharacterEllipsis" />
+                                                </DataTemplate>
+                                            </GridViewColumn.CellTemplate>
+                                        </GridViewColumn>
+                                        <GridViewColumn x:Name="ExplorerSizeColumn" Header="Size" Width="82">
+                                            <GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Converter={StaticResource ExplorerSizeConverter}}" TextAlignment="Right" /></DataTemplate></GridViewColumn.CellTemplate>
+                                        </GridViewColumn>
+                                    </GridView>
+                                </ListView.View>
+                            </ListView>
+                            <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3"
+                                       Text="{Binding ExplorerSelectionStatusText}"
+                                       Style="{StaticResource IdeToolWindowMetaTextStyle}" Margin="6,4,6,2" />
                         </Grid>
                     </GroupBox>
 
-                    <GridSplitter Grid.Row="5"
-                                  Style="{StaticResource IdeRowSplitterStyle}" />
-
-                    <GroupBox Grid.Row="6"
+                    <Expander Grid.Row="6"
                               help:ContextHelp.Key="Explorer.OpenTabs"
-                              Header="Open Tabs"
-                              MinHeight="0"
-                              Padding="0">
+                              Header="{Binding OpenTabCountText}"
+                              IsExpanded="False"
+                              MinHeight="0" MaxHeight="170" Margin="0,0,0,3">
                         <Grid MinHeight="0">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
@@ -1498,7 +1584,7 @@
 
                             <ListBox Grid.Row="1"
                                      help:ContextHelp.Key="Explorer.OpenTabs"
-                                     MinHeight="0"
+                                     MinHeight="0" MaxHeight="120"
                                      ItemsSource="{Binding OpenTabs}"
                                      ItemContainerStyle="{StaticResource IdeToolWindowListBoxItemStyle}"
                                      SelectedItem="{Binding SelectedTab}">
@@ -1509,7 +1595,7 @@
                                 </ListBox.ItemTemplate>
                             </ListBox>
                         </Grid>
-                    </GroupBox>
+                    </Expander>
                 </Grid>
             </Border>
 

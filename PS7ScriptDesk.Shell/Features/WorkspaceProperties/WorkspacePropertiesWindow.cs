@@ -339,7 +339,9 @@ public class WorkspacePropertiesWindow : Window
         {
             var empty = new TextBlock
             {
-                Text = item.SecurityStatus == "Available" ? "No extended ACL entries were reported by this platform." : "Access entries are unavailable.",
+                Text = item.NativeAclKind == "DarwinExtendedAclUnqualified"
+                    ? "macOS extended ACL details are unavailable because native ACL reading has not been qualified."
+                    : item.SecurityStatus == "Available" ? "No extended ACL entries were reported by this platform." : "Access entries are unavailable.",
                 TextWrapping = TextWrapping.Wrap
             };
             empty.SetResourceReference(StyleProperty, "IdeDialogDescriptionStyle");

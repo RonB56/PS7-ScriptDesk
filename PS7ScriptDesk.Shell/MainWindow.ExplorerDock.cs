@@ -17,6 +17,7 @@ public partial class MainWindow
         if (ViewModel is null) return;
         WorkspaceGrid.Children.Remove(ExplorerPaneBorder);
         PopOutExplorerButton.Visibility = Visibility.Collapsed;
+        DockBackExplorerButton.Visibility = Visibility.Visible;
         var window = new ExplorerPaneWindow(ExplorerPaneBorder) { DataContext = ViewModel };
         _explorerWindow = window;
         window.DockBackRequested += ExplorerWindow_DockBackRequested;
@@ -38,10 +39,13 @@ public partial class MainWindow
         var pane = window.ReleasePane();
         WorkspaceGrid.Children.Add(pane);
         PopOutExplorerButton.Visibility = Visibility.Visible;
+        DockBackExplorerButton.Visibility = Visibility.Collapsed;
         window.CloseForDockBack();
         if (ViewModel is not null) ViewModel.IsExplorerVisible = true;
         ApplyExplorerVisibilityLayout();
     }
+
+    private void DockBackExplorerButton_Click(object sender, RoutedEventArgs e) => _explorerWindow?.RequestDockBack();
 
     private void CaptureExplorerWindowBounds()
     {

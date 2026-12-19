@@ -10,30 +10,44 @@ namespace PS7ScriptDesk.Tests;
 [Collection("WpfUi")]
 public sealed class WorkspaceOwnershipSafetyTests
 {
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         public readonly string Root = Path.Combine(
             Environment.GetEnvironmentVariable("PS7SD_FILESYSTEM_TEST_ROOT") ?? Path.GetTempPath(),
             "ownership-" + Guid.NewGuid().ToString("N"));
+        public bool FilesystemWindows { get; }
+        public string[]? FilesystemRoots { get; set; }
+        public string? FilesystemLocation { get; set; }
         public readonly RecordingLiveConsoleService Console = new();
         public readonly PsesExecutionTargetInfo Target = new(Guid.NewGuid(), 1, true, "host", "host", "user", 22,
             ConnectionMethod: RemoteConnectionMethod.Ssh, ConnectionHost: "host", ConnectionPort: 22);
         public readonly List<string> Mutations = [];
         public readonly Dictionary<string, byte[]?> Entries = new(StringComparer.OrdinalIgnoreCase);
         public Action<string>? OnRequest;
+        public Func<string?, FilesystemItem[]>? ListingOverride;
+        public Func<string?, CancellationToken, Task<FilesystemItem[]>>? ListingAsyncOverride;
         public readonly MainWindowViewModel Model;
-        public string RemoteRoot => Path.Combine(Root, "remote");
-        public string FilePath => Path.Combine(RemoteRoot, "folder", "script.ps1");
-        public string Folder => Path.Combine(RemoteRoot, "folder");
-        public Fixture(IEditorExecutionCoordinator? coordinator = null)
+        public string RemoteRoot => FilesystemWindows ? Path.Combine(Root, "remote") : "/workspace";
+        public string FilePath => RemotePath(RemoteRoot, "folder", "script.ps1");
+        public string SecondFilePath => RemotePath(RemoteRoot, "folder", "module.psm1");
+        public string ThirdFilePath => RemotePath(RemoteRoot, "folder", "notes.txt");
+        public string Folder => RemotePath(RemoteRoot, "folder");
+        private string RemotePath(params string[] parts) => FilesystemWindows
+            ? Path.Combine(parts)
+            : string.Join('/', parts.Select(part => part.Trim('/'))).Insert(0, "/");
+        public Fixture(IEditorExecutionCoordinator? coordinator = null, bool filesystemWindows = true, ApplicationSettings? initialSettings = null,
+            Func<string, ApplicationSettings>? settingsFactory = null)
         {
+            FilesystemWindows = filesystemWindows;
             Directory.CreateDirectory(Root);
             Entries[RemoteRoot] = null;
             Entries[Folder] = null;
             Entries[FilePath] = Encoding.UTF8.GetBytes("original\r\n");
+            Entries[SecondFilePath] = Encoding.UTF8.GetBytes("module\r\n");
+            Entries[ThirdFilePath] = Encoding.UTF8.GetBytes("notes\r\n");
             Console.PrimeSession(1);
             Console.SetExecutionTarget(Target);
-            Console.FilesystemHandler = (target, request, token) =>
+            Console.FilesystemHandler = async (target, request, token) =>
             {
                 token.ThrowIfCancellationRequested();
                 Assert.Equal(Target, target);
@@ -48,19 +62,30 @@ public sealed class WorkspaceOwnershipSafetyTests
                         Entries.Remove(key);
                         Entries[request.Destination + key[path!.Length..]] = value;
                     }
+                if (request.Operation == "copy" && path is not null && request.Destination is not null && Entries.TryGetValue(path, out var copyBytes))
+                    Entries[request.Destination] = copyBytes?.ToArray();
                 if (request.Operation == "save") Entries[path!] = Convert.FromBase64String(request.Data!);
+                if (request.Operation == "newFolder") Entries[path!] = null;
+                if (request.Operation == "newFile") Entries[path!] = [];
                 var exists = path is not null && Entries.TryGetValue(path, out _);
                 var bytes = exists ? Entries[path!] : null;
                 var item = exists ? new FilesystemItem(Path.GetFileName(path!), path!, bytes is null,
                     bytes?.Length, null, "modified", "Normal") : null;
                 var hash = bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes));
-                return Task.FromResult(new FilesystemResult("uid", true, RemoteRoot, [], path, null, [],
-                    item, request.Operation == "read" && bytes is not null ? Convert.ToBase64String(bytes) : null, hash));
+                var items = request.Operation == "list"
+                    ? ListingAsyncOverride is { } asyncListing
+                        ? await asyncListing(path, token)
+                        : ListingOverride?.Invoke(path) ?? []
+                    : [];
+                string[] roots = request.Operation == "capabilities" ? FilesystemRoots ?? [RemoteRoot] : [];
+                return new FilesystemResult("uid", FilesystemWindows, FilesystemLocation ?? RemoteRoot, roots, path, null, items,
+                    item, request.Operation == "read" && bytes is not null ? Convert.ToBase64String(bytes) : null, hash);
             };
             Model = new(new FakeWorkspaceService(), new FakeRuntimeService(), new FileDocumentService(),
                 new WorkspaceFolderService(), new FakeUserPromptService(), Console, new FakeExeExportService(),
                 startupRuntimeInfo: new PowerShellRuntimeInfo("PowerShell", "Core", "7.7.1", new Version(7, 7, 1), "x64",
-                    @"C:\Program Files\PowerShell\7\pwsh.exe", "Test", true, false, true, true), executionCoordinator: coordinator);
+                    @"C:\Program Files\PowerShell\7\pwsh.exe", "Test", true, false, true, true),
+                initialSettings: initialSettings ?? settingsFactory?.Invoke(Root), executionCoordinator: coordinator);
         }
         public async Task Initialize()
         {
@@ -140,6 +165,280 @@ public sealed class WorkspaceOwnershipSafetyTests
         Assert.False(f.Model.CanPasteWorkspaceItem);
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Model.PasteWorkspaceItemAsync(f.RemoteRoot, CancellationToken.None));
         Assert.Empty(f.Mutations);
+    });
+
+    [Fact]
+    public Task MultiItemClipboardSurvivesSameOwnerNavigationAndRevalidatesEverySource() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        var first = f.Model.CaptureWorkspaceOperation(f.FilePath);
+        var second = f.Model.CaptureWorkspaceOperation(f.SecondFilePath);
+        await f.Model.SetWorkspaceClipboardAsync([first, second], false, CancellationToken.None);
+        var remote = await f.Model.GetRemoteFilesystemAsync(CancellationToken.None);
+        await f.Model.SetRemoteWorkspaceAsync(remote.Endpoint, "uid", f.Folder, CancellationToken.None, remote.Target);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+        await f.Model.PasteWorkspaceItemAsync(f.RemoteRoot, CancellationToken.None);
+        Assert.Contains("copy", f.Mutations);
+        Assert.Contains(Path.Combine(f.RemoteRoot, "script.ps1"), f.Entries.Keys);
+        Assert.Contains(Path.Combine(f.RemoteRoot, "module.psm1"), f.Entries.Keys);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+    });
+
+    [Fact]
+    public Task MultiItemClipboardRejectsChangedMemberBeforeAnyMutation() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        var first = f.Model.CaptureWorkspaceOperation(f.FilePath);
+        var second = f.Model.CaptureWorkspaceOperation(f.SecondFilePath);
+        await f.Model.SetWorkspaceClipboardAsync([first, second], false, CancellationToken.None);
+        f.Entries[f.SecondFilePath] = Encoding.UTF8.GetBytes("replacement");
+        await Assert.ThrowsAsync<IOException>(() => f.Model.PasteWorkspaceItemAsync(f.RemoteRoot, CancellationToken.None));
+        Assert.Empty(f.Mutations);
+    });
+
+    [Fact]
+    public Task PastePreservesOriginalSourceSnapshotAtMutationAdmission() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        await f.Model.SetWorkspaceClipboardAsync(f.FilePath, true, CancellationToken.None);
+        var statCount = 0;
+        f.OnRequest = operation =>
+        {
+            if (operation == "stat" && ++statCount == 3)
+                f.Entries[f.FilePath] = Encoding.UTF8.GetBytes("changed after clipboard capture");
+        };
+
+        await Assert.ThrowsAsync<IOException>(() => f.Model.PasteWorkspaceItemAsync(f.RemoteRoot, CancellationToken.None));
+        Assert.Empty(f.Mutations);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+    });
+
+    [Fact]
+    public Task PasteRejectsDestinationCollisionBeforeStartingBatch() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        await f.Model.SetWorkspaceClipboardAsync(f.FilePath, false, CancellationToken.None);
+        var collision = Path.Combine(f.RemoteRoot, "script.ps1");
+        f.Entries[collision] = Encoding.UTF8.GetBytes("existing");
+        await Assert.ThrowsAsync<IOException>(() => f.Model.PasteWorkspaceItemAsync(f.RemoteRoot, CancellationToken.None));
+        Assert.Empty(f.Mutations);
+        Assert.Equal("existing", Encoding.UTF8.GetString(f.Entries[collision]!));
+    });
+
+    [Fact]
+    public Task PartialCutRetainsOnlyUnmovedItemsForSafeResume() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        var contexts = new[]
+        {
+            f.Model.CaptureWorkspaceOperation(f.FilePath),
+            f.Model.CaptureWorkspaceOperation(f.SecondFilePath),
+            f.Model.CaptureWorkspaceOperation(f.ThirdFilePath)
+        };
+        await f.Model.SetWorkspaceClipboardAsync(contexts, true, CancellationToken.None);
+        var moves = 0;
+        f.OnRequest = operation =>
+        {
+            if (operation == "move" && ++moves == 3) throw new IOException("controlled stop");
+        };
+        var failure = await Assert.ThrowsAsync<IOException>(() => f.Model.PasteWorkspaceItemAsync(f.RemoteRoot, CancellationToken.None));
+        Assert.Contains("2 of 3", failure.Message);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+        Assert.Contains(Path.Combine(f.RemoteRoot, "script.ps1"), f.Entries.Keys);
+        Assert.Contains(Path.Combine(f.RemoteRoot, "module.psm1"), f.Entries.Keys);
+        f.OnRequest = null;
+        await f.Model.PasteWorkspaceItemAsync(f.RemoteRoot, CancellationToken.None);
+        Assert.Contains(Path.Combine(f.RemoteRoot, "module.psm1"), f.Entries.Keys);
+        Assert.Contains(Path.Combine(f.RemoteRoot, "notes.txt"), f.Entries.Keys);
+        Assert.False(f.Model.CanPasteWorkspaceItem);
+    });
+
+    [Fact]
+    public Task LocalMultiItemCutClipboardAcceptsNullableEndpoints() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        var source = Path.Combine(f.Root, "source");
+        Directory.CreateDirectory(source);
+        var firstPath = Path.Combine(source, "one.ps1");
+        var secondPath = Path.Combine(source, "two.ps1");
+        await File.WriteAllTextAsync(firstPath, "one");
+        await File.WriteAllTextAsync(secondPath, "two");
+        await f.Model.LoadWorkspaceFolderAsync(f.Root);
+
+        var contexts = new[]
+        {
+            f.Model.CaptureWorkspaceOperation(firstPath),
+            f.Model.CaptureWorkspaceOperation(secondPath)
+        };
+        await f.Model.SetWorkspaceClipboardAsync(contexts, true, CancellationToken.None);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+        await f.Model.PasteWorkspaceItemAsync(f.Model.CaptureWorkspaceOperation(f.Root), CancellationToken.None);
+
+        Assert.False(File.Exists(firstPath));
+        Assert.False(File.Exists(secondPath));
+        Assert.True(File.Exists(Path.Combine(f.Root, "one.ps1")));
+        Assert.True(File.Exists(Path.Combine(f.Root, "two.ps1")));
+        Assert.False(f.Model.CanPasteWorkspaceItem);
+    });
+
+    [Fact]
+    public Task ConfirmedMissingRemoteWorkspaceClearsRowsAndDisablesFileActions() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        f.OnRequest = operation =>
+        {
+            if (operation != "list") return;
+            var missing = new IOException("The directory is missing.");
+            missing.Data["FilesystemErrorKind"] = "DirectoryNotFoundException";
+            throw missing;
+        };
+        await Assert.ThrowsAsync<IOException>(() => f.Model.RefreshRemoteWorkspaceAsync(CancellationToken.None));
+        Assert.False(f.Model.IsWorkspaceListingCurrent);
+        Assert.Empty(f.Model.WorkspaceItems);
+        Assert.False(f.Model.IsWorkspaceMutationEnabled);
+    });
+
+    [Fact]
+    public Task RemoteListingAccessFailureRetainsRowsAsNonActionableStaleData() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        f.OnRequest = operation =>
+        {
+            if (operation != "list") return;
+            var denied = new IOException("Access denied.");
+            denied.Data["FilesystemErrorKind"] = "UnauthorizedAccessException";
+            throw denied;
+        };
+        await Assert.ThrowsAsync<IOException>(() => f.Model.RefreshRemoteWorkspaceAsync(CancellationToken.None));
+        Assert.False(f.Model.IsWorkspaceListingCurrent);
+        Assert.False(f.Model.IsWorkspaceMutationEnabled);
+        Assert.Contains("stale", f.Model.WorkspaceListingStatusText, StringComparison.OrdinalIgnoreCase);
+    });
+
+    [Fact]
+    public Task ExplorerNavigationMaintainsBackForwardAndUpWithinWorkspace() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        await f.Model.NavigateExplorerDirectoryAsync(f.Folder, CancellationToken.None);
+        Assert.Equal(f.Folder, f.Model.ExplorerCurrentPath);
+        Assert.True(f.Model.CanNavigateExplorerBack);
+        Assert.True(f.Model.CanNavigateExplorerUp);
+        await f.Model.NavigateExplorerBackAsync(CancellationToken.None);
+        Assert.Equal(f.RemoteRoot, f.Model.ExplorerCurrentPath);
+        Assert.True(f.Model.CanNavigateExplorerForward);
+        await f.Model.NavigateExplorerForwardAsync(CancellationToken.None);
+        Assert.Equal(f.Folder, f.Model.ExplorerCurrentPath);
+        Assert.True(f.Model.IsExplorerListingCurrent);
+    });
+
+    [Fact]
+    public Task ExplorerCanBrowseVerifiedRemotePathsWithoutChangingWorkspaceOrClipboardOwner() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        f.ListingOverride = path => path == f.RemoteRoot
+            ? [new FilesystemItem("folder", f.Folder, true, null, null, null, "Directory")]
+            : [];
+        await f.Initialize();
+        Assert.Contains(f.Model.RemoteWorkspaceHost!, f.Model.ExplorerComputerIdentityText, StringComparison.Ordinal);
+        Assert.Contains(":22", f.Model.ExplorerComputerIdentityText, StringComparison.Ordinal);
+        Assert.Equal("This PC", f.Model.ExplorerNavigationRoots.Single().DisplayName);
+        var remoteDrive = Assert.Single(f.Model.ExplorerNavigationLocations);
+        Assert.Equal(f.RemoteRoot, remoteDrive.Path);
+        await f.Model.LoadExplorerNavigationChildrenAsync(remoteDrive);
+        Assert.Equal(f.Folder, Assert.Single(remoteDrive.Children).Path);
+        await f.Model.SetWorkspaceClipboardAsync(f.FilePath, cut: false, CancellationToken.None);
+        var selectedTabBeforeOutsideOpen = f.Model.SelectedTab;
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+
+        var outside = Path.Combine(f.Root, "outside");
+        var childNames = new[] { "zeta", "Alpha", "beta" };
+        f.ListingOverride = path => path == f.RemoteRoot
+            ? [new FilesystemItem("folder", f.Folder, true, null, null, null, "Directory")]
+            : path == outside
+                ? childNames.Select(name => new FilesystemItem(name, Path.Combine(outside, name), true, null, null, null, "Directory")).ToArray()
+                : [];
+        var node = new ExplorerNavigationNode("outside", outside, true);
+        await f.Model.LoadExplorerNavigationChildrenAsync(node);
+        Assert.Equal(new[] { "Alpha", "beta", "zeta" }, node.Children.Select(child => child.DisplayName));
+
+        await f.Model.NavigateExplorerBrowserDirectoryAsync(outside, CancellationToken.None);
+        Assert.Equal(outside, f.Model.ExplorerCurrentPath);
+        Assert.Equal(f.RemoteRoot, f.Model.WorkspaceFilesystemRoot);
+        Assert.False(f.Model.IsExplorerBrowsePathWithinWorkspace);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+        Assert.False(f.Model.CanExplorerCopyCut);
+        Assert.False(f.Model.CanExplorerRenameProperties);
+        Assert.False(f.Model.CanExplorerDelete);
+        Assert.False(f.Model.CanExplorerPaste);
+        Assert.Empty(f.Mutations);
+
+        var outsideScript = Path.Combine(outside, "external.ps1");
+        f.Entries[outsideScript] = Encoding.UTF8.GetBytes("Write-Output 'external'\r\n");
+        await f.Model.OpenExplorerBrowserFileAsync(outsideScript, CancellationToken.None);
+        Assert.NotSame(selectedTabBeforeOutsideOpen, f.Model.SelectedTab);
+        Assert.Equal(outsideScript, f.Model.SelectedTab?.RemoteDocument?.Path);
+        Assert.True(f.Model.SelectedTab?.IsRemoteOwned);
+        Assert.Equal(f.RemoteRoot, f.Model.WorkspaceFilesystemRoot);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+
+        await f.Model.NavigateExplorerBrowserDirectoryAsync(f.Folder, CancellationToken.None);
+        Assert.True(f.Model.IsExplorerBrowsePathWithinWorkspace);
+        Assert.True(f.Model.CanExplorerPaste);
+        Assert.True(f.Model.CanPasteWorkspaceItem);
+        Assert.Equal(f.RemoteRoot, f.Model.WorkspaceFilesystemRoot);
+    });
+
+    [Fact]
+    public Task ExplorerDiscoversAvailableLocalDrivesAndSwitchesWithoutRebasingWorkspace() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Model.LoadWorkspaceFolderAsync(f.Root);
+        await f.Model.InitializeExplorerNavigationRootsAsync();
+
+        var locations = f.Model.ExplorerNavigationLocations;
+        Assert.NotEmpty(locations);
+        Assert.All(locations, location => Assert.True(location.IsDirectory));
+        var drive = locations.FirstOrDefault(location => location.Path is { } path && Directory.Exists(path));
+        Assert.NotNull(drive);
+
+        await f.Model.NavigateExplorerBrowserDirectoryAsync(drive!.Path!, CancellationToken.None);
+        Assert.Equal(Path.GetFullPath(drive.Path!), f.Model.ExplorerCurrentPath);
+        Assert.Equal(f.Root, f.Model.WorkspaceFilesystemRoot);
+        Assert.True(f.Model.IsExplorerListingCurrent);
+        Assert.Equal(drive.DisplayName, f.Model.ExplorerNavigationLocations.First(location => location.Path == drive.Path).DisplayName);
+        Assert.Equal(drive.Path, f.Model.SelectedExplorerNavigationLocation?.Path);
+
+        var sizedFile = Path.Combine(f.Root, "sized.bin");
+        await File.WriteAllBytesAsync(sizedFile, [1, 2, 3, 4, 5]);
+        await f.Model.NavigateExplorerBrowserDirectoryAsync(f.Root, CancellationToken.None);
+        Assert.Equal(5, Assert.Single(f.Model.WorkspaceDirectoryItems, item => item.Name == "sized.bin").Length);
+    });
+
+    [Fact]
+    public Task ExplorerConfirmedMissingNavigationClearsStaleRowsAndSelection() => WpfTestDispatcher.RunAsync(async () =>
+    {
+        using var f = new Fixture();
+        await f.Initialize();
+        f.Model.SelectedExplorerItems = [new FilesystemItem("script.ps1", f.FilePath, false, 12, null, "modified", "Normal")];
+        f.OnRequest = operation =>
+        {
+            if (operation != "list") return;
+            var missing = new IOException("The directory is missing.");
+            missing.Data["FilesystemErrorKind"] = "DirectoryNotFoundException";
+            throw missing;
+        };
+        await Assert.ThrowsAsync<IOException>(() => f.Model.NavigateExplorerDirectoryAsync(f.Folder, CancellationToken.None));
+        Assert.False(f.Model.IsExplorerListingCurrent);
+        Assert.Empty(f.Model.WorkspaceDirectoryItems);
+        Assert.Empty(f.Model.SelectedExplorerItems);
     });
 
     [Fact]

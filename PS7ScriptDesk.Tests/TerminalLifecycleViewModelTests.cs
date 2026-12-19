@@ -1875,8 +1875,21 @@ internal sealed class RecordingLiveConsoleService : ILiveConsoleService, IStruct
 {
     public event Action? AvailabilityChanged;
     public Func<PsesExecutionTargetInfo, FilesystemRequest, CancellationToken, Task<FilesystemResult>>? FilesystemHandler { get; set; }
-    public Task<FilesystemResult> ExecuteAsync(PsesExecutionTargetInfo target, FilesystemRequest request, CancellationToken cancellationToken) =>
-        FilesystemHandler?.Invoke(target, request, cancellationToken) ?? throw new NotSupportedException();
+    public Task<FilesystemResult> ExecuteAsync(PsesExecutionTargetInfo target, FilesystemRequest request, CancellationToken cancellationToken)
+    {
+        if (request.Operation == "pathRelation" && request.Path is { } candidate && request.Destination is { } root)
+        {
+            var separator = candidate.Contains('\\') ? '\\' : '/';
+            var comparison = separator == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var isWithin = candidate.Equals(root, comparison) ||
+                candidate.StartsWith(root.TrimEnd(separator) + separator, comparison);
+            var relative = candidate.Equals(root, comparison) ? string.Empty :
+                isWithin ? candidate[(root.TrimEnd(separator).Length + 1)..] : null;
+            return Task.FromResult(new FilesystemResult("uid", separator == '\\', null, null, candidate,
+                null, null, null, null, null, IsWithinRoot: isWithin, RelativePath: relative));
+        }
+        return FilesystemHandler?.Invoke(target, request, cancellationToken) ?? throw new NotSupportedException();
+    }
     public int? ProcessId { get; private set; }
     public int CurrentSessionGeneration { get; private set; }
     public bool IsSessionRunning { get; set; }

@@ -575,6 +575,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
                         response.SshUserName = type.GetProperty("UserName")?.GetValue(connection) as string;
                         response.SshPort = response.ConnectionPort ?? 22;
                         response.SshKeyFilePath = type.GetProperty("KeyFilePath")?.GetValue(connection) as string;
+                        response.SshSubsystem = type.GetProperty("Subsystem")?.GetValue(connection) as string;
                     }
                     else
                     {
@@ -846,6 +847,7 @@ namespace Microsoft.PowerShell.EditorServices.Server
             public string SshUserName { get; set; }
             public int? SshPort { get; set; }
             public string SshKeyFilePath { get; set; }
+            public string SshSubsystem { get; set; }
             public string ConnectionMethod { get; set; }
             public string ConnectionHost { get; set; }
             public int? ConnectionPort { get; set; }

@@ -25,6 +25,7 @@ public partial class RemoteComputerWindow : Window
         Username.Text = _original.Username;
         Port.Text = _original.Port.ToString(CultureInfo.InvariantCulture);
         KeyPath.Text = _original.KeyFilePath ?? "";
+        SshSubsystem.Text = _original.SshSubsystem ?? "powershell";
         Method.SelectedIndex = _original.Method == RemoteConnectionMethod.WinRm ? 1 : 0;
         Transport.SelectedIndex = _original.UseSsl ? 1 : 0;
         _lastSsl = _original.UseSsl;
@@ -68,7 +69,7 @@ public partial class RemoteComputerWindow : Window
     {
         var ssh = Method.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
         var winrm = Method.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-        foreach (var element in new FrameworkElement[] { UsernameLabel, Username, KeyLabel, KeyPanel })
+        foreach (var element in new FrameworkElement[] { UsernameLabel, Username, KeyLabel, KeyPanel, SubsystemLabel, SshSubsystem })
             element.Visibility = ssh;
         foreach (var element in new FrameworkElement[] { TransportLabel, Transport, EndpointLabel, Endpoint, AuthLabel, Auth, MechanismLabel, Mechanism, WinRmNote })
             element.Visibility = winrm;
@@ -100,6 +101,7 @@ public partial class RemoteComputerWindow : Window
             {
                 Nickname = Nickname.Text, Address = Address.Text, Username = Username.Text,
                 Port = port, KeyFilePath = ssh ? KeyPath.Text : null,
+                SshSubsystem = ssh ? SshSubsystem.Text : null,
                 Method = ssh ? RemoteConnectionMethod.Ssh : RemoteConnectionMethod.WinRm,
                 UseSsl = !ssh && Transport.SelectedIndex == 1,
                 ConfigurationName = Endpoint.SelectedIndex switch

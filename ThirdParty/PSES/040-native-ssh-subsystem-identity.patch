@@ -1,0 +1,10 @@
+--- a/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
++++ b/src/PowerShellEditorServices/Server/EditorExecutionBridge.cs
+@@ -575,6 +575,7 @@
+                         response.SshPort = response.ConnectionPort ?? 22;
+                         response.SshKeyFilePath = type.GetProperty("KeyFilePath")?.GetValue(connection) as string;
++                        response.SshSubsystem = type.GetProperty("Subsystem")?.GetValue(connection) as string;
+@@ -846,6 +846,7 @@
+             public int? SshPort { get; set; }
+             public string SshKeyFilePath { get; set; }
++            public string SshSubsystem { get; set; }
